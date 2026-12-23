@@ -713,8 +713,54 @@ function catalogRows() {
  */
 function ensureTableConsulted() {
   if (tableGatedGroups || !l10n.tableReady()) return; // 已反查过 / 表现在也读不出：两种情形都不必再试
+  var wasFallback = !!(catalogCache && catalogCache.fellBack);
   catalogCache = null;
-  catalog();
+  var c;
+  try {
+    c = catalog();
+  } catch (err) {
+    log.warn('rally catalog consult threw. %s', (err && err.message) || String(err));
+    return;
+  }
+  if (wasFallback && c && !c.fellBack) {
+    // 启动早期回落留下的种子目录已恢复成表行：重推配置，让当前推送的 cfg.targets 与目录同帧对齐
+    log.info('rally catalog recovered from table fallback, reapplying targets.');
+    bus.emit(EVT.UI_REFRESH, { rebuild: 'allianceRally' });
+  }
+}
+
+/** @type {number} 回落态自愈最多重试次数（12 × 5s = 60s，覆盖表加载窗口后即止） */
+const CATALOG_RECOVERY_MAX_ATTEMPTS = 12;
+
+/**
+ * 回落态短 TTL 自愈：仅当目录当前是种子回落时，按 CATALOG_RETRY_MS 重试反查，最多
+ *   CATALOG_RECOVERY_MAX_ATTEMPTS 次；恢复后广播 rebuild 重推配置（不恢复则保持旧行为）。
+ * 托管在 ctx.setTimeout 上：pause 自动清，不会跨停用残留；恢复后即停，不是常驻轮询。
+ * @param {object} ctx reactor 上下文
+ * @param {number} [attempt] 已重试次数
+ */
+function scheduleCatalogRecovery(ctx, attempt) {
+  if (!ctx || typeof ctx.setTimeout !== 'function') return;
+  if (!catalogCache || !catalogCache.fellBack) return;
+  var n = attempt | 0;
+  if (n >= CATALOG_RECOVERY_MAX_ATTEMPTS) return;
+  ctx.setTimeout(function () {
+    if (!aliveFn()) return;
+    var fellBack = true;
+    try {
+      catalogCache = null;
+      var c = catalog();
+      fellBack = !!(c && c.fellBack);
+    } catch (err) {
+      log.warn('rally catalog retry threw. %s', (err && err.message) || String(err));
+    }
+    if (fellBack) {
+      scheduleCatalogRecovery(ctx, n + 1);
+      return;
+    }
+    log.info('rally catalog recovered from table fallback, reapplying targets.');
+    bus.emit(EVT.UI_REFRESH, { rebuild: 'allianceRally' });
+  }, CATALOG_RETRY_MS);
 }
 
 /**
@@ -1372,6 +1418,7 @@ function run(ctx) {
   ensureTargetsLoaded(); // 读回后把盘上已学的目标（如 94/95）补进目录，面板当场多行
   ensureDailyLoaded();
   syncTargets(); // cfg.targets 以当前目录为准补齐（新行默认未勾选）
+  scheduleCatalogRecovery(ctx); // 表加载时序导致回落时，恢复后重推配置（pause 自动清定时器）
   ctx.on.push(CMD_PUSH_ASSEMBLY_CREATED, onAssemblyCreated);
   log.info('started, listening push=%d.', CMD_PUSH_ASSEMBLY_CREATED);
 }
