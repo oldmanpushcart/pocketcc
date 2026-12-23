@@ -378,23 +378,33 @@ function todayStr() {
 }
 
 /**
- * 跨日归零：day 变了即清计数与 latch（内存先行，落盘异步）。
+ * 清当日 latch（跨日归零共用；不含 day.claimed）
  */
-function ensureDay() {
-  var t = todayStr();
-  if (day.day === t) return;
-  day.day = t;
-  day.claimed = 0;
+function clearDayLatches() {
   skipLatch.clear();
   rejectBlacklist.clear();
   rejectCount.clear();
   stallCount.clear();
   stallYield.clear();
+}
+
+/**
+ * 跨日归零：day 变了即清计数与 latch（内存先行，落盘异步）。
+ * 未读回盘前不得改写/落盘（day.loaded 闸门），否则会用内存 0 覆掉盘上当日计数。
+ */
+function ensureDay() {
+  if (!day.loaded) return;
+  var t = todayStr();
+  if (day.day === t) return;
+  day.day = t;
+  day.claimed = 0;
+  clearDayLatches();
   persistStats();
 }
 
 /** 异步落盘当日记账（不阻塞决策；失败 warn 容错，循环不停摆）。defendKey 一并落盘，跨扩展重载不重发同一笔击退。 */
 function persistStats() {
+  if (!day.loaded) return;
   storage.data
     .set('radarTask.stats', { day: day.day, claimed: day.claimed, defendKey: defendHandledKey })
     .catch(function (e) {
@@ -402,26 +412,38 @@ function persistStats() {
     });
 }
 
+/** @type {number} 读盘世代号：run 重入/重激活后旧读盘回执作废，不覆盖新载状态 */
+var statsLoadSeq = 0;
+
 /**
  * 读盘恢复当日记账（run 起点异步一次；盘值日界与本地一致才采用）。永不 reject。
- * @returns {Promise<void>}
+ * 读回完成前 day.loaded 保持 false：ensureDay/persistStats 不写盘，cyclePass 不抢跑。
+ * @returns {Promise<boolean>} 本次读回是否生效（false=已被更新的读盘取代）
  */
 async function loadStats() {
+  var seq = ++statsLoadSeq;
+  var saved = null;
   try {
-    var saved = await storage.data.get('radarTask.stats');
-    if (saved && saved.day === todayStr()) {
-      day.day = saved.day;
-      day.claimed = Number(saved.claimed) | 0;
-      defendHandledKey = Number(saved.defendKey) > 0 ? Math.floor(Number(saved.defendKey)) : 0;
-    } else {
-      ensureDay();
-    }
-    day.loaded = true;
+    saved = await storage.data.get('radarTask.stats');
   } catch (e) {
     log.warn('load stats failed. %s', e && e.message);
-    ensureDay();
-    day.loaded = true;
   }
+  if (seq !== statsLoadSeq) return false;
+  var today = todayStr();
+  if (saved && typeof saved === 'object' && saved.day === today) {
+    day.day = saved.day;
+    day.claimed = Number(saved.claimed) | 0;
+    defendHandledKey = Number(saved.defendKey) > 0 ? Math.floor(Number(saved.defendKey)) : 0;
+  } else {
+    day.day = today;
+    day.claimed = 0;
+    clearDayLatches();
+  }
+  day.loaded = true;
+  // 读盘窗口跨 0 点：落回昨日则按新日再收敛一次（ensureDay 此时已放行）
+  if (day.day !== todayStr()) ensureDay();
+  pokePanel();
+  return true;
 }
 
 /** 推一次面板刷新（刷新「今日」只读行）。 */
@@ -1050,6 +1072,7 @@ async function claimFinished() {
       },
     );
     if (ret.ok) {
+      ensureDay(); // 跨 0 点在飞领奖：先收敛到今日再入账，避免记入昨日随后被 roll 清掉
       tasks.delete(t.id);
       claimed++;
       day.claimed++;
@@ -1354,6 +1377,7 @@ async function cyclePass() {
   lastReason = 'idle';
   lastStamina = '-';
   extraDelay = 0;
+  if (!day.loaded) return; // 统计读盘未落地前不抢跑（run 的 loadStats.then 会补踢）
   ensureDay();
   if (!synced) {
     var ok = await fetchInfo();
@@ -1609,7 +1633,7 @@ const cycle = createCycle({
  * 推送唤醒（去抖）：距上次补扫 < pushScanMinGap 则忽略，靠兜底定时收尾。
  */
 function pushWake() {
-  if (!aliveFn()) return;
+  if (!aliveFn() || !day.loaded) return;
   var wall = Date.now();
   if (wall - lastPushWakeAt < cfg.pushScanMinGap) return;
   lastPushWakeAt = wall;
@@ -1672,7 +1696,7 @@ function install(ctx) {
  */
 function configure(partial) {
   MCFG = normalize(partial || {});
-  if (installed && aliveFn()) cycle.kick();
+  if (installed && aliveFn() && day.loaded) cycle.kick();
   return MCFG;
 }
 
@@ -1696,6 +1720,7 @@ function run(ctx) {
   staminaPendingDrained = false;
   defendRejects = 0;
   lastDefend = '-';
+  day = { day: '', claimed: 0, loaded: false }; // 重激活重新读回盘上账本，读回前不放行改写/落盘
   skipLatch.clear();
   ctx.on.push(PUSH_STATUS_CHANGE, onRadarPush);
   ctx.on.push(PUSH_ADD_ONE_TASK, onRadarPush);
@@ -1705,8 +1730,8 @@ function run(ctx) {
   ctx.on.push(PUSH_DAYGROUP_CHANGE, onRadarPush);
   ctx.on.push(PUSH_ENERGY, onEnergyPush);
   log.info('started. preset=%d minStamina=%d', MCFG.preset, MCFG.minStamina);
-  loadStats().then(function () {
-    if (aliveFn()) cycle.kick();
+  loadStats().then(function (ok) {
+    if (ok && aliveFn()) cycle.kick();
   });
 }
 
