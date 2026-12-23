@@ -157,17 +157,19 @@ export function installAutoLogin() {
   const origSetServerListParam = platformCore.setServerListParam;
   platformCore.setServerListParam = function (param) {
     origSetServerListParam.call(this, param);
-    if (LOGIN_MODE) return; // 登录模式：不回放缓存 token，保持游戏自身扫码登录流程
     // 【新鲜凭证优先于缓存回放】游戏只在本次已拿到 code（app_code / 手机验证码 / QQ 弹窗回传的
     // access_token+openid）时才填 param.code，见 PlatformWebgame.setServerListParam 的 `n && t && a` 分支。
     // 此时再用缓存 token 覆写 param.token/platform，会发出“新鲜 code + 陈旧 platform”的杂交请求，
     // 平台侧对不上→ServerList 被拒→登录卡在 99%（onServerListSuccess 才是推进进度与存 token 的地方）。
     // 不矛盾于免扫码：登录成功时游戏自身的 saveServerToken 会 `del("app_code")`，下次启动 param.code 本就为空，
     // 回放照旧生效。
+    // 捕获必须早于 LOGIN_MODE 返回：登录模式只跳过「回放缓存 token」，不能跳过「存下新鲜 code」，
+    // 否则登录模式首登的 webgameqq 账号重开时回放拿不到 app_webgameqqCode，ServerList 缺 code 卡 99%。
     if (param.code) {
       if (param.platform === 'webgameqq') localStore.set('app_webgameqqCode', param.code);
       return;
     }
+    if (LOGIN_MODE) return; // 登录模式：不回放缓存 token，保持游戏自身扫码登录流程
     const token = localStore.get('app_serverToken');
     if (token) {
       const platform = CryptoJS.enc.Utf8.stringify(CryptoJS.enc.Base64.parse(token)).split(',')[1];
