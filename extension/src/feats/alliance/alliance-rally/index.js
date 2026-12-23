@@ -1134,9 +1134,9 @@ function announceDailyLimit(key, label) {
 /**
  * 当前面板展示的“今日已参与”纯计数：只返数字本体（无 / 上限后缀），与自动打野 huntlist「已打」格同口径，
  * 保持一列窄格内容不撑宽（上限信息已可由同一行的「每日上限」 input 直接看到）。
- * 纯展示函数：不再调 rollDateIfNeeded——首次渲染（mountUI→get）早于异步读盘完成，
- * 旧实现在 UI 路径上触发日期改写+落盘尝试，弹出误报的 skip-save warn。
- * 未读回时借这次渲染补发一次加载，并显示占位符（计数读回后随面板下次刷新更新）。
+ * 首次渲染（mountUI→get）早于异步读盘完成：dailyStateLoaded 闸门必须在 roll 之前——未读回时借这次渲染
+ * 补发一次加载并显示占位符（旧实现 UI 路径抢先 roll 改写日期，弹出误报的 skip-save warn）。
+ * 已读回后读前踢一次跳日归零（同 auto-hunt todayText 口径）：0 点驻留面板无人走集结主干时即收敛，不显昨日旧账。
  * @param {string} key 目标 key
  * @returns {string}
  */
@@ -1145,6 +1145,7 @@ function formatToday(key) {
     ensureDailyLoaded();
     return '-';
   }
+  rollDateIfNeeded();
   return String(dailyState.counts[key] | 0);
 }
 

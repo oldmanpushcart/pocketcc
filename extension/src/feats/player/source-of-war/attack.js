@@ -27,7 +27,7 @@ import { Battle } from '../../../core/battle.js';
 import { march } from '../../../core/march.js';
 import { todayStr, safeStringify } from './util.js';
 
-import { CMD_GET_BOSS_INFO_V2, CMD_MARCH_WORLD_POINT } from './constants.js';
+import { CMD_GET_BOSS_INFO_V2, CMD_MARCH_WORLD_POINT, PUSH_SOW_DAY_RESET } from './constants.js';
 
 /** @type {ReturnType<createLog>} 模块日志器（tag 与领奖链一致，便于聚合阅读） */
 const log = createLog('SOURCE-OF-WAR');
@@ -183,8 +183,9 @@ export class AttackFlow {
     this.justAttacked = false;
     /** @type {number} 英雄互斥拒后暂缓再派 902 的墙钟截止时刻（毫秒）；0=未退避 */
     this.heroBusyUntil = 0;
-    // march.onHomeReturn 复播回调需绑 this（全局单点订阅、非 ctx 级）
+    // march.onHomeReturn 复播回调需绑 this（全局单点订阅、非 ctx 级）；21924 push 回调同理
     this.onHomeArrived = this.onHomeArrived.bind(this);
+    this.onSowDayReset = this.onSowDayReset.bind(this);
     /** @type {Function|null} march.onHomeReturn 退订句柄（防重激活重复注册） */
     this._offHomeReturn = null;
   }
@@ -233,6 +234,36 @@ export class AttackFlow {
   }
 
   /**
+   * 落盘当日攻打计数（未读回盘上数据前绝不写盘：内存 count 很可能是假象，整块写回会覆掉盘上真值）。
+   */
+  persistDaily() {
+    if (!this.dailyStateLoaded) return;
+    Promise.resolve(
+      storage.data.set(DAILY_STATE_NAME, {
+        date: this.dailyState.date,
+        count: this.dailyState.count,
+      }),
+    ).catch(function (err) {
+      log.warn('daily state save failed. %s', err && err.message);
+    });
+  }
+
+  /**
+   * 读路径跳日归零：已读回后日期一变即清今日计数并落盘。
+   * 未读回前不动内存 date/count：此时 date='' 必然≠today，抢先改写会留下 date/count 与盘不一致的半截态。
+   * @returns {boolean} 是否发生了跨日归零
+   */
+  rollDailyIfNeeded() {
+    if (!this.dailyStateLoaded) return false;
+    var today = todayStr();
+    if (this.dailyState.date === today) return false;
+    this.dailyState.date = today;
+    this.dailyState.count = 0;
+    this.persistDaily();
+    return true;
+  }
+
+  /**
    * 攻打成功后计数 +1 并落盘（写失败不阻断主流程），顺带推面板刷新今日计数
    */
   bumpDailyCount() {
@@ -241,26 +272,47 @@ export class AttackFlow {
       this.dailyState.count = 0;
     }
     this.dailyState.count = (this.dailyState.count | 0) + 1;
-    if (this.dailyStateLoaded) {
-      Promise.resolve(
-        storage.data.set(DAILY_STATE_NAME, {
-          date: this.dailyState.date,
-          count: this.dailyState.count,
-        }),
-      ).catch(function (err) {
-        log.warn('daily state save failed. %s', err && err.message);
-      });
-    }
+    this.persistDaily();
     bus.emit(EVT.UI_REFRESH);
   }
 
   /**
-   * 面板展示的「今日」攻打进度：已打 N/上限。纯展示函数，未读回时显示占位符。
+   * 面板展示的「今日」攻打进度：已打 N/上限。未读回时显示占位符。
+   * 读前踢一次跳日归零（同 auto-hunt todayText 口径）：归零只挂在 loadDaily/攻打成功上，
+   * 额度打满过夜或停手跨 0 点时无人 roll，面板会整夜显示昨日旧账。
    * @returns {string}
    */
   formatToday() {
     if (!this.dailyStateLoaded) return '—';
+    this.rollDailyIfNeeded();
     return '已打 ' + (this.dailyState.count | 0) + '/' + DAILY_LIMIT;
+  }
+
+  /**
+   * push 21924 回调（每日重置/登录全量快照）：跨日即把本地攻打账滚到新一天，并以服务器 attackCount
+   * 作为今日起点（玩家手动攻打同样占每日总额度）；同日只增不减，不把脚本已记的次数往回写。
+   * 收到即推面板刷新，驻留面板的「今日攻打」不必等开面板读路径才转 0。
+   * @param {object} ev net 推送事件
+   */
+  onSowDayReset(ev) {
+    if (!this.alive()) return;
+    if (this.dailyStateLoaded) {
+      var d = ev && ev.data;
+      var serverCount =
+        d && typeof d.attackCount === 'number' ? Math.max(0, d.attackCount | 0) : -1;
+      var today = todayStr();
+      var changed = false;
+      if (this.dailyState.date !== today) {
+        this.dailyState.date = today;
+        this.dailyState.count = serverCount >= 0 ? Math.min(DAILY_LIMIT, serverCount) : 0;
+        changed = true;
+      } else if (serverCount > (this.dailyState.count | 0)) {
+        this.dailyState.count = Math.min(DAILY_LIMIT, serverCount);
+        changed = true;
+      }
+      if (changed) this.persistDaily();
+    }
+    bus.emit(EVT.UI_REFRESH);
   }
 
   // ── 窗口排表 ──────────────────────────────────────────────────────
@@ -728,11 +780,11 @@ export class AttackFlow {
   }
 
   /**
-   * 起攻打链：复位在场/在飞态 → 挂 march.onHomeReturn 到家唤醒 → 读回当日额度 → 首个 tick 立即跑（判位/攻打）。
-   * @param {object} _ctx reactor 上下文（本链不消费）
+   * 起攻打链：复位在场/在飞态 → 挂 march.onHomeReturn 到家唤醒 → 订阅 21924 每日重置 → 读回当日额度 → 首个 tick 立即跑（判位/攻打）。
+   * @param {object} ctx reactor 上下文（只用其 on.push 订阅每日重置推送）
    * @returns {Promise<void>}
    */
-  async start(_ctx) {
+  async start(ctx) {
     this.scanning = false;
     this.liveUntil = 0; // 清在场标记，首次扫描重新以 9956 回包 alive/finishTime 认定
     this.lastPushScanAt = 0;
@@ -742,6 +794,10 @@ export class AttackFlow {
     // BOSS 行军到家即补派下一次（全局单点 10019；先退再挂防 resume 重激活重复注册）
     if (this._offHomeReturn) this._offHomeReturn();
     this._offHomeReturn = march.onHomeReturn(this.onHomeArrived);
+    // 每日重置/登录全量推送（21924）：跨日就地滚清本地攻打账并刷新面板（退订由 reactor 在 pause 统一摘除）
+    if (ctx && ctx.on && typeof ctx.on.push === 'function') {
+      ctx.on.push(PUSH_SOW_DAY_RESET, this.onSowDayReset);
+    }
     await this.loadDaily();
     if (!this.alive()) return;
     if (this.quotaLeft() <= 0) {

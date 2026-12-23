@@ -429,6 +429,18 @@ function pokePanel() {
   bus.emit(EVT.UI_REFRESH);
 }
 
+/**
+ * 面板「今日已打」取值：未读回盘上统计时显占位符，不谎报 0。
+ * 读前踢一次跳日归零（同 auto-hunt todayText 口径）：归零只挂在 cyclePass 上，0 点驻留面板或停拍时
+ * 读路径补踢一次即可收敛到新一天；day.loaded 闸门必须在 ensureDay 之前（未读回不得改写/落盘）。
+ * @returns {string}
+ */
+function todayText() {
+  if (!day.loaded) return '—';
+  ensureDay();
+  return String(day.claimed);
+}
+
 // ── 配置归一 ────────────────────────────────────────────────────────
 /**
  * 面板原始配置 → 归一化运行时配置（toModuleCfg 产出；configure 只整体赋值、绝不二次归一）。
@@ -1733,9 +1745,7 @@ function buildFields() {
       label: '今日已打',
       type: 'text',
       status: true,
-      get: function () {
-        return day.loaded ? String(day.claimed) : '—';
-      },
+      get: todayText,
     },
     {
       // number 渲染器只渲染 label（title/hint/max 都不吐），故 label 只留字段名，闸门口径记在这里：
