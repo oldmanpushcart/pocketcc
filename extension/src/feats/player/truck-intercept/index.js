@@ -50,7 +50,7 @@ import { bus, EVT } from '../../../core/bus.js';
 import { storage } from '../../../core/storage.js';
 import { reactor } from '../../../core/reactor.js';
 import { netApi } from '../../../core/net.js';
-import { Battle } from '../../../core/battle.js';
+import { Battle, marchTroopCount } from '../../../core/battle.js';
 import { bits, l10n, gameData } from '../../../core/game-api.js';
 import { item } from '../../../core/item.js';
 import { createCycle } from '../../../core/cycle.js';
@@ -526,15 +526,15 @@ function dailyLeft() {
 
 // ── 编队 ────────────────────────────────────────────────────────────────
 /**
- * 从战斗预设造 6476 troop（heroList:[{heroId}] / armyPosList:[{pos,armyId,armyNum}] / formationV2）。
+ * MarchData → 6476 troop 投影（纯函数；heroList:[{heroId}] / armyPosList:[{pos,armyId,armyNum}]
+ *   / formationV2 + 有补位兵时的 extraArmyPos:{pos:0,armyId,armyNum}）。
  * battle 产出的 heroList 是纯 id 数组、armyListNew 即 armyPosList 口径，这里做字段名/形态适配。
- * 出兵口径＝活动派兵（adjust({ignoreMarched:true})）：兵池变小（战损等）时按实时额度校准每格数量，
- *   不再直接复用满编 raw——raw 的 num 是预设保存时的快照上限，超发会被服务端拒绝导致出兵失败。
+ * 空兵判据按 marchTroopCount（九宫格 + 补位格），补位兵在场时同样可派。
+ * @param {object|null} data Battle 产出的 MarchData
  * @returns {object|null} 无兵可派返回 null
  */
-function buildTroop() {
-  var data = new Battle().plan().preset(presetIdx).adjust({ ignoreMarched: true }).build();
-  if (!data || !data.armyListNew || !data.armyListNew.length) return null;
+export function troopFromPlan(data) {
+  if (!data || marchTroopCount(data) <= 0) return null;
   var armyPosList = data.armyListNew.map(function (a) {
     var e = { pos: a.pos | 0, armyId: a.armyId, armyNum: a.armyNum | 0 };
     if (a.heroCap) e.heroCap = a.heroCap;
@@ -544,7 +544,26 @@ function buildTroop() {
   var heroList = (data.heroList || []).map(function (id) {
     return { heroId: id };
   });
-  return { heroList: heroList, armyPosList: armyPosList, formationV2: data.formationV2 | 0 };
+  var troop = { heroList: heroList, armyPosList: armyPosList, formationV2: data.formationV2 | 0 };
+  if (data.extraArmy && data.extraArmy.armyId) {
+    troop.extraArmyPos = {
+      pos: 0,
+      armyId: data.extraArmy.armyId,
+      armyNum: data.extraArmy.armyNum | 0,
+    };
+  }
+  return troop;
+}
+
+/**
+ * 从战斗预设造 6476 troop。
+ * 出兵口径＝活动派兵（adjust({ignoreMarched:true})）：兵池变小（战损等）时按实时额度校准每格数量，
+ *   不再直接复用满编 raw——raw 的 num 是预设保存时的快照上限，超发会被服务端拒绝导致出兵失败。
+ * @returns {object|null} 无兵可派返回 null
+ */
+function buildTroop() {
+  var data = new Battle().plan().preset(presetIdx).adjust({ ignoreMarched: true }).build();
+  return troopFromPlan(data);
 }
 
 // ── 战力/军种探测 + 克制判定 ──────────────────────────────

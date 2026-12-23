@@ -52,7 +52,7 @@ import { createLog } from '../../../core/log.js';
 import { reactor } from '../../../core/reactor.js';
 import { gameData } from '../../../core/game-api.js';
 import { storage } from '../../../core/storage.js';
-import { Battle } from '../../../core/battle.js';
+import { Battle, marchTroopCount } from '../../../core/battle.js';
 import { march } from '../../../core/march.js';
 import { createCycle } from '../../../core/cycle.js';
 import { battlePresetOptions } from '../../../core/preset-label.js';
@@ -499,7 +499,7 @@ const cycle = createCycle({
  */
 function buildTroop() {
   var plan = new Battle().plan().preset(MCFG.preset).adjust().build();
-  if (!plan.armyListNew || !plan.armyListNew.length) {
+  if (!plan || marchTroopCount(plan) <= 0) {
     // 该预设的兵此刻都在途（多半是上一只熊还没打完）——串行信号，属高频自愈，debug 不刷屏
     log.debug(
       'preset #%d troops all dispatched (finish prev bear first), skip attack.',

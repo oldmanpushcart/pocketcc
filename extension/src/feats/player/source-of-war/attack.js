@@ -23,7 +23,7 @@ import { bus, EVT } from '../../../core/bus.js';
 import { storage } from '../../../core/storage.js';
 import { l10n, gameConf } from '../../../core/game-api.js';
 import { isCombat } from '../../../core/mode.js';
-import { Battle } from '../../../core/battle.js';
+import { Battle, marchTroopCount } from '../../../core/battle.js';
 import { march } from '../../../core/march.js';
 import { todayStr, safeStringify } from './util.js';
 
@@ -694,7 +694,7 @@ export class AttackFlow {
     // planner 保留 MarchPlan（heroStatus() 是它身上的方法）；plan 是 build() 投影出的 MarchData 普通对象
     var planner = new Battle().plan().preset(preset).adjust();
     var plan = planner.build();
-    if (!plan.armyListNew.length) {
+    if (marchTroopCount(plan) <= 0) {
       log.debug('preset %d has no dispatchable army, skip. bossId=%d', preset, boss.bossId);
       return;
     }

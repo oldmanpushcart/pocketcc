@@ -110,7 +110,7 @@ import { game } from '../../../core/game.js';
 import { march as marchApi, gameConf, gameData, l10n, ui } from '../../../core/game-api.js';
 import { reactor } from '../../../core/reactor.js';
 import { isTypingTarget } from '../../../core/hotkeys.js';
-import { Battle } from '../../../core/battle.js';
+import { Battle, marchTroopCount } from '../../../core/battle.js';
 import { march } from '../../../core/march.js';
 import { SKIN_MARCH_GAP_MS } from '../../../core/march-rhythm.js';
 import { createTouchBar, normalizeTouchBarMode, normalizeTouchBarSlots } from './touch-bar.js';
@@ -2056,7 +2056,7 @@ async function attackFlow(spec, target, planList, branch, comp) {
       return;
     }
 
-    if (!marchData.armyListNew.length) {
+    if (marchTroopCount(marchData) <= 0) {
       log.warn('no army to dispatch, abort. key=%s;step=%d;kind=%s', spec.key, i + 1, step.kind);
       await revertSkinOnAbort(full, swap);
       return;

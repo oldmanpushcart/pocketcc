@@ -93,7 +93,7 @@ import { reactor } from '../../../core/reactor.js';
 import { bus, EVT } from '../../../core/bus.js';
 import { storage } from '../../../core/storage.js';
 import { l10n, gameData } from '../../../core/game-api.js';
-import { Battle } from '../../../core/battle.js';
+import { Battle, marchTroopCount } from '../../../core/battle.js';
 import { march } from '../../../core/march.js';
 import { createCycle } from '../../../core/cycle.js';
 import { battlePresetOptions } from '../../../core/preset-label.js';
@@ -938,7 +938,7 @@ async function sendZeroMarch(t, marchType) {
  */
 function buildPlan(preset) {
   var plan = new Battle().plan().preset(preset).adjust().build();
-  if (!plan.armyListNew.length) return null;
+  if (marchTroopCount(plan) <= 0) return null;
   if (plan.presetHasHeroes && !plan.heroList.length) return null;
   return plan;
 }

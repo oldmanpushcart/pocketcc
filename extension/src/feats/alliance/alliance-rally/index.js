@@ -66,7 +66,7 @@ import { gameConf, gameData, l10n } from '../../../core/game-api.js';
 import { reactor } from '../../../core/reactor.js';
 import { storage } from '../../../core/storage.js';
 import { bus, EVT } from '../../../core/bus.js';
-import { Battle } from '../../../core/battle.js';
+import { Battle, marchTroopCount } from '../../../core/battle.js';
 import { march } from '../../../core/march.js';
 import { createSnapshotPool } from '../../../core/snapshot-pool.js';
 import { battlePresetOptions } from '../../../core/preset-label.js';
@@ -1277,9 +1277,10 @@ async function joinFlow(key, teamId, expireTime, label) {
   var dailyLimit = (cfg.targets[key] && cfg.targets[key].dailyLimit) | 0;
   var marchData;
   if (preset > 0) {
-    // 战斗预设整队参战：排除在途、容量按重算器校准；不可用（无兵 / 英雄全外派）跳过本次，不回退单兵
-    marchData = new Battle().plan().preset(preset).adjust().build();
-    if (!marchData.armyListNew.length) {
+    // 战斗预设整队参战：排除在途、容量按重算器校准；不可用（无兵 / 英雄全外派）跳过本次，不回退单兵。
+    // 显式 autoFill:false：保留「预设兵不可用→放弃本次」原语义，不换兵补位参战
+    marchData = new Battle().plan().preset(preset).adjust({ autoFill: false }).build();
+    if (marchTroopCount(marchData) <= 0) {
       log.info(
         'preset has no army, abandon. target=%s;teamId=%s;preset=%d',
         targetName,
@@ -1314,12 +1315,15 @@ async function joinFlow(key, teamId, expireTime, label) {
   var ret = await sendJoin(teamId, marchData);
   if (ret.ok) {
     bumpDailyCount(key);
+    var leadArmyId = marchData.armyListNew.length
+      ? marchData.armyListNew[0].armyId
+      : (marchData.extraArmy && marchData.extraArmy.armyId) || 0;
     log.info(
       'join ok. target=%s;teamId=%s;preset=%d;armyId=%d;today=%d;limit=%d',
       targetName,
       teamId,
       preset,
-      marchData.armyListNew[0].armyId,
+      leadArmyId,
       dailyState.counts[key] | 0,
       dailyLimit,
     );
@@ -1349,29 +1353,33 @@ async function joinFlow(key, teamId, expireTime, label) {
 
 /**
  * 发送 1204 加入集结。永不 reject。
+ * 与游戏 RealNBattleModel.Join_PVP_AllianceAssembly 对齐：有补位兵时条件附 extraArmy（{armyId, armyNum}）。
  * @param {string} teamId 集结队伍 id
  * @param {object} marchData Battle 产出的 MarchData
  * @returns {Promise<Ret>} code=1204 状态码
  */
 async function sendJoin(teamId, marchData) {
-  return net.sendGuarded(
-    CMD_ASSEMBLY_JOIN,
-    {
-      marchType: MARCH_TYPE_JOIN,
-      teamId: teamId,
-      armyList: marchData.armyListNew,
-      armyListNew: marchData.armyListNew,
-      heroList: marchData.heroList,
-      trapList: marchData.trapList,
-      formation: 0,
-      formationV2: marchData.formationV2,
+  var body = {
+    marchType: MARCH_TYPE_JOIN,
+    teamId: teamId,
+    armyList: marchData.armyListNew,
+    armyListNew: marchData.armyListNew,
+    heroList: marchData.heroList,
+    trapList: marchData.trapList,
+    formation: 0,
+    formationV2: marchData.formationV2,
+  };
+  if (marchData.extraArmy && marchData.extraArmy.armyId) {
+    body.extraArmy = {
+      armyId: marchData.extraArmy.armyId,
+      armyNum: marchData.extraArmy.armyNum | 0,
+    };
+  }
+  return net.sendGuarded(CMD_ASSEMBLY_JOIN, body, {
+    onError: function (err) {
+      log.warn('join send error. teamId=%s', teamId, err);
     },
-    {
-      onError: function (err) {
-        log.warn('join send error. teamId=%s', teamId, err);
-      },
-    },
-  );
+  });
 }
 
 /**
