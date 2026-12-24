@@ -51,6 +51,11 @@
  * 时段闸（按种类生效）：时段外 allowedKinds 恒收窄为 ['relic']——撤田只撤「不被允许的种类」，
  * 遗迹田保留在田、缺位的遗迹行照常补下；kind 未知时按 marchType=26→机械、targetType=38/itemId 组 15→遗迹、坐标反查池子判定。
  *
+ * 地图闸（不是赛季闸）：遗迹/机械/普通与三个扫描器一律按「此刻在 KVK 图上」判（worldState.mapKind，mapType 口径），
+ * 不按赛季位——永恒八国整季都能在本服图与 KVK 图之间来回切，按赛季位会在回本服时把本服的遗迹/机械/时段整批关掉。
+ * KVK 图上没有遗迹田（遗迹只由本服图邮件刷新），机械与普通都有；机械田活表按图打标，免本服坐标串到 KVK 图上去派兵。
+ * 例外：1029 与 RESOURCE 可见口径是服务端搜索配置（与站在哪张图无关），仍走赛季位。
+ *
  * 撤田全局不变量：**遗迹田（6 级田）永不撤回**，三个撤田出口一律受此闸——时段外只撤机械/普通（recallAllFarms 硬闸）、
  * 升级抢田跳过遗迹行（upgradePass）、发射井为自己腾队列时把遗迹田剔出候选（launch-silo 走 core/resource.isRelicTarget）。
  * 识别走单一判据 core/resource.isRelicTarget：targetType=38（与 901 pointType 同轴，报文实证 856 条目恒带：普通田 4/遗迹田 38）
@@ -69,7 +74,7 @@
  * （下田/换田判定都在 cyclePass 里；旧实现只「池子变大」才踢，零新点的收尾拍不重评，而扫图期间别的队已可能先落子）。
  * 子引擎 mech-build 的 install/configure/run/pause 由本 feat 生命周期统一转发（不独立注册 reactor）。
  */
-import { parseData, sleep } from '../../../core/util.js';
+import { parseData, sleep, CODE_NOT_SENT } from '../../../core/util.js';
 import { createLog } from '../../../core/log.js';
 import { reactor } from '../../../core/reactor.js';
 import { storage } from '../../../core/storage.js';
@@ -77,6 +82,9 @@ import { bus, EVT } from '../../../core/bus.js';
 import { Battle, marchTroopCount } from '../../../core/battle.js';
 import { march } from '../../../core/march.js';
 import { createCycle } from '../../../core/cycle.js';
+import { kvk } from '../../../core/game-api.js';
+import { worldState } from '../../../core/world/state.js';
+import { neutralClaims } from '../../../core/neutral-claims.js';
 import {
   KIND,
   KIND_ORDER,
@@ -101,7 +109,11 @@ import { heroIcon } from '../../../core/acl/hero-icon.js';
 import { l10n } from '../../../core/acl/l10n.js';
 import { presetLabel } from '../../../core/preset-label.js';
 
-import { CMD_MARCH_WORLD_POINT } from './constants.js';
+import {
+  CMD_MARCH_WORLD_POINT,
+  CMD_KVK_JUDGE_CITY_IS_CONNECT,
+  CMD_SEARCH_HAMMER_MAXLEVEL,
+} from './constants.js';
 
 /** @type {ReturnType<typeof createLog>} 模块日志器（tag=AUTO-FARM） */
 const log = createLog('AUTO-FARM');
@@ -228,6 +240,109 @@ var reEvalPending = false;
 /** @returns {boolean} 功能是否仍在运行 */
 function aliveFn() {
   return ctxRef ? ctxRef.alive() : false;
+}
+
+/** @returns {boolean} 当前是否在 KVK 战场图上（mapType 口径，不是赛季位）：KVK 图没有遗迹田，机械/普通都有 */
+function onKvkMap() {
+  try {
+    var mk = worldState.mapKind();
+    return (
+      mk === worldState.KIND.kvk_c4 ||
+      mk === worldState.KIND.kvk_c8 ||
+      mk === worldState.KIND.kvk_c8s2
+    );
+  } catch (e) {
+    return false;
+  }
+}
+
+/**
+ * 赛季位（eightServerType）：只给「服务端搜索配置」这类与站在哪张图无关的轴用——
+ * 1029 最低等级与 RESOURCE 表可见口径都按服务端类型算，回本服图也照旧；
+ * 漏发会让老服受限族在本服图 fail-closed 到 6 级、906 直接无候选。
+ * @returns {boolean}
+ */
+function inKvkSeason() {
+  try {
+    return !!(kvk && typeof kvk.isKVK === 'function' && kvk.isKVK());
+  } catch (e) {
+    return false;
+  }
+}
+
+/** @returns {boolean} 本服图专属玩法（遗迹扫图/机械田建造/悬赏）是否可运行：永恒八国整季都能切回本服图 */
+function homeAliveFn() {
+  return aliveFn() && !onKvkMap();
+}
+
+/** @type {Object<string, number>} KVK 1463 不连通点 → 解禁时刻（毫秒）；命中期间不再探该点 */
+var kvkBlockedUntil = {};
+/** @type {number} 上次发 1029 的时刻（毫秒）：未加载时 60s 内不重发 */
+var lastHammerAt = 0;
+
+/**
+ * KVK 资源搜索前置 1029（只读）：拉雷神矿可见标记/最低等级。老服受 DATACONFIG 1341 限型时，
+ * 未加载会让 minLevelForFamily fail-closed 到 6、906 直接无候选；已加载/非老服一律零发包。
+ * 闸走赛季位而不是地图位：那是服务端搜索配置（与 RESOURCE 可见口径同轴），回本服图照样生效。
+ */
+function ensureKvkSearchInfo() {
+  if (!inKvkSeason() || !net || typeof net.sendGuarded !== 'function') return Promise.resolve();
+  try {
+    if (kvk.searchHammerInfo && kvk.searchHammerInfo()) return Promise.resolve();
+    if (!kvk.isOriginServer || !kvk.isOriginServer()) return Promise.resolve();
+  } catch (e) {
+    return Promise.resolve();
+  }
+  var wall = Date.now();
+  if (wall - lastHammerAt < 60 * 1000) return Promise.resolve();
+  lastHammerAt = wall;
+  return net.sendGuarded(CMD_SEARCH_HAMMER_MAXLEVEL, {}, {}).then(
+    function (ret) {
+      var data = ret && ret.ok ? parseData(ret.data) : null;
+      if (!data || !kvk.setSearchHammerInfo || !kvk.setSearchHammerInfo(data)) {
+        log.debug('1029 search hammer info unreadable, keep fail-closed.');
+      }
+    },
+    function () {},
+  );
+}
+
+/**
+ * KVK 连通性只读前置（1463）：902 前确认该坐标可达。永不 reject；失败一律视为不可连接。
+ * @param {number} x
+ * @param {number} y
+ * @returns {Promise<boolean>}
+ */
+async function judgeKvkConnect(x, y) {
+  if (!net || typeof net.sendGuarded !== 'function') return false;
+  // kvkGather 也在用 1463：同号在途时 sendGuarded 会回 CODE_NOT_SENT，别把它误判成「不可连接」而封点
+  for (var w = 0; w < 20 && net.isSending && net.isSending(CMD_KVK_JUDGE_CITY_IS_CONNECT); w++) {
+    await sleep(100, ctxRef && ctxRef.signal);
+  }
+  var ret = await net.sendGuarded(CMD_KVK_JUDGE_CITY_IS_CONNECT, { x: x, y: y }, {});
+  if (!ret || ret.code === CODE_NOT_SENT) return false;
+  var data = parseData(ret.data);
+  if (data && typeof data === 'object' && data.s != null && Number(data.s) !== 0) return false;
+  return ret.ok === true || ret.code === 0;
+}
+
+/**
+ * KVK 不连通点短退避：写 run 期黑名单，5 分钟后自动解禁（避免一次瞬断把好点钉死整局）。
+ * @param {number} x
+ * @param {number} y
+ */
+function blockKvkPoint(x, y) {
+  var key = (x | 0) + ',' + (y | 0);
+  kvkBlockedUntil[key] = Date.now() + 5 * 60 * 1000;
+  blacklist.add(x, y);
+  var timer = setTimeout(
+    function () {
+      if (kvkBlockedUntil[key]) delete kvkBlockedUntil[key];
+      blacklist.del(x, y);
+    },
+    5 * 60 * 1000,
+  );
+  if (timer && typeof timer.unref === 'function') timer.unref();
 }
 
 /** @param {object} o @returns {boolean} 是否自有属性 */
@@ -363,8 +478,9 @@ function normalizeTimeRanges(raw) {
   return out;
 }
 
-/** @returns {boolean} 时段闸是否生效（勾了启用且至少一行有效时段） */
+/** @returns {boolean} 时段闸是否生效（KVK 图上不生效：避免时段外去撤中立区队伍；切回本服图即时恢复） */
 function windowActive() {
+  if (onKvkMap()) return false;
   return !!(MCFG.timeWindowEnabled && MCFG.timeRanges && MCFG.timeRanges.length);
 }
 
@@ -424,11 +540,12 @@ function msToNextWindowEdge() {
 }
 
 /**
- * 全局允许的种类（时段闸）：时段内/未启用 → 全部；时段外 → 恒只留遗迹（遗迹田不受时段限制是固定行为，
- * 既不被撤、也照常允许补下）。
+ * 全局允许的种类（时段闸）：KVK 图上没有遗迹田（遗迹只由本服图邮件刷新），机械/普通都有；
+ * 本服图按时段：时段内/未启用 → 全部，时段外 → 恒只留遗迹。
  * @returns {string[]}
  */
 function globalAllowedKinds() {
+  if (onKvkMap()) return [KIND.TOWER, KIND.NORMAL];
   if (!windowActive() || inFarmWindow()) return KIND_ORDER.slice();
   return [KIND.RELIC];
 }
@@ -558,12 +675,15 @@ function isForeignMarch(presetHeroes, marchHeroes) {
 // ── 在途行军（856 权威源） ──────────────────────────────────────────
 /**
  * 本人全部采集行军（marchType 3/26）。走 core/march.list()（封装 856，视口无关，Home 同样返回）。
- * 永不 reject：失败回 []（本轮视作无在途，由自由名额/预设在两道闸兜底）。
- * @returns {Promise<Array<object>>}
+ * 用 probe 口径区分「真的没有行军」与「856 没回」：856 超时回空列表会假性清空对账账本、
+ * 让在途田被当成缺位再派一队（实录 18 连超时 → 64 次 heroes not released 空转），故失败回 null 由调用方跳过本轮。
+ * @returns {Promise<Array<object>|null>} null=856 不可用（无权威源，本轮不对账）
  */
 async function fetchMyFarmMarches() {
   await bountyFarm.ready(); // 悬赏账本单飞加载完成再对账：防 owns() 判据在首拍拿到空账本（跨会话账本被误认领）
-  var ms = await march.list();
+  var probe = await march.list({ probe: true });
+  if (!probe.ok) return null;
+  var ms = probe.list || [];
   var out = [];
   for (var i = 0; i < ms.length; i++) {
     var m = ms[i];
@@ -681,6 +801,7 @@ function reconcileLedger(marches, allRules, allow) {
       // preset 一致性闸：行被增删/改预设后，旧条目可能已属于别的行；不销位就会把别人的田钉死在本行
       if (e.preset != null && (e.preset | 0) !== (row.preset | 0)) {
         log.debug('drop ledger slot: preset changed. row=%d %d->%d', idx, e.preset, row.preset);
+        if (e.marchId) neutralClaims.releaseOwned({ marchId: e.marchId }, 'autoFarm');
         changed = true;
         continue;
       }
@@ -688,7 +809,16 @@ function reconcileLedger(marches, allRules, allow) {
       if (!hit || !isGather(hit.marchType | 0)) {
         // 撤回来的行军已转返程（856 不再算占田）≠ 田位空了：英雄还在回城路上，此刻放开钉位本行就立刻被算缺位重派。
         // 保留「待归队」占位直到回城推送（releaseRecallSlot）；超时则当作漏推交回常规移除，避免永久钉死一行。
-        if (e.recalledAt && Date.now() - e.recalledAt < cfg.recallHomeMaxMs) keep.push(e);
+        if (e.recalledAt && Date.now() - e.recalledAt < cfg.recallHomeMaxMs) {
+          keep.push(e);
+          continue;
+        }
+        if (e.marchId) neutralClaims.releaseOwned({ marchId: e.marchId }, 'autoFarm');
+        continue;
+      }
+      // kvkGather 已登记的中立区队在途：即使是同英雄预设也不得认领/钉位（两个 feat 共用一张世界图）
+      if (hit.marchId && neutralClaims.ownerOfMarch(hit.marchId) === 'kvkGather') {
+        log.debug('drop ledger slot held by kvkGather. row=%d marchId=%s', idx, hit.marchId);
         continue;
       }
       // 撤回了却在 856 里仍占着田 = 撤回未真生效（应答 ok 但状态未变/时序竞争）：撤掉待归队标记回到常规判定
@@ -737,6 +867,10 @@ function reconcileLedger(marches, allRules, allow) {
         e.gatheredAt = Date.now();
         changed = true;
       }
+      // 刷新页/重连后共享在途登记是空的：按 856 真相补登，kvkGather 才能认出这是 autoFarm 的普通田
+      // 仅 KVK 世界图登记：本服图不产生中立区在途，登记只会变成换图后挥不掉的僵尸占用
+      if (onKvkMap() && hit.marchId)
+        neutralClaims.claim({ x: hit.x, y: hit.y, owner: 'autoFarm', marchId: hit.marchId });
       keep.push(e);
     }
     if (keep.length !== arr.length) changed = true;
@@ -744,6 +878,9 @@ function reconcileLedger(marches, allRules, allow) {
     else delete ledger[key];
   }
   // 认领孤儿采集行军（跨页面刷新/手动下的田也算数）
+  // KVK 不认领：刷新页后共享在途登记是空的，同英雄预设的中立区队会被误钉进本服规则行；
+  // 本 feat 在 KVK 自己派的队已由账本（落盘）+ 856 命中保留，无需孤儿认领。
+  if (onKvkMap()) return changed;
   var claimed = {};
   for (var k2 in ledger) {
     var a2 = ledger[k2] || [];
@@ -758,6 +895,8 @@ function reconcileLedger(marches, allRules, allow) {
     if (claimed[mid]) continue;
     // 悬赏下田的自有行军（无英雄单兵）：不认领——isForeignMarch 双侧空恒 false，认领会把悬赏田钉进主规则行
     if (bountyFarm.owns(mid)) continue;
+    // kvkGather 的中立区队：共用一张世界图，绝不认领（也不能被 recallFarm 以外的地方撤回）
+    if (neutralClaims.marchClaimedByOther(mid, 'autoFarm')) continue;
     var filled = -1;
     for (var r2 = 0; r2 < allRules.length; r2++) {
       if (ledger[r2] && ledger[r2].length) continue;
@@ -1049,6 +1188,27 @@ async function dispatchRows(rows, allow, taken) {
         break;
       }
       var ck = cand.x + ',' + cand.y;
+      var claimedHere = false;
+      // KVK：902 前只读 1463 连通判；不连通点短退避换下一块，不猜着发 902（与 kvkGather 同口径）
+      if (onKvkMap()) {
+        var blockAt = kvkBlockedUntil[ck] | 0;
+        if (blockAt > Date.now()) {
+          blacklist.add(cand.x, cand.y);
+          continue;
+        }
+        if (!(await judgeKvkConnect(cand.x, cand.y))) {
+          blockKvkPoint(cand.x, cand.y);
+          log.info('kvk point not connected, try next. row=%d x=%d y=%d', idx, cand.x, cand.y);
+          continue;
+        }
+        if (neutralClaims.claimedByOther(cand.x, cand.y, 'autoFarm')) {
+          log.debug('point claimed by other feat in flight, skip. x=%d y=%d', cand.x, cand.y);
+          continue;
+        }
+        // 共享在途登记只在 KVK 需要（与 kvkGather 同图去重 + 让 recallFarm 能识别 autoFarm 普通田）
+        neutralClaims.claim({ x: cand.x, y: cand.y, owner: 'autoFarm' });
+        claimedHere = true;
+      }
       // 采集技能装载（行级勾选 skill 时）：先装配（1345 切组2 + 复制组1 + 补采集书）再派兵——
       // 增益在 902 受理瞬间写进行军快照，派完即卸归还书池（借还轮转）；release 必须进 finally，
       // march 报错/中止也不能跳过，否则书被钉死在首批英雄身上后续队借不到（skill-attach 头注释）。
@@ -1070,6 +1230,9 @@ async function dispatchRows(rows, allow, taken) {
         }
       } finally {
         if (skillOn) await skillAttach.releaseHeroes(plan.presetHeroIds);
+        if (claimedHere && !(ret && ret.ok)) {
+          neutralClaims.releaseOwned({ x: cand.x, y: cand.y }, 'autoFarm');
+        }
       }
       // 装配快照已写入：面板开着就重绘本卡（面板关着由 pendingRebuild 记账、开面板补），
       // 让「队列技能」区块跟上最新一轮的实装清单
@@ -1087,6 +1250,7 @@ async function dispatchRows(rows, allow, taken) {
             : d.marchId != null
               ? String(d.marchId)
               : '';
+        if (mid) neutralClaims.bindMarch(cand.x, cand.y, mid);
         ledger[idx] = [
           {
             marchId: mid,
@@ -1397,12 +1561,12 @@ const cycle = createCycle({
 /** @type {{kick: function()}} 遗迹田扫图驱动器（与派兵 cycle 解耦：名额/限流不牵连扫图） */
 const relicCycle = createCycle({
   log: log,
-  alive: aliveFn,
+  alive: homeAliveFn,
   run: relicScanRun,
   fallback: relic.MAIL_POLL_MS,
 });
 
-/** @type {{kick: function(), pending: boolean}} 机械田周期重扫驱动器（漏推自愈，不阻塞派兵） */
+/** @type {{kick: function(), pending: boolean}} 机械田周期重扫驱动器（漏推自愈，不阻塞派兵；KVK 图上也扫） */
 const towerCycle = createCycle({
   log: log,
   alive: aliveFn,
@@ -1433,6 +1597,7 @@ function kick(c, why) {
 
 /** @returns {Promise<number>} 遗迹扫图一拍（家族闸取当前面板勾了遗迹的行的全部家族） */
 function relicScanRun() {
+  if (onKvkMap()) return Promise.resolve(relic.MAIL_POLL_MS);
   var want = new Set();
   var rules = MCFG.rules || [];
   for (var i = 0; i < rules.length; i++) {
@@ -1499,11 +1664,15 @@ async function cyclePass() {
   reEvalPending = false; // 同上：抢田重评需求每拍重算，不拿上拍的旧候选结论驱动本轮排程
   var allow = globalAllowedKinds();
   outsideRemaining = 0;
+  // KVK 老服资源搜索受 1029 最低等级约束：先补齐只读状态，再做 906（未加载会 fail-closed 到无候选）
+  await ensureKvkSearchInfo();
+  if (!aliveFn()) return;
   if (windowActive() && !inFarmWindow()) {
     // 时段外：只撤不被允许的种类（遗迹田永不撤，且缺位的遗迹行照常补下）；残留量并入末尾的 backlogActive 统一判定
     var cur = await fetchMyFarmMarches();
     if (!aliveFn()) return;
-    outsideRemaining = await recallAllFarms(cur, allow);
+    // 856 不可用时无权威源：宁可不撤也不按空名单乱撤（撤田依赖真实在途列表）
+    if (cur) outsideRemaining = await recallAllFarms(cur, allow);
   }
 
   var all = MCFG.rules || [];
@@ -1513,6 +1682,12 @@ async function cyclePass() {
   }
   var marches = await fetchMyFarmMarches();
   if (!aliveFn()) return;
+  if (!marches) {
+    // 空名单会被 reconcileLedger 当成「全量缺席」清账、让在途田误判缺位：跳过本轮对账并保持快拍等 856 恢复
+    log.debug('856 unavailable, skip ledger reconcile this cycle.');
+    backlogActive = true;
+    return;
+  }
   if (reconcileLedger(marches, all, allow)) persistLedger();
 
   var taken = occupiedPointSet(marches);
@@ -1566,6 +1741,7 @@ function onFarmMarchGather(m) {
   if (!aliveFn()) return;
   var mt = (m && m.type) | 0;
   if (mt !== KIND_FARM && mt !== KIND_TOWER) return;
+  if (neutralClaims.ownerOfMarch(m && m.id) === 'kvkGather') return;
   var hit = findLedgerEntry(m && m.id);
   if (!hit || hit.entry.gatheredAt) return; // 已钉过：同一条行军的重复边沿不再写盘
   hit.entry.gatheredAt = Date.now();
@@ -1590,6 +1766,9 @@ function onFarmMarchHome(m) {
   if (!aliveFn()) return;
   var mt = (m && m.type) | 0;
   if (mt !== KIND_FARM && mt !== KIND_TOWER) return;
+  // kvkGather 的中立区队回城：不归本 feat 账本管，也不触发本 feat 补派
+  if (neutralClaims.ownerOfMarch(m && m.id) === 'kvkGather') return;
+  neutralClaims.releaseOwned({ marchId: m && m.id }, 'autoFarm');
   // 摘占位前先回查账本：releaseRecallSlot 会把条目 splice 掉，之后就找不到坐标了
   var hit = findLedgerEntry(m && m.id);
   // recalledAt 已钉位说明是我们主动撤的（时段外/升级换田），到家与田好坏无关，不得误解禁
@@ -1626,7 +1805,7 @@ function onAllianceRecordPush(ev) {
  * @param {object} ev net 推送事件（载荷在 ev.data）
  */
 function onRelicMailPush(ev) {
-  if (!aliveFn()) return;
+  if (!homeAliveFn()) return;
   if (relic.onMailPush(ev)) kick(relicCycle, '10264 relic refresh mail');
 }
 
@@ -1652,12 +1831,19 @@ function install(ctx) {
     },
   };
   relic.install(base);
-  tower.install(base);
+  tower.install(
+    Object.assign({}, base, {
+      // 活表按图打标：机械田在 KVK 图与本服图上都有，坐标却是各图各算，混用会拿本服的坐标去 KVK 图派兵
+      mapTag: function () {
+        return onKvkMap() ? 'k' : 'h';
+      },
+    }),
+  );
   normal.install(ctx.net);
   // 机械田建造子引擎：共用 autoFarm 的 net/alive，并把「下田时段」闸以回调形式注入（时段外/停用一律 1032 取消在建）
   mechBuild.install({
     net: ctx.net,
-    alive: aliveFn,
+    alive: homeAliveFn,
     signal: function () {
       return ctxRef && ctxRef.signal;
     },
@@ -1672,7 +1858,7 @@ function install(ctx) {
   // 悬赏下田子引擎：共用 autoFarm 的 net/alive，并复用同一个「下田时段」闸（停用/时段外自动撤回自有行军）
   bountyFarm.install({
     net: ctx.net,
-    alive: aliveFn,
+    alive: homeAliveFn,
     signal: function () {
       return ctxRef && ctxRef.signal;
     },
@@ -1712,7 +1898,8 @@ function configure(partial) {
   }
   if (installed && aliveFn()) {
     kick(cycle, 'configure (panel/storage push)');
-    kick(relicCycle, 'configure (kind selection may change)'); // 种类勾选可能变了 → 立即重评扫图家族闸
+    // 种类勾选可能变了 → 立即重评扫图家族闸；KVK 无本服遗迹/机械扫描，不踢
+    if (!onKvkMap()) kick(relicCycle, 'configure (kind selection may change)');
   }
   return MCFG;
 }
@@ -1736,6 +1923,10 @@ function run(ctx) {
   ledgerLoading = false;
   ledger = {};
   blacklist.clear();
+  kvkBlockedUntil = {};
+  lastHammerAt = 0;
+  // 本服图没有中立区在途：丢掉上一会话遗留的 KVK 登记，免换图后永久占住邻居的中立区点位
+  if (!onKvkMap()) neutralClaims.releaseOwner('autoFarm');
   relic.reset();
   tower.reset();
   normal.reset();
@@ -1753,7 +1944,7 @@ function run(ctx) {
   // 两处盘上扫描结果先回填（刷新页免重扫高危 901、免等 1193），再点火各自的 cycle
   Promise.all([relic.load(), tower.load()]).then(function () {
     if (!aliveFn()) return;
-    kick(relicCycle, 'run (store restored)');
+    if (!onKvkMap()) kick(relicCycle, 'run (store restored)');
     kick(towerCycle, 'run (store restored)');
     kick(cycle, 'run (store restored)');
   });
@@ -1828,7 +2019,7 @@ reactor.register({
     'mailData?', // 遗迹扫图读邮件列表（软依赖：mailManager 由邮件 subpack 载入时挂上，未就绪则扫图 cycle 下拍重探）
   ],
   places: ['base', 'world'],
-  kinds: ['homeland'],
+  kinds: ['homeland', 'kvk'],
   offInCombat: true,
   /**
    * @type {number} 配置版本：v2 起规则行由「资源匹配队伍」改为「队伍匹配资源」
@@ -1876,6 +2067,10 @@ reactor.register({
       familyOptions: RULE_OPTS.familyOptions,
       presetOptions: RULE_OPTS.presetOptions,
       hint: '一行=一支队伍匹配资源：优先级 种类（遗迹>机械>普通）>家族（雷神>石油=粮食>金矿）>等级；发现更优会撤田换田，遗迹田站上后永不撤回。',
+      // 地图级（不是赛季级）：KVK 图上没有遗迹田，机械/普通都有；永恒八国整季可来回切图，渲染时动态取值
+      get kvkMap() {
+        return onKvkMap();
+      },
     },
     {
       key: 'mechBuildEnabled',
@@ -1883,6 +2078,9 @@ reactor.register({
       type: 'checkbox',
       // 面板分段：本行与下行「建造家族」自成一块，靠 section 头的上边框与上下两块隔开
       section: '机械田自动建造',
+      showIf: function () {
+        return !onKvkMap();
+      },
       hint: '同族恒保 1 座；受下田时段控制，时段外/取消勾选会撤回在建塔（已建成保留）；建成立即撤回单兵。关掉整卡不会取消在建。',
     },
     {
@@ -1891,7 +2089,7 @@ reactor.register({
       type: 'multiopts',
       options: familyOptions,
       showIf: function (c) {
-        return !!c.mechBuildEnabled;
+        return !onKvkMap() && !!c.mechBuildEnabled;
       },
       hint: '机械大师可选的资源家族；每族恒保 1 座，到期前自动补建。建造是联盟公共福利，与队伍配置互不牵连。',
     },
@@ -1901,6 +2099,9 @@ reactor.register({
       type: 'checkbox',
       // 面板分段：本行与下行「采集进度」自成一块，紧跟「机械田自动建造」之后
       section: '悬赏下田',
+      showIf: function () {
+        return !onKvkMap();
+      },
       hint: '与机械田建造共享 1 个出征名额（机械田优先）；受下田时段控制。进度 = 游戏推送 + 在途采集量（按行军采速本地推算，与田详情同算法）；达标立即撤回，不足自动续采，已完成任务不再派兵。',
     },
     {
@@ -1909,7 +2110,7 @@ reactor.register({
       type: 'text',
       status: true,
       showIf: function (c) {
-        return !!c.bountyFarmEnabled;
+        return !onKvkMap() && !!c.bountyFarmEnabled;
       },
       get: function () {
         return bountyFarm.statusText();
@@ -1921,13 +2122,16 @@ reactor.register({
       type: 'checkbox',
       // 面板分段：时段字段（启用 / 时段）自成一块，与上面的机械田块再分一刀
       section: '下田时段',
+      showIf: function () {
+        return !onKvkMap();
+      },
     },
     {
       key: 'timeRanges',
       label: '下田时段',
       type: 'timeranges',
       showIf: function (c) {
-        return !!c.timeWindowEnabled;
+        return !onKvkMap() && !!c.timeWindowEnabled;
       },
       hint: '仅在所列时段内下田；时段外撤回机械/普通田，遗迹田不受限。开始>结束视为跨午夜。',
     },

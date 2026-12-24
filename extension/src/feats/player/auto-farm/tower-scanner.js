@@ -12,6 +12,8 @@
  *   全量重拉（MECH_REFRESH_MS=20min 节流，自愈漏推）+ 增量推送（即时补新）+ 老化剔除（ts 超 10h，
  *   实证塔存活 <10h）。此外整表落 storage.slot('autoFarm.tower')：页面刷新先用盘上数据选点，
  *   不必等 1193 回来；扫描时刻 scannedAt 一并落盘，跨会话也能判断"该重扫了"。
+ *   条目另带 map 标签（'h' 本服图 / 'k' KVK 图，记录报文本身没有地图字段，按收记录时所站的图打标）：
+ *   永恒八国整季都能在本服图与 KVK 图之间来回切，机械田两张图都有、坐标各算，混用会把本服坐标当 KVK 图上的塔去派兵。
  *
  * 下田前信息获取（本模块的 verify 闭环）：
  *   901 定点确认该点仍是「本盟已建成、家族匹配」的资源塔（pointType24 & b.st=3 & b.aid=本盟 & bid 家族），
@@ -91,8 +93,8 @@ var aliveFn = function () {
 };
 
 /**
- * 机械田活表：坐标键 "x,y" → {x,y,family,level,ts(建成时刻·服务器秒),seenAt(并入时刻·墙上毫秒)}。
- * @type {Map<string, {x:number,y:number,family:number,level:number,ts:number,seenAt:number}>}
+ * 机械田活表：坐标键 "x,y" → {x,y,family,level,ts(建成时刻·服务器秒),seenAt(并入时刻·墙上毫秒),map('h'/'k')}。
+ * @type {Map<string, {x:number,y:number,family:number,level:number,ts:number,seenAt:number,map:string}>}
  */
 var live = new Map();
 /** @type {boolean} 是否已成功拉过一次 1193（未拉前 pick 会先 await 全量，避免首轮降级） */
@@ -105,6 +107,14 @@ var loadedAt = 0;
 var diskLoaded = false;
 /** @type {boolean} 活表有变更未落盘 */
 var dirty = false;
+/**
+ * 当前地图标签（'h' 本服图 / 'k' KVK 图）：机械田两张图都有、坐标各算，混用会拿本服的坐标去 KVK 图派兵。
+ * 由 feat 注入（判据在 auto-farm/index.js，本模块不碰世界态）；缺省 'h'（历史档只可能来自本服图）。
+ * @type {function():string}
+ */
+var mapTagFn = function () {
+  return 'h';
+};
 /** @type {Object<string, number>} bid → 塔存活时长秒缓存（MAP_BUILDING.duration；查不到存 0） */
 var lifeCache = {};
 /** @type {Object<string, number>} bid → 塔驻军容量上限缓存（MAP_BUILDING.force_capacity；查不到存 0） */
@@ -114,6 +124,15 @@ var capCache = {};
  * @type {Set<string>}
  */
 var occupiedSkipped = new Set();
+
+/** @returns {string} 当前地图标签（'h'/'k'；注入不可用按本服图） */
+function curMapTag() {
+  try {
+    return mapTagFn() === 'k' ? 'k' : 'h';
+  } catch (e) {
+    return 'h';
+  }
+}
 
 /**
  * 复刻联盟记录文本渲染（AllianceRecordController.dealOneObj 口径）：按 specId 查 alliance_information
@@ -184,6 +203,7 @@ function ingestRecord(e) {
     ore: 0, // 矿脉级靠 1034 ext.itemId 回填（记录文本里没有），0 = 未知
     ts: ts,
     seenAt: Date.now(),
+    map: curMapTag(), // 记录里没有地图字段：按「收这条记录时站在哪张图」打标
   });
   dirty = true;
   return true;
@@ -283,6 +303,7 @@ function load() {
             ore: c.ore | 0, // 旧档无此字段回 0（未探到矿脉级），不拆旧档：塔信息重建要等 1193，拆了会整晚无候选
             ts: Number(c.ts) || 0,
             seenAt: Number(c.seenAt) || 0,
+            map: c.map === 'k' ? 'k' : 'h', // 旧档无此字段按本服图（改造前机械田扫图只在静态闸后跑过）
           });
         }
       }
@@ -455,9 +476,11 @@ function lowValue(c) {
  */
 function score(family, taken, isBlocked) {
   var now = gameData.serverTime();
+  var tag = curMapTag();
   var out = [];
   live.forEach(function (c) {
     if (c.family !== family) return;
+    if ((c.map || 'h') !== tag) return; // 只认当前这张图的塔：另一张图的同坐标是别的点
     var key = c.x + ',' + c.y;
     if (isBlocked && isBlocked(key)) return;
     if (taken && taken.has(key)) {
@@ -578,14 +601,15 @@ async function pick(family, taken, isBlocked, aboveLow, needTroops) {
   return null;
 }
 
-/** @param {string} key "x,y" @returns {object|undefined} 活表条目 */
+/** @param {string} key "x,y" @returns {object|undefined} 活表条目（只认当前这张图的塔） */
 function entryAt(key) {
-  return live.get(key);
+  var c = live.get(key);
+  return c && (c.map || 'h') === curMapTag() ? c : undefined;
 }
 
-/** @param {string} key "x,y" @returns {boolean} 该坐标是否在活表（用于判断在途田是否为机械田） */
+/** @param {string} key "x,y" @returns {boolean} 该坐标是否在当前图的机械田活表（用于判断在途田是否为机械田） */
 function has(key) {
-  return live.has(key);
+  return !!entryAt(key);
 }
 
 /** @returns {number} 活表规模（诊断用） */
@@ -599,12 +623,13 @@ function scannedAt() {
 }
 
 /**
- * 安装：绑定网络底座与运行态闸门。
- * @param {{net:object, alive:function():boolean}} o
+ * 安装：绑定网络底座、运行态闸门与地图标签。
+ * @param {{net:object, alive:function():boolean, mapTag?:function():string}} o
  */
 function install(o) {
   net = o.net;
   aliveFn = o.alive;
+  if (o && typeof o.mapTag === 'function') mapTagFn = o.mapTag;
 }
 
 /** run 复位：清空内存活表与全部闸门（盘上数据由 load() 重新回填） */

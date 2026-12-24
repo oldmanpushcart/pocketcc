@@ -2084,7 +2084,7 @@ reactor.register({
   storageKey: 'pocketcc.feat.floatCar',
   symbols: ['dataCenter', 'marchTools?'],
   places: ['base', 'world'],
-  kinds: ['homeland'],
+  kinds: ['homeland', 'kvk'],
   offInCombat: true,
   defaults: { enabled: false, accelEnabled: false, accelTargetSec: 0 },
   fields: [

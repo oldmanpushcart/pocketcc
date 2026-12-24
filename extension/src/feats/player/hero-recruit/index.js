@@ -542,7 +542,7 @@ reactor.register({
   storageKey: 'pocketcc.feat.heroRecruit',
   symbols: ['dataCenter', 'tableManager', 'tableUtils'],
   places: ['base', 'world'],
-  kinds: ['homeland'],
+  kinds: ['homeland', 'kvk'],
   offInCombat: false,
   // 三池开关保留在配置形态里（旧存档兼容/将来可恢复面板），组内子项不展示 fields，恒按全开领取
   defaults: { enabled: false, normal: true, advanced: true, skill: true },
