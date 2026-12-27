@@ -172,10 +172,12 @@ var levelCache = {};
 var rejectCount = {};
 /** @type {Object<string,number>} (shopId:cfg) → 冷却到期时刻（Date.now() 基准） */
 var coolUntil = {};
-/** @type {string} rejectCount/coolUntil 所属服务器日（换日清空，使「当日拉黑」真止于当日） */
+/** @type {string} rejectCount/coolUntil/redPackReject 所属服务器日（换日清空，使「当日拉黑」真止于当日） */
 var rejectDay = '';
 /** @type {Object<string,boolean>} shopIdStr → 红包已处理（本地置灰，不重复发 2441） */
 var redPackDone = {};
+/** @type {Object<string,number>} shopIdStr → 2441 连续被拒次数（连 3 拒当日拉黑，口径同 rejectCount；成功或换日清零） */
+var redPackReject = {};
 /** @type {boolean} burst 互斥（同刻至多一轮开市下单） */
 var bursting = false;
 /** @type {boolean} burst 在飞时又收到新触发（开市 push 撞上轮询 burst）：置位，由当前轮 finally 末尾合并补扫一轮，不整轮丢弃 */
@@ -190,6 +192,8 @@ var burstPacer = createWaker();
 var quotaWarned = false;
 /** @type {boolean} 「货架表不可读」warn 去重 */
 var rowsWarned = false;
+/** @type {boolean} 最近一次 configure 时货架表是否可读（false=配置在表不可读时归一，恢复后需重推） */
+var rowsReadyForCfg = false;
 /** @type {boolean} 首次 2444/2441 应答的全量 dump 是否已打过（一次性固化推断形态） */
 var dumpedBuy = false;
 var dumpedRedPack = false;
@@ -222,6 +226,7 @@ function install(ctx) {
 function configure(partial) {
   if (!partial) return MCFG;
   MCFG = partial;
+  rowsReadyForCfg = !!gameData.cq26ShopRows();
   if (installed && aliveFn()) cycle.kick();
   return MCFG;
 }
@@ -372,6 +377,16 @@ function goldBudget() {
  */
 function productKey(itemId, num) {
   return 'i' + (Number(itemId) || 0) + 'x' + (Number(num) || 0);
+}
+
+/**
+ * 是否表可读期的商品键（品种+数量，`i<itemId>x<num>`）：用于在货架表不可读/部分可读时
+ *   识别并保留已保存配置，不与旧数值 cfg 键、占位键 `cfgN` 混淆。
+ * @param {*} k 配置 goods 的键
+ * @returns {boolean}
+ */
+function isProductKey(k) {
+  return /^i\d+x\d+$/.test(String(k));
 }
 
 /**
@@ -816,6 +831,7 @@ async function burst(reason, retry) {
   // 写动作唯一入口自查活动闸：轮询拍虽已被 gatedPass 拦在前头，但 push 贴脸路径不经过它，
   //   而密所本身只存在于 CQ26 期（符号缺失即判未开启）——不拦就会在漂移/退场瞬间漏出 2444。
   if (!gameData.cq26IsOpen()) return;
+  noteRowsRecovery();
   if (bursting) {
     // 贴脸 push 撞上正在飞的另一轮 burst（轮询兜底或上一条 push）：**不整轮丢弃**，攒一个补扫标志，
     //   由当前轮 finally 末尾合并再跑一轮，否则「轮询 burst 在飞 → 新所的开市 push 被吞」只能等下一拍（60s）。
@@ -1019,19 +1035,21 @@ function noteReject(c, ret) {
   );
 }
 
-/** 日界滚清：拉黑/冷却计数只属当日（口径同 excav.rolloverReject） */
+/** 日界滚清：拉黑/冷却计数只属当日（口径同 excav.rolloverReject；红包线 redPackReject 同表同龄） */
 function rolloverReject(nowSec) {
   var d = todayStr(nowSec);
   if (d === rejectDay) return;
   rejectDay = d;
   rejectCount = {};
   coolUntil = {};
+  redPackReject = {};
 }
 
 // ── 红包线 ────────────────────────────────────────────────────────────
 /**
  * 领红包：2441 {id, get:true}（源码 openShopEnvelopList(id, !!canRevRedPack) 同式）。
  * 判重：应答 record[].uid 含本人（StrUid）则在日志里标 mine，且无论如何本地置灰不再发（每所每会话一次）。
+ * 被拒处置：清本地 mirror 的 canRevRedPack 位 + 连拒计数（同 2444 noteReject 口径），连 3 拒当日停发（含 push 权威触发），日界由 rolloverReject 复位。
  * @param {string} shopIdStr 密所 id
  * @param {boolean} force 权威触发（push type=2）：mirror 里的 canRevRedPack 可能早于红包产生那次轮询，
  *   陈旧为 false 不能反过来否掉 push（否则 type=2 永远不领）
@@ -1040,6 +1058,8 @@ function rolloverReject(nowSec) {
 async function claimRedPack(shopIdStr, force) {
   if (!gameData.cq26IsOpen()) return; // 同上：活动闸不只拦轮询拍
   if (!net || !shopIdStr || redPackDone[shopIdStr]) return;
+  // 2441 连 3 拒当日拉黑（模式同 2444 的 rej>=MAX_REJECT 闸）：确定性拒绝场景下 push/sweep 都不再白撞，换日自愈
+  if ((redPackReject[shopIdStr] || 0) >= MAX_REJECT) return;
   if (!force) {
     var sh = findShop(shopIdStr);
     if (!sh || sh.canRevRedPack !== true) return; // 非权威路径只按已知为 true 才领（undefined=未补查、false=无红包，均不领）
@@ -1063,11 +1083,18 @@ async function claimRedPack(shopIdStr, force) {
     return;
   }
   if (!ret || !ret.ok) {
+    var n = (redPackReject[shopIdStr] = (redPackReject[shopIdStr] || 0) + 1);
+    // 被拒不回置位 ⇒ 只有权威数据能重新点亮：清掉 mirror 的陈旧 true（否则兜底 sweep 每 60s 白撞一条 2441），
+    //   重新点亮只认 2443 应答的 canRevRedPack===true（requestSingle 原式赋值）或 push type=2 两条既有权威通道。
+    var rsh = findShop(shopIdStr);
+    if (rsh) rsh.canRevRedPack = false;
     log.info(
-      '2441 rejected. shop=%s code=%s reason=%s',
+      '2441 rejected. shop=%s code=%s reason=%s streak=%d%s',
       shopIdStr,
       ret ? ret.code : 'unknown',
       rejectText(ret),
+      n,
+      n >= MAX_REJECT ? ' (blacklisted today)' : '',
     );
     return;
   }
@@ -1084,6 +1111,7 @@ async function claimRedPack(shopIdStr, force) {
       })
     : false;
   redPackDone[shopIdStr] = true;
+  delete redPackReject[shopIdStr]; // 成交即清零连拒计数（同 settleBuy 的 rejectCount 复位；置灰后本所本场不再发）
   log.info(
     'red packet claimed. shop=%s record=%d mine=%s',
     shopIdStr,
@@ -1139,6 +1167,7 @@ async function cycleRun() {
  * @returns {Promise<number>} 下拍延迟毫秒
  */
 async function cyclePass() {
+  noteRowsRecovery();
   var nowSec = gameData.serverTime() | 0;
   if (nowSec > 0) rolloverReject(nowSec);
   var quota = resolveQuota();
@@ -1567,12 +1596,14 @@ function buildFields() {
  *   不越权买用户明确关掉的货）；表不可读时 goodsPool 退成占位键，同样从同名占位/旧 cfg 键承接。
  * 注：max 只承接**商品键**登记的值（新 UI 的「本期总上限」）；旧存档 per-cfg 键下的 `max`
  *   （已废弃的旧「购买上限」输入，语义不同）不复活，随旧键一并丢弃。
+ * 表不可读/部分表时：池外已存的商品键（`i<id>x<num>`）连同 on/max 与 goodsOrder 保留，
+ *   避免加载时序把用户配置短暂抹掉后回不来；真正恢复后由 noteRowsRecovery 触发 rebuild 重推。
  * @param {object} c 面板合并后配置
  * @returns {object}
  */
-function normalizeCfg(c) {
+export function normalizeCfg(c) {
   c = c || {};
-  var raw = c.goods || {};
+  var raw = c.goods && typeof c.goods === 'object' ? c.goods : {};
   var pool = goodsPool();
   var goods = {};
   for (var i = 0; i < pool.length; i++) {
@@ -1581,6 +1612,16 @@ function normalizeCfg(c) {
     goods[pk] = {
       on: e ? e.on !== 0 : !anyOff(raw, pool[i].cfgs),
       max: Math.max(0, Math.floor(Number(e && e.max) || 0)),
+    };
+  }
+  var rawKeys = Object.keys(raw);
+  for (var r = 0; r < rawKeys.length; r++) {
+    var rk = rawKeys[r];
+    if (goods[rk] || !isProductKey(rk)) continue;
+    var re = raw[rk];
+    goods[rk] = {
+      on: re ? re.on !== 0 : true,
+      max: Math.max(0, Math.floor(Number(re && re.max) || 0)),
     };
   }
   return {
@@ -1653,6 +1694,19 @@ function noteRows() {
   if (rowsWarned) return;
   rowsWarned = true;
   log.warn('shop goods table projection unavailable, cannot judge gates, skip burst.');
+}
+
+/**
+ * 配置是在表不可读（占位池）时归一的，现在表恢复了 → 广播 rebuild 重推配置/重建面板。
+ * 只触发一次，直到下次 configure 重新观测；面板早期未挂载时由 core/ui/refresh-buffer 回放。
+ * @returns {boolean} 是否触发了恢复重推
+ */
+function noteRowsRecovery() {
+  if (rowsReadyForCfg || !gameData.cq26ShopRows()) return false;
+  rowsReadyForCfg = true;
+  log.info('shop goods table recovered, reapplying config.');
+  bus.emit(EVT.UI_REFRESH, { rebuild: 'cq26Shop' });
+  return true;
 }
 
 // ── 注册 ──────────────────────────────────────────────────────────────

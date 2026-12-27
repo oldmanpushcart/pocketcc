@@ -253,11 +253,17 @@ function _fetch() {
  *   {cache:true}：读内存快照（供热路径 floatcar），冷启动/超 TTL 时 await 一次刷新播种，稳态零网络、由常驻 10019 边沿实时维护；
  *   {probe:true}：返回 {ok, list}——ok=false 表示 856「读不到」（net 缺/超时/被拒/结构异常），
  *   供对账类调用方防「把读不到当空表、误摘本地账本」；普通调用方仍拿裸数组（未知不拦）。
+ *   {cache:true, probe:true}：快照路带同形 {ok,list}——ok=本页加载以来权威读成功过
+ *   （播种或 TTL 兑底刷新）；快照从未成功播种（冷读失败）才 ok=false。
  * 失败（net 缺/超时/结构异常）默认路回 []。
  * @returns {Promise<object[]|{ok:boolean,list:object[]}>} March[]（probe 时 {ok,list}）
  */
 async function list(opt) {
-  if (opt && opt.cache === true) return _cached();
+  if (opt && opt.cache === true) {
+    var arr = await _cached();
+    if (opt.probe === true) return { ok: _lastSync > 0, list: arr };
+    return arr;
+  }
   var fresh = await _fetch();
   _seed(fresh); // write-through：仅成功（fresh!==null）时替换快照，失败保留旧快照
   if (opt && opt.probe === true) return { ok: fresh !== null, list: fresh || [] };
@@ -571,9 +577,13 @@ function _cacheApply(m) {
 function _seed(arr) {
   if (!arr) return;
   _cache.clear();
+  _known.clear();
   for (var i = 0; i < arr.length; i++) {
     var m = arr[i];
-    if (m && m.id) _cache.set(m.id, m);
+    if (m && m.id) {
+      _cache.set(m.id, m);
+      if (m.state !== State.ARRIVED_HOME) _known.set(m.id, m);
+    }
   }
   _lastSync = Date.now();
 }

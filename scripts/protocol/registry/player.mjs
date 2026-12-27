@@ -156,10 +156,10 @@ export default [
   {
     cmd: 861,
     dir: 'C2S',
-    note: '英雄招募免费态权威读（HERO_GET_DATA，V1 send）',
+    note: '英雄招募免费态/日计数权威读（HERO_GET_DATA，V1 send）',
     src: '',
     fields:
-      'req {}（V1 send）→ resp d.{hero1FreeTodayNum,hero1FreeEndTime,hero2FreeEndTime,heroSkillFreeTodayNum,heroSkillFreeEndTime,…}（扁平对象，无 header）',
+      'req {}（V1 send）→ resp d.{hero1FreeTodayNum,hero1FreeEndTime,hero2FreeEndTime,hero2Today,heroSkillFreeTodayNum,heroSkillFreeEndTime,…}（扁平对象，无 header；hero2Today=高级池当日总抽数，含手动/免费/券抽）',
     usages: [
       {
         name: 'CMD_HERO_GET_DATA',
@@ -171,10 +171,10 @@ export default [
   {
     cmd: 862,
     dir: 'C2S',
-    note: '英雄招募免费单抽（HERO_RECRUIT，V1 send）',
+    note: '英雄招募单抽（HERO_RECRUIT，V1 send）：免费领取 / 券消耗抽两形态',
     src: '',
     fields:
-      'req {extractId,num:1,useDiamond:false,isFree:true,useHaveNum:false}（extractId 1=普通/2=高级/4=技能研究）→ resp d.{rewards:[…]}',
+      'req {extractId,num:1,useDiamond:false,isFree,useHaveNum}（extractId 1=普通/2=高级/4=技能研究；isFree:true=免费领；isFree:false 且券 2100002 足够=高级券消耗抽，服务器自动扣券经 10401 推送）→ resp d.{rewards:[…]}',
     usages: [
       {
         name: 'CMD_HERO_RECRUIT',
@@ -278,20 +278,6 @@ export default [
         name: 'CMD_GET_JION_ALL_RCTIME',
         feat: 'fear-star-rally',
         file: 'feats/player/fear-star-rally/constants.js',
-      },
-    ],
-  },
-  {
-    cmd: 1029,
-    dir: 'C2S',
-    note: '查战锤集结可搜最高等级（req {}，应答 d 为 JSON {level,rallyMixBossMaxLevel,aprilLevel,rsMinLevel}）',
-    src: '',
-    fields: '',
-    usages: [
-      {
-        name: 'CMD_SEARCH_HAMMER_MAXLEVEL',
-        feat: 'auto-hunt',
-        file: 'feats/player/auto-hunt/constants.js',
       },
     ],
   },
@@ -1318,25 +1304,6 @@ export default [
     usages: [
       {
         name: 'CMD_PUSH_TOWER',
-        feat: 'auto-farm',
-        file: 'feats/player/auto-farm/constants.js',
-      },
-    ],
-  },
-  {
-    cmd: 10452,
-    dir: 'S2C',
-    note: 'push 联盟记录增量（建塔/毁塔事件；1031 重拉 kick 源 + 新机械田即时并入活表）',
-    src: '',
-    fields: '',
-    usages: [
-      {
-        name: 'CMD_PUSH_ALLIANCE_RECORD',
-        feat: 'auto-farm',
-        file: 'feats/player/auto-farm/constants.js',
-      },
-      {
-        name: 'PUSH_ALLIANCE_RECORD',
         feat: 'auto-farm',
         file: 'feats/player/auto-farm/constants.js',
       },

@@ -714,6 +714,21 @@ export default [
     ],
   },
   {
+    cmd: 9605,
+    dir: 'C2S',
+    note: '芯片祝福城市宝箱领取（MECHA_CHIP_OVER_CLOCK_GET_HAPPY_REWARD，sendPBV2，{activityId, uid}；与 9657 同组件，已领列表 extra.happy_reward_received_list）',
+    src: 'dashcam-rec-20261228T000000（真人点击气泡，同秒 10912 回写 happy 列表）',
+    fields:
+      'req {activityId:Int64, uid:String} → resp {reward:{resource{…},items:[{itemId,itemCount}],…}}',
+    usages: [
+      {
+        name: 'CMD_CHIP_HAPPY_REWARD',
+        feat: 'city-award',
+        file: 'feats/activity/city-award/constants.js',
+      },
+    ],
+  },
+  {
     cmd: 9628,
     dir: 'C2S',
     note: '情报摇摇机抽一台（本 feat 唯一出网动作；实测 resultId=8 → 稀有技能宝箱 2540002 ×1）',
@@ -753,6 +768,21 @@ export default [
         name: 'CMD_CITY_GET_REWARD',
         feat: 'city-award',
         file: 'feats/activity/city-award/constants.js',
+      },
+    ],
+  },
+  {
+    cmd: 9849,
+    dir: 'C2S',
+    note: '活动钻石购买项兑换（ACTIVITY_GOLD_BUY_ITEM，sendPBV2，{activityId,index}）；领域寻宝限购礼包弹窗的 200 钻石免费礼包',
+    src: '公开 H5 客户端 ActivityBuyGiftDiamondItem.onDiamondExchangeBtnClick：NET.sendPBV2(NRequestIdV2.ACTIVITY_GOLD_BUY_ITEM,{activityId,index})；ActivityDomainTreasureMain 把 type_para3 传给 ActivityBuyGiftPop',
+    fields:
+      'req {activityId:活动id, index:type_para3 条目下标} → resp pbAckV2.header.s=0、data.reward（游戏成功后弹 CommonRewardPanel；剩余次数读活动 extra.diamondBuyCount || extra.diamondBuyCountMap[index]）',
+    usages: [
+      {
+        name: 'CMD_ACTIVITY_GOLD_BUY_ITEM',
+        feat: 'domain-treasure-gift',
+        file: 'feats/activity/domain-treasure-gift/constants.js',
       },
     ],
   },

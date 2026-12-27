@@ -22,10 +22,10 @@
  *   ⑤ 现场瓦片闸：21535 在阶段切换那一刻不推；候选点若被 push 10018 快照证明当前不是 21（含点已消失），这一拍不发
  *      （见 #liveTileBlock）。
  *   ⑥「每 cmd 只允许一条在途」已由 ACL `sendMarch()` 内置，回 `false` 就是「这一拍没发出去」，不作记账、下拍重试。
- *   小BOSS 攻打闸（面板 smallBossMode → cfg().boss.smallBossMode）：0=不打小BOSS / 1=只打一只（就近，一局锁一次）/
- *     2=两只都打（先打左上 1 刀、随即转右下打到底，进度账 boss.progress.leftHits）。位置按本体坐标归属固定锚点
- *     （左上/右下），大BOSS（enigma_realm_boss `region===21` 征服者）恒打、表行缺失 fail-open——判据单一实现见
- *     util.bossPosAllowed/soloPickOk/leftFirstOk，pilot #bossWindow 选台同口径。右下「打完」不靠 21535 终态判定
+ *   小BOSS 攻打闸（面板 smallBossMode → cfg().boss.smallBossMode）：0=不打小BOSS / 1=拿BUFF（就近锁一只打到底，一局锁一次）/
+ *     2=摸下就跑（每只各打 1 刀后即不再碰小BOSS，进度账 boss.progress.leftHits/rightHits）。位置代号由本场 BOSS 列表
+ *     相对排序归属（constants.pabSmallBossPickMap，x+y 升序 1/2，不依赖写死坐标），大BOSS（enigma_realm_boss `region===21` 征服者）恒打、表行缺失 fail-open——判据单一实现见
+ *     util.bossPosAllowed/soloPickOk/smallTouchOk，pilot #bossWindow 选台同口径。小BOSS「打完」不靠 21535 终态判定
  *     （它对小BOSS 死亡不推）：仍由 ④-b 瓦片墓碑/缺席否决 + 石头账本榨干 + stateEndTime 散场三重判据收尾。
  *   队长闸：8521 驱动的是全队那一条行军（roomBaseInfo 是队级快照：单一 startPoint/marchState + leaderUid），成员侧不发。
  *
@@ -62,7 +62,7 @@ import {
   dist as utilDist,
   bossPosAllowed,
   soloPickOk,
-  leftFirstOk,
+  smallTouchOk,
 } from './util.js';
 import {
   CMD_MARCH_MOVE,
@@ -74,7 +74,7 @@ import {
   PUSH_TEAM_ARRIVE,
   PAB_BOSS_PLANE,
   PAB_BOSS,
-  pabSmallBossPick,
+  pabSmallBossPickMap,
   PAB_BOSS_GUARD,
   PAB_BOSS_GUARD_REWARD,
   ST_BOSS_FIGHTING,
@@ -406,24 +406,25 @@ export class BossEngine {
 
   /**
    * 运行时进度账（`modCfg.boss.progress`，pilot 只读）：场次键变化即清零。
-   *   `leftHits` = 左上小BOSS 已**成行**的攻打刀数——“两只都打＝左上先 1 刀、随即转右下打到底”的转台判据；
-   *   `soloPick` = “只打一只”锁定的位置（1/2，0=未锁定；一局锁一次，就近写入）；
+   *   `leftHits`/`rightHits` = 位置1/位置2 小BOSS 已**成行**的攻打刀数——“摸下就跑＝每只各 1 刀后不再碰”的触碰判据；
+   *   `soloPick` = “拿BUFF”锁定的位置（1/2，0=未锁定；一局锁一次，就近写入）；
    *   `soloHits` = 锁定那一只已成行的刀数（>0 后不再因“当前不可打”释放锁，防自相残杀后换人）。
    * @param {object} b 面板 boss 配置
-   * @returns {{key:number,leftHits:number,soloPick:number,soloHits:number}} 可变进度对象
+   * @returns {{key:number,leftHits:number,rightHits:number,soloPick:number,soloHits:number}} 可变进度对象
    */
   #bossProgress(b) {
-    const blank = { key: 0, leftHits: 0, soloPick: 0, soloHits: 0 };
+    const blank = { key: 0, leftHits: 0, rightHits: 0, soloPick: 0, soloHits: 0 };
     if (!b || typeof b !== 'object' || Object.isFrozen(b)) return blank;
     let pr = b.progress;
     if (!pr || typeof pr !== 'object') {
-      pr = { key: 0, leftHits: 0, soloPick: 0, soloHits: 0 };
+      pr = { key: 0, leftHits: 0, rightHits: 0, soloPick: 0, soloHits: 0 };
       b.progress = pr;
     }
     const key = this.#fightKey();
     if (pr.key !== key) {
       pr.key = key;
       pr.leftHits = 0;
+      pr.rightHits = 0;
       pr.soloPick = 0;
       pr.soloHits = 0;
     }
@@ -460,10 +461,10 @@ export class BossEngine {
   /**
    * 从 21535 落地态里挑一个可打目标（state===21 + 战斗窗口未过 + 石头账本未榨干（见 #stoneExhausted）+
    * 未被拉黑 + 过区域闸 + 过小BOSS 攻打闸（面板 boss.smallBossMode））。每条候选带一个 `d` = 到**当前所停平台**的欧氏格距（就近档用，见文件头 §③）。
-   *   区域闸在 order 闸（solo/left-first）**之前**执行（P1-2）：错区目标不得留在候选集里撑真 leftOpen / 抢排序位；
+   *   区域闸在 order 闸（solo 锁定/触碰闸）**之前**执行（P1-2）：错区目标不得留在候选集里抢排序位 / 误锁进 soloPick；
    *   被区域闸拦下的记入 `#blockedNow` 供挪台档消费，全被拦时日志去重并抬高 `#sleep` 退避。
    * @param {object} b 面板 boss 配置 {order,maxRounds,smallBossMode,progress}
-   * @returns {{bossId:number,x:number,y:number,kind:number,d:number,platEsr:number|null}|null}
+   * @returns {{bossId:number,x:number,y:number,kind:number,d:number,pick:number,platEsr:number|null}|null}
    */
   #pickTarget(b) {
     const env = this.#env;
@@ -473,8 +474,22 @@ export class BossEngine {
     const ob = env.secret.getRoomBaseInfo();
     const orig = ob && (ob.startPoint || ob.targetPoint);
     const mode = b && Number(b.smallBossMode) > 0 ? Number(b.smallBossMode) : 0;
-    // 进度账：mode1 用 soloPick/soloHits 锁附近一只；mode2 用 leftHits 分阶段（leftFirstOk）。
+    // 进度账：mode1（拿BUFF）用 soloPick/soloHits 锁就近一只；mode2（摸下就跑）用 leftHits/rightHits 触碰闸（smallTouchOk）。
     const progress = this.#bossProgress(b);
+    // 小BOSS 身份映射（本场全量 21535 列表相对排序，不依赖写死坐标；印石之乱变体图坐标不同也成立）。
+    //   必须在 state 过滤**之前**算：某只散场/死亡不能导致另一只换号，否则进度账（leftHits/soloPick）跨拍错位。
+    const pickMap = pabSmallBossPickMap(
+      list.map((s) => {
+        if (!s || s.pos == null) return null;
+        const row = this.#bossRow(Number(s.bossId));
+        return {
+          id: Number(s.bossId),
+          x: toNum(s.pos.x),
+          y: toNum(s.pos.y),
+          big: !!(row && Number(row.region) === BOSS_REGION_CONQUEROR),
+        };
+      }),
+    );
     const cand = [];
     for (let i = 0; i < list.length; i++) {
       const s = list[i];
@@ -485,10 +500,10 @@ export class BossEngine {
       if (!bid) continue;
       const x = Math.floor(toNum(s.pos.x));
       const y = Math.floor(toNum(s.pos.y));
-      // 小BOSS 攻打闸（面板 smallBossMode）：0=不打小BOSS；mode 1/2 再按位置锚点放行；大BOSS 恒打、表行缺失 fail-open。
-      //   ⚠「只打一只」的锁定过滤**不在这里**：必须基于完整候选集判锁释放（锁定只消失后另一只能接力），
+      // 小BOSS 攻打闸（面板 smallBossMode）：0=不打小BOSS；mode 1/2 再按相对位置代号放行；大BOSS 恒打、表行缺失 fail-open。
+      //   ⚠「拿BUFF」的锁定过滤**不在这里**：必须基于完整候选集判锁释放（锁定只消失后另一只能接力），
       //   见循环后的 mode1 块（放这里会把非锁定候选掐空 → cand 空提前 return，锁永远释放不了）。
-      const pick = pabSmallBossPick(x, y);
+      const pick = pickMap[bid] || 0;
       if (!bossPosAllowed(mode, pick, this.#bossRow(bid), BOSS_REGION_CONQUEROR)) {
         env.log.debug('boss attack: boss %s skipped (small-boss mode %s).', bid, mode);
         continue;
@@ -523,8 +538,8 @@ export class BossEngine {
       });
     }
     if (!cand.length) return null;
-    // 区域闸前置：先剔除本平台够不着的 BOSS，再进 order 闸——否则错区目标会把 leftOpen 撑真、
-    //   饿死本区左上目标（21:23 实录），排序后还会占住首位把本区可打目标全部挡在循环后面。
+    // 区域闸前置：先剔除本平台够不着的 BOSS，再进 order 闸——否则错区目标会占住排序位、
+    //   饿死本区可打目标（21:23 实录），排序后还会占住首位把本区可打目标全部挡在循环后面。
     const platEsr = this.#platformEsr();
     const areaBlocked = [];
     for (let i = cand.length - 1; i >= 0; i--) {
@@ -541,8 +556,8 @@ export class BossEngine {
       this.#noteNoArea(platEsr, areaBlocked);
       return null;
     }
-    // 「只打一只」：锁定就近的一只（本拍可打候选里的最小 d，一局锁一次）；锁定那只在**一刀未成行**前
-    //   就从候选里消失（被别人清掉/账本满/墓碑）→ 释放锁，按本拍就近重选；成行过后不再释放（只打一只的语义收口）。
+    // 「拿BUFF」：锁定就近的一只（本拍可打候选里的最小 d，一局锁一次）；锁定那只在**一刀未成行**前
+    //   就从候选里消失（被别人清掉/账本满/墓碑）→ 释放锁，按本拍就近重选；成行过后不再释放（拿BUFF「打死一只即可」的语义收口）。
     if (mode === 1) {
       let lock = Number(progress.soloPick) || 0;
       if (lock !== 1 && lock !== 2) lock = 0;
@@ -590,18 +605,18 @@ export class BossEngine {
       }
       if (!cand.length) return null;
     }
-    // 两只都打的阶段闸（leftFirstOk）：左上未满 1 刀且仍可打→只留左上；左上已死/账本满（本拍无左上候选）
-    //   或已满 1 刀→只留右下，避免在已死的左上身上死等、整场卡死。
+    // 「摸下就跑」触碰闸（smallTouchOk）：每只满 1 刀即不再碰，两侧计数独立——某只一刀未成行就死亡/账本满
+    //   不影响另一只；两侧都摸完本拍小BOSS 候选清空，只剩大BOSS（「摸完不再理会小BOSS」的语义收口）。
     if (mode === 2) {
-      const leftOpen = cand.some(function (t) {
-        return t.pick === 1;
-      });
       for (let i = cand.length - 1; i >= 0; i--) {
-        if (!leftFirstOk(mode, cand[i].pick, progress.leftHits, leftOpen)) {
-          const lk = 'left-first|' + cand[i].bossId + '|' + (Number(progress.leftHits) || 0);
-          if (!this.#toldReject[lk]) {
-            this.#toldReject[lk] = 1;
-            env.log.debug('boss attack: boss %s skipped (left-first order gate).', cand[i].bossId);
+        if (!smallTouchOk(mode, cand[i].pick, progress.leftHits, progress.rightHits)) {
+          const tk = 'touch|' + cand[i].bossId;
+          if (!this.#toldReject[tk]) {
+            this.#toldReject[tk] = 1;
+            env.log.debug(
+              'boss attack: boss %s skipped (touch-and-run, already hit).',
+              cand[i].bossId,
+            );
           }
           cand.splice(i, 1);
         }
@@ -982,7 +997,7 @@ export class BossEngine {
   /**
    * 发一条 8521 攻打（目标 = BOSS 本体坐标；req 恒为 `{x,y}` 两键）。
    * `sendMarch` 回 `false` = 游戏侧 `checkRequestIdNoRes` 拦下（在途）或坐标非法 → 不作任何记账，下一拍重试。
-   * @param {{bossId:number,x:number,y:number,platEsr:number|null}} t 目标
+   * @param {{bossId:number,x:number,y:number,pick:number,platEsr:number|null}} t 目标
    * @param {object} b 面板 boss 配置
    */
   #sendAttack(t, b) {
@@ -1007,10 +1022,11 @@ export class BossEngine {
       self.#marchInFlight = false;
       if (isOk(r)) {
         self.#noteArea(t, true);
-        // 成行刀数记账（应答 ok 才算）：leftHits 供 mode2 转台；soloHits 供 mode1 锁不再释放；pilot 只读同账选平台。
-        const hitPick = pabSmallBossPick(t.x, t.y);
+        // 成行刀数记账（应答 ok 才算）：leftHits/rightHits 供 mode2 触碰闸；soloHits 供 mode1 锁不再释放；pilot 只读同账选平台。
+        const hitPick = Number(t.pick) || 0; // 位置代号随候选透传（#pickTarget pickMap），不再按坐标反查
         const pr = self.#bossProgress(b);
         if (hitPick === 1) pr.leftHits += 1;
+        if (hitPick === 2) pr.rightHits += 1;
         if (hitPick > 0 && Number(b && b.smallBossMode) === 1) {
           const lock = Number(pr.soloPick) || 0;
           if (lock === hitPick) pr.soloHits += 1;
@@ -1040,7 +1056,7 @@ export class BossEngine {
    * 进入即写 `#cooldownUntil`（`tuning.rejectBackoffMs`，141 表内专用 `tuning.planeRefreshMs`、142 专用 `tuning.bossAreaDemoteMs`）：
    *   被拒那一刻本地闸已不可信，不进退避就会以 ≈5 条/秒重发同一条 8521（162 的一次递归重试不走 #attackTick，
    *   因此不受该冷却影响）。表未登记的码 → 兜底：烧区域试探 + 首见 info/再次 debug。
-   * @param {{bossId:number,x:number,y:number,platEsr:number|null}} t 目标
+   * @param {{bossId:number,x:number,y:number,pick:number,platEsr:number|null}} t 目标
    * @param {object} r Ret
    * @param {object} b 面板 boss 配置
    */

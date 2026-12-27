@@ -347,7 +347,7 @@ export const PANEL_CSS = `
       font-size:var(--pc-fs-s3);font-variant-numeric:tabular-nums;line-height:1.3;text-align:center;white-space:nowrap;}
     /* 当前跑不起来的功能（活动未开 / 场景不适用 / 战斗模式停用）：整卡置灰提示；
        纯视觉，不禁用控件——活动没开也能先启用、先把参数配好，开启后自动生效 */
-    .pc-sec.pc-off,.pc-row.pc-off{opacity:.5;}
+    .pc-sec.pc-off,.pc-row.pc-off,.pc-cell.pc-off{opacity:.5;}
     /* 窄视口（320px）下面板收窄，固定列数据表 min-content 会超出卡片：body 横向可滚使被裁控件仍可达（1.4.10 二维表豁免，但须可滚达） */
     .pc-sec-body{padding:4px 12px 10px;overflow-x:auto;overscroll-behavior-x:contain;}
     .pc-sec-body[hidden]{display:none;}
@@ -357,10 +357,11 @@ export const PANEL_CSS = `
     /* 字段行 / 子项行 */
     .pc-row{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:7px 0;}
     .pc-row > span{flex:1;min-width:0;}
-    /* checkbox 带完整说明（fd.hint）：开关行 + 下方整行 .pc-rnghint，说明可换行不省略 */
-    .pc-cbhint{margin:7px 0;}
-    .pc-cbhint > .pc-row{margin:0;}
-    .pc-cbhint > .pc-rnghint{margin-top:2px;}
+    /* 带完整说明（fd.hint）的字段行：控件行 + 下方整行 .pc-rnghint，说明可换行不省略。
+       .pc-cbhint=checkbox 先例；.pc-hintwrap=number/select 同构复用（夺宝奇兵「组队超时/协商群聊」） */
+    .pc-cbhint,.pc-hintwrap{margin:7px 0;}
+    .pc-cbhint > .pc-row,.pc-hintwrap > .pc-row{margin:0;}
+    .pc-cbhint > .pc-rnghint,.pc-hintwrap > .pc-rnghint{margin-top:2px;}
     /* 紧凑字段行（fd.hintInline，城市技能）：技能名 + 弱化说明同排，行高 31px、行间 1px 细分隔线；
        UID 胶囊在行内弹性收缩（92–150px），320 视口也不换行、不横向溢出 */
     .pc-row.pc-frow{margin:0;min-height:31px;padding:0 2px;gap:8px;box-shadow:inset 0 1px 0 rgba(var(--pc-w),.06);}
@@ -797,6 +798,10 @@ export const PANEL_CSS = `
        伸缩会出现「select 比 input 窄、左缘参差」→ min-width 抬到同档 96px + border-box 同口径；
        长选项面板仍允许长到 150px（不截断），tripick/ctrlrow 的等分收缩规则在下方覆盖本 min-width */
     .pc-row select.pc-fsel{min-width:96px;max-width:150px;flex:0 0 auto;}
+    /* 同卡多下拉版式对齐修饰类（fd.cls:'pc-fselw'，如夺宝奇兵「组队方式/协商群聊」）：
+       intrinsic 宽随选项文本伸缩会让同节两行下拉一窄一宽参差，收口到值列定宽 110px
+       （用户口径 2026-12-26：150px 太长；110 容得下常规群名+箭头，超长兜底项由 hint 解释） */
+    .pc-row select.pc-fsel.pc-fselw{width:110px;}
     /* 行内多下拉（type:'tripick'，如异能兽培育属相/品种/品质同一行）与一行多控件（type:'ctrlrow'，
        如惧星集结「等级/方式/战斗预设/今日已打」）共用：标签只占文字宽，控件在剩余空间里等分收缩。
        用 .pc-row > 提升特异度，压过通用的 .pc-row > span{flex:1}（否则两个 span 各占一半、控件会撑破右边界） */
@@ -845,9 +850,13 @@ export const PANEL_CSS = `
     .pc-moptacts{display:flex;align-items:center;gap:6px;flex:0 0 auto;}
     /* 已选/上限计数（fd.maxSelect）：与全选/清空同组靠右 */
     .pc-moptcount{font-size:var(--pc-fs-s2);opacity:.7;font-variant-numeric:tabular-nums;}
-    .pc-moptall,.pc-moptnone{padding:1px 8px;border-radius:6px;cursor:pointer;font:inherit;font-size:var(--pc-fs-s2);
-      border:1px solid rgba(var(--pc-w),.4);background:transparent;color:var(--pc-title);}
-    @media (hover:hover){.pc-moptall:hover,.pc-moptnone:hover{background:rgba(var(--pc-w),.1);}}
+    .pc-moptall,.pc-moptnone{padding:2px 10px;border-radius:999px;cursor:pointer;font:inherit;font-size:var(--pc-fs-s2);line-height:1.35;
+      border:1px solid rgba(var(--pc-w),.2);background:rgba(var(--pc-w),.055);color:var(--pc-soft);
+      transition:background .12s,border-color .12s,color .12s;}
+    @media (hover:hover){
+      .pc-moptall:hover{background:rgba(94,179,232,.18);border-color:rgba(94,179,232,.5);color:var(--pc-title);}
+      .pc-moptnone:hover{background:rgba(255,110,110,.14);border-color:rgba(255,110,110,.42);color:var(--pc-red);}
+    }
     .pc-moptgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(72px,1fr));gap:4px 8px;width:100%;}
     .pc-mopt{display:flex;align-items:flex-start;gap:4px;font-size:var(--pc-fs-s1);min-width:0;cursor:pointer;line-height:1.3;}
     /* checkbox 左右外边距收窄到 2px（浏览器默认 4/3px 会白吃掉窄列宽度，间距统一交给 gap） */
@@ -859,6 +868,24 @@ export const PANEL_CSS = `
     .pc-mopt span,.pc-mopt{white-space:normal;overflow-wrap:anywhere;}
     /* 短标签字段（fd.nowrap）：禁止折字，列宽不够时由 grid track 的 min-content 撑开列而不是把两字拆两行 */
     .pc-mopt.pc-moptnw{white-space:nowrap;overflow-wrap:normal;}
+    /* 胶囊按钮样式（fd.chips）：固定 4 列等宽圆角按钮块，隐藏原生 checkbox（仍可键盘聚焦），选中蓝底 + ✓ */
+    .pc-moptgrid.pc-moptgridchips{grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;}
+    .pc-mopt.pc-moptchip{display:block;position:relative;padding:0;line-height:1.25;}
+    .pc-moptchip input[type=checkbox]{position:absolute;width:1px;height:1px;margin:0;opacity:0;pointer-events:none;}
+    .pc-moptlbl{display:flex;align-items:center;justify-content:center;gap:3px;width:100%;box-sizing:border-box;
+      min-height:30px;padding:4px 6px;border-radius:8px;border:1px solid rgba(var(--pc-w),.14);
+      background:rgba(var(--pc-w),.045);color:var(--pc-soft);font-size:var(--pc-fs-s1);
+      white-space:nowrap;overflow-wrap:normal;user-select:none;cursor:inherit;
+      transition:background .12s,border-color .12s,color .12s,box-shadow .12s;}
+    @media (hover:hover){.pc-moptchip input:not(:disabled) + .pc-moptlbl:hover{border-color:rgba(94,179,232,.5);
+      background:rgba(94,179,232,.12);color:var(--pc-title);}}
+    .pc-moptchip input:checked + .pc-moptlbl{border-color:rgba(120,180,255,.78);color:var(--pc-active-fg);font-weight:600;
+      background:linear-gradient(180deg,rgba(86,158,255,.34),rgba(54,118,228,.24));
+      box-shadow:inset 0 1px 0 rgba(var(--pc-w),.14),0 1px 5px rgba(12,40,90,.28);}
+    .pc-moptchip input:checked + .pc-moptlbl::before{content:'✓';font-size:var(--pc-fs-s2);line-height:1;opacity:.9;}
+    .pc-moptchip input:focus-visible + .pc-moptlbl{outline:2px solid rgba(150,205,255,.8);outline-offset:1px;}
+    .pc-mopt.pc-moptchip.pc-moptdis{opacity:1;cursor:default;}
+    .pc-moptchip input:disabled + .pc-moptlbl{opacity:.42;cursor:default;}
     /* 矩阵布局（fd.matrix）：原生 table，border-spacing:0 + 单侧边框避免双线，圆角生效 */
     table.pc-mmtx{width:100%;border-collapse:separate;border-spacing:0;font-size:max(11px,var(--pc-fs-s2));
       border:1px solid rgba(var(--pc-w),.15);border-radius:6px;overflow:hidden;}
@@ -1106,6 +1133,83 @@ export const PANEL_CSS = `
       .pc-frskill{gap:2px;}
       .pc-frdel{width:16px;}
     }
+    /* KVK 中立区采集：队伍行（type:'kvkgather'）。
+       队伍行复用 farmrules 的 .pc-frline/.pc-frkinds/.pc-frkpop 骨架，仅追加队号/加速两段专属宽度。 */
+    .pc-kvkgather{display:flex;flex-direction:column;gap:6px;width:100%;margin:2px 0 6px;}
+    .pc-kvkgather .pc-fruletop .kvk-gadd{margin-left:auto;}
+    .kvk-grow .pc-frbox{padding:6px 7px;}
+    .kvk-gspeed{flex:0 0 auto;width:74px;padding:0 4px;}
+    @media (max-width:430px){
+      .kvk-gspeed{width:68px;--pc-ctl-px:2px;}
+      .pc-kvkgather .pc-frline{gap:3px;}
+      .kvk-grow .pc-frbox{padding:6px 5px;}
+    }
+    @media (max-width:340px){
+      .kvk-gspeed{width:62px;}
+      .pc-kvkgather .pc-frline{gap:2px;}
+      .kvk-grow .pc-frbox{padding:6px 4px;}
+    }
+    /* KVK 方舟争夺：队列行（type:'kvkark'）。
+       骨架同 kvkgather（.pc-frline/.pc-frkinds/.pc-frkpop），三格：[预设][目标方舟摘要][×]。 */
+    .pc-kvkark{display:flex;flex-direction:column;gap:6px;width:100%;margin:2px 0 6px;}
+    .pc-kvkark .pc-fruletop .kvk-aadd{margin-left:auto;}
+    .kvk-arow .pc-frbox{padding:6px 7px;}
+    @media (max-width:430px){
+      .pc-kvkark .pc-frline{gap:3px;}
+      .kvk-arow .pc-frbox{padding:6px 5px;}
+    }
+    @media (max-width:340px){
+      .pc-kvkark .pc-frline{gap:2px;}
+      .kvk-arow .pc-frbox{padding:6px 4px;}
+      .pc-kvkark .pc-frline .pc-frkbtn{--pc-ctl-px:2px;gap:3px;}
+    }
+    /* KVK 方舟争夺：方舟位置小地图（type:'kvkarkmap'）。
+       只读投影：底图只有坐标网格（无位图，远端体单文件不带资源），点位为真实坐标百分比；
+       圆点/自身标记可悬停看 title，但不绑点击（cursor 保持 default，无 hover 高亮反馈）。 */
+    .pc-kvkmap{display:flex;flex-direction:column;gap:6px;width:100%;margin:2px 0 6px;}
+    .kvk-maphead{display:flex;align-items:center;gap:8px;min-width:0;}
+    .kvk-maphead .pc-rngtitle{flex:0 0 auto;}
+    .kvk-mcount{flex:1 1 auto;min-width:0;font-size:var(--pc-fs-s2);color:var(--pc-muted-2);font-variant-numeric:tabular-nums;
+      white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+    .kvk-mtoggle{flex:0 0 auto;display:flex;align-items:center;justify-content:center;
+      width:24px;height:24px;padding:0;border:none;border-radius:6px;background:transparent;
+      color:var(--pc-title);font:inherit;font-size:var(--pc-fs-l2);line-height:1;cursor:pointer;}
+    @media (hover:hover){.kvk-mtoggle:hover{background:rgba(var(--pc-w),.12);}}
+    .kvk-mapwrap{position:relative;width:100%;margin:0 auto;border:1px solid rgba(var(--pc-w),.16);border-radius:8px;overflow:hidden;
+      background:
+        repeating-linear-gradient(to right,rgba(120,170,255,.13) 0 1px,transparent 1px 25%),
+        repeating-linear-gradient(to bottom,rgba(120,170,255,.13) 0 1px,transparent 1px 25%),
+        #0b121c;}
+    /* 底图 = 运行期取到的游戏 HUD 小地图贴图：满铺拉伸到 worldPx 比例（与点位投影同源），
+       未取到时 img 无 src 不占位，露出上面的坐标网格兜底 */
+    .kvk-mapbg{position:absolute;inset:0;z-index:1;width:100%;height:100%;object-fit:fill;
+      pointer-events:none;user-select:none;-webkit-user-drag:none;}
+    .kvk-arkdot{position:absolute;z-index:2;width:24px;height:24px;transform:translate(-50%,-50%);border-radius:50%;
+      border:1px solid rgba(210,232,255,.6);background:rgba(18,28,42,.88);color:#dbeaff;
+      font-size:var(--pc-fs-s2);font-weight:700;line-height:22px;text-align:center;
+      cursor:default;user-select:none;box-shadow:0 2px 8px rgba(0,0,0,.45);}
+    .kvk-arkdot.is-on{border-color:#9fd4ff;background:#3f7fd4;color:#fff;
+      box-shadow:0 0 0 2px rgba(120,190,255,.35),0 2px 10px rgba(0,0,0,.5);}
+    .kvk-memk{position:absolute;z-index:3;width:10px;height:10px;transform:translate(-50%,-50%) rotate(45deg);border-radius:2px;
+      background:#35e0c2;border:1.5px solid #eafff9;pointer-events:none;cursor:default;
+      box-shadow:0 0 0 2px rgba(53,224,194,.22),0 2px 6px rgba(0,0,0,.5);}
+    .kvk-mlegend{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;font-size:var(--pc-fs-s2);
+      color:var(--pc-muted-2);line-height:1.5;min-width:0;}
+    .kvk-mlegend > span{display:inline-flex;align-items:center;gap:4px;white-space:nowrap;}
+    .kvk-mlegend b{color:var(--pc-title);font-weight:600;font-variant-numeric:tabular-nums;}
+    .kvk-mlg-dot{display:inline-block;flex:0 0 auto;width:10px;height:10px;border-radius:50%;
+      border:1px solid rgba(210,232,255,.6);background:rgba(18,28,42,.88);}
+    .kvk-mlg-dot.is-on{background:#3f7fd4;border-color:#9fd4ff;}
+    .kvk-mlg-self{display:inline-block;flex:0 0 auto;width:8px;height:8px;transform:rotate(45deg);border-radius:2px;
+      background:#35e0c2;border:1px solid #eafff9;}
+    .kvk-mcap{font-size:var(--pc-fs-s2);opacity:.62;line-height:1.5;}
+    @media (max-width:430px){
+      .kvk-arkdot{width:22px;height:22px;line-height:20px;}
+    }
+    @media (max-width:340px){
+      .kvk-arkdot{width:20px;height:20px;line-height:18px;font-size:var(--pc-fs-s3);}
+      .kvk-memk{width:9px;height:9px;}
+    }
     /* 下田时段字段（type:'timeranges'，自动下田：每行=一个时段，原生 time 选时:分，× 删除，行存在即生效）。
        骨架同 minerules/ranges，行盒单行：[起始 ~ 结束 ×]；交互走面板级事件委托（见 wirePanel）。 */
     .pc-trule{display:flex;flex-direction:column;gap:6px;width:100%;margin:2px 0 6px;}
@@ -1272,7 +1376,8 @@ export const PANEL_CSS = `
     .pc-upd-btns .pc-btn{margin-top:10px;width:auto;flex:1;padding:6px 0;}
         /* 壳更新是主操作：独占一整行置顶，检查/清除两个次要按钮留在下一行平分宽度 */
     .pc-upd-btns .pc-upd-shell{flex:1 1 100%;}
-    /* 卡内二次确认（更新刷新/清除、设置导入）：不再弹独立对话框，原位展开并在确认区里给出取消/确认 */
+    /* 二次确认：更新刷新/清除仍在卡内原位展开；设置导入改为卡内 dialog 弹窗（见下 .pc-cfg-confirm），
+       两者共用 .pc-inlineconfirm 的内容结构与提示条 */
     .pc-inlineconfirm{margin-top:10px;padding:10px 11px;border-radius:10px;
       border:1px solid rgba(var(--pc-w),.14);background:rgba(var(--pc-w),.03);}
     .pc-inlineq{margin:0 0 8px;font-size:var(--pc-fs-l2);font-weight:600;color:var(--pc-title);line-height:1.4;}
@@ -1280,7 +1385,14 @@ export const PANEL_CSS = `
     .pc-inlineconfirm .pc-dlgbanner:last-child{margin-bottom:0;}
     .pc-inlineconfirm .pc-inlineacts{margin-top:10px;}
     .pc-inlineconfirm .pc-inlineacts .pc-btn{margin-top:0;}
-    .pc-cfg-confirm[hidden]{display:none;}
+    /* 设置导入确认：原生 dialog 进 top layer（同等级区间弹层先例），模态遮罩由 ::backdrop 画，
+       点外/Esc 由 wire.js 收起；内容盒沿用 .pc-inlineconfirm 但按浮窗规格抬高对比与投影 */
+    .pc-cfg-confirm{width:min(320px,calc(100vw - 28px));max-width:none;padding:0;margin:auto;border:0;
+      background:transparent;color:inherit;font:inherit;}
+    .pc-cfg-confirm::backdrop{background:rgba(6,8,12,.62);}
+    .pc-cfg-confirm .pc-inlineconfirm{margin-top:0;box-sizing:border-box;width:100%;
+      border:1px solid rgba(var(--pc-w),.16);background:var(--pc-surf-lv);color:var(--pc-fg);
+      border-radius:12px;padding:12px 13px;box-shadow:0 14px 34px rgba(0,0,0,.55);}
     /* 设置备份卡（沿用 .pc-upd-btns 的并排按钮）：说明行弱一点，状态行回显文件名与项数；
        文件名一串不短，word-break 保证窄面板里也能看完；失败态转红（与 .pc-btn-danger 同族色）*/
     .pc-cfg-hint{font-size:var(--pc-fs-s1);line-height:1.5;opacity:.65;}

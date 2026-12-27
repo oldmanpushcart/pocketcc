@@ -73,7 +73,6 @@ function snap(over) {
       autoCheck: true,
       dismissedId: '',
       blockedId: '',
-      fuseTripped: false,
       revoked: false,
     },
     over || {},
@@ -81,7 +80,7 @@ function snap(over) {
 }
 const SRC = { ver: '1.3.0', from: 'baseline', degraded: false, shellVer: '1.3.0' };
 
-test('统一骨架：标题栏（含钻石胶囊）+ 六类别 TAB（含计数）+ 战斗模式卡，无编号分段/旧树/旧动作栏', () => {
+test('统一骨架：标题栏（含钻石胶囊）+ 七类别 TAB（含计数）+ 战斗模式卡，无编号分段/旧树/旧动作栏', () => {
   const html = buildPanelHTML();
   assert.match(
     html,
@@ -101,12 +100,12 @@ test('统一骨架：标题栏（含钻石胶囊）+ 六类别 TAB（含计数�
   const tabs = [...html.matchAll(/<button class="pc-tab[^"]*" id="pc-tab-([^"]+)"/g)].map(
     (m) => m[1],
   );
-  assert.deepEqual(tabs, ['player', 'alliance', 'activity', 'cq26', 'battle', 'system']);
+  assert.deepEqual(tabs, ['player', 'alliance', 'activity', 'cq26', 'kvk', 'battle', 'system']);
   assert.match(html, /class="pc-tabbar" role="tablist" aria-orientation="vertical"/);
   const tabHtml = [...html.matchAll(/<button class="pc-tab[^"]*"[^>]*>[\s\S]*?<\/button>/g)].map(
     (m) => m[0],
   );
-  assert.equal(tabHtml.length, 6);
+  assert.equal(tabHtml.length, 7);
   for (const tab of tabHtml) {
     assert.match(tab, /class="pc-ticon"/, 'TAB 带图标');
     assert.match(tab, /class="pc-tlabel"/, 'TAB 带标签');
@@ -359,14 +358,14 @@ test('更新确认态：刷新确认展示版本跳转与中断提示，清除�
   assert.match(body.innerHTML, /data-upd-view="clear"/);
 });
 
-test('设置备份卡：导出/导入入口、文件选择器、行内确认容器与状态行；导入确认带覆盖与跨账号提醒', () => {
+test('设置备份卡：导出/导入入口、文件选择器、确认 dialog 容器与状态行；导入确认带覆盖与跨账号提醒', () => {
   const main = buildSettingsSys();
   assert.match(main, /class="pc-sec" data-cfg="1"/);
   assert.match(main, /设置备份/);
   assert.ok(main.includes('id="pc-cfg-export"'));
   assert.ok(main.includes('id="pc-cfg-import"'));
   assert.ok(main.includes('class="pc-cfg-file"'));
-  assert.ok(main.includes('<div class="pc-cfg-confirm" data-cfg-confirm="1" hidden></div>'));
+  assert.ok(main.includes('<dialog class="pc-cfg-confirm" data-cfg-confirm="1"></dialog>'));
   assert.ok(main.includes('data-cfg-status="1"'));
   assert.ok(!main.includes('确认导入设置'));
   assert.equal(renderImportConfirm(null), '');

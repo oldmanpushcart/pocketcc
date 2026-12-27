@@ -26,13 +26,15 @@ import { availabilityOf } from './availability.js';
 
 /**
  * 左树一级类别的活动闸门注册表：menu.js 类别节点的 `gate` 名 -> 判据（返回假则该类别及其二级项不可点）。
- * 判据与各 feat 的活动闸严格同源（cq26 家族一律走 gameData.cq26IsOpen()），面板只镜像引擎事实、
+ * 判据与各 feat 的活动闸严格同源（cq26 家族一律走 gameData.cq26IsOpen()，kvk 家族走 gameData.isKVK()），面板只镜像引擎事实、
  * 不自造中间态：符号漂移 / 子包未载导致投影不可得时 cq26IsOpen() 本身就是 false，与 feat 侧
  * 「活动闸未开 → 一个包都不发」同一口径，不会出现在类别可点而引擎什么都不干的分裂态。
  * @type {Object<string,()=>boolean>}
  */
 const TAB_GATES = {
   cq26Open: () => gameData.cq26IsOpen(),
+  // KVK 族（曙光四国 / 永恒八国 / 曙光八国 S2）与 GameTools.isKVK 形态位同源：整季为真、非图位，仅决定 TAB 置灰
+  kvkOpen: () => gameData.isKVK(),
 };
 
 /** 当前宿主可见菜单树：移动触控扩展宿主隐藏依赖本机 dashcam 的系统功能，桌面/Android 保持完整 MENU */
@@ -568,7 +570,6 @@ export function updateSysBody(s, r, view = 'main') {
     : SOURCE_ZH.none;
   const ready = s.readyVer ? `v${identityOf(s.readyVer, s.readySha)}` : SOURCE_ZH.none;
   const pending = s.pendingId ? `v${s.pendingId}（刷新即生效）` : '无';
-  const fuse = s.fuseTripped ? '（连续失败已暂停，手动检查可恢复）' : '';
   // 正式用户不显示这一行（对他们是常量、是噪音）；非正式通道必须显形，免得把 dev 包当正式版排查问题
   const chan =
     CHANNEL_NAME === 'release'
@@ -616,7 +617,7 @@ export function updateSysBody(s, r, view = 'main') {
     hostRow +
     row(
       '最近检查',
-      `${fmtCheckedAt(s.checkedAt)}${s.lastErr ? ' · 失败：' + s.lastErr : ''}${fuse}`,
+      `${fmtCheckedAt(s.checkedAt)}${s.lastErr ? ' · 失败：' + s.lastErr : ''}`,
       s.lastErr || '',
     ) +
     `<label class="pc-row"><span>自动检查更新</span><input type="checkbox" class="pc-fchk pc-upd-auto"${
@@ -700,14 +701,15 @@ export function buildSettingsSys() {
     '<button class="pc-btn" id="pc-cfg-import" type="button">导入设置</button>' +
     '</div>' +
     '<input type="file" class="pc-cfg-file" accept="application/json,.json" aria-label="选择设置备份文件" hidden>' +
-    '<div class="pc-cfg-confirm" data-cfg-confirm="1" hidden></div>' +
+    '<dialog class="pc-cfg-confirm" data-cfg-confirm="1"></dialog>' +
     '<div class="pc-cfg-status" data-cfg-status="1" role="status" aria-live="polite"></div>' +
     '</div></div>'
   );
 }
 
 /**
- * 设置导入行内确认区 HTML（不再弹独立对话框）：文件信息 + 同名覆盖提示 + 跨账号危险提示 + 取消/确认。
+ * 设置导入确认弹窗内容 HTML（装进卡内的 dialog，见 buildSettingsSys）：
+ * 文件信息 + 同名覆盖提示 + 跨账号危险提示 + 取消/确认。
  * @param {{fileName?:string, exportedAt?:string, items?:number, crossUid?:string|number, curUid?:string|number}|null} pending 待确认备份
  * @returns {string}
  */
@@ -1161,7 +1163,8 @@ export function rerenderFeatureCard(root, fid, rewire) {
  * @param {Element} root 扫描范围（面板或单个 pane/body）
  */
 export function refreshTexts(root) {
-  root.querySelectorAll('.pc-igraphbox').forEach((box) => refreshFieldBox(box));
+  // .pc-kvkmap（方舟位置小地图）是队列行的只读投影：行集一变，圆点高亮与覆盖数就得跟着变。
+  root.querySelectorAll('.pc-igraphbox, .pc-kvkmap').forEach((box) => refreshFieldBox(box));
   root.querySelectorAll('.pc-fval').forEach((span) => {
     const f = findFeature(span.dataset.fid);
     if (!f) return;

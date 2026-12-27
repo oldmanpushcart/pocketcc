@@ -857,9 +857,93 @@ CASES.push({
   },
 });
 
+// KVK 击败混乱之源只读状态位（7 行 text,status:true）：无游戏符号时安全降级为「—」，锁住顶部 statuszone 渲染
+await import('../extension/src/feats/kvk/kvk-world-boss/index.js');
+const kvkStatusFields = findFeature('kvkWorldBoss').fields.filter((x) => x.status === true);
+CASES.push({
+  name: 'feat-kvk-status',
+  fid: 'kvkWorldBoss',
+  f: { fields: kvkStatusFields },
+  cfg: {},
+});
+
+// KVK 中立区采集只读状态位（4 行 text,status:true）：M1 占位口径（资源区 — / 未选区域 / 已停用）
+await import('../extension/src/feats/kvk/kvk-gather/index.js');
+const kvkGatherStatusFields = findFeature('kvkGather').fields.filter((x) => x.status === true);
+CASES.push({
+  name: 'feat-kvk-gather-status',
+  fid: 'kvkGather',
+  f: { fields: kvkGatherStatusFields },
+  cfg: {},
+});
+
+// KVK 参与方舟争夺（M5）：4 行状态位 + 设置区（rotation select / 队列行 kvkark / recallFarm）
+await import('../extension/src/feats/kvk/kvk-ark-fight/index.js');
+const kvkArk = findFeature('kvkArkFight');
+CASES.push(
+  {
+    name: 'feat-kvk-ark-fight-status',
+    fid: 'kvkArkFight',
+    f: { fields: kvkArk.fields.filter((x) => x.status === true) },
+    cfg: {},
+  },
+  {
+    name: 'feat-kvk-ark-fight-fields',
+    fid: 'kvkArkFight',
+    f: { fields: kvkArk.fields.filter((x) => !x.status) },
+    cfg: {
+      enabled: true,
+      rotation: 'perRound',
+      rows: [
+        { preset: 1, arks: [1, 3] },
+        { preset: 0, arks: [2, 4, 10] },
+      ],
+      recallFarm: true,
+    },
+  },
+);
+
+// KVK 堡垒电站（M2）：3 行状态位 + 双模式设置区（mode / maxTeams / more / team(chips) / prior；more/prior 两模式可见）
+await import('../extension/src/feats/kvk/kvk-alliance-tower/index.js');
+const kvkTower = findFeature('kvkAllianceTower');
+CASES.push(
+  {
+    name: 'feat-kvk-alliance-tower-status',
+    fid: 'kvkAllianceTower',
+    f: { fields: kvkTower.fields.filter((x) => x.status === true) },
+    cfg: {},
+  },
+  {
+    name: 'feat-kvk-alliance-tower-fields',
+    fid: 'kvkAllianceTower',
+    f: { fields: kvkTower.fields.filter((x) => !x.status) },
+    cfg: {
+      enabled: true,
+      mode: 'preset',
+      maxTeams: 3,
+      team: [1, 3],
+      prior: 0,
+      more: true,
+    },
+  },
+  {
+    name: 'feat-kvk-alliance-tower-fields-single',
+    fid: 'kvkAllianceTower',
+    f: { fields: kvkTower.fields.filter((x) => !x.status) },
+    cfg: {
+      enabled: true,
+      mode: 'single',
+      maxTeams: 3,
+      team: [1, 3],
+      prior: 1,
+      more: false,
+    },
+  },
+);
+
 // ───────────── 升级通道展示层（render 钩子，不走 descriptor）─────────────
 // 合成快照写死时间/摘要串，使夹具不随环境变化；面板上这些展示的唯一数据源就是后台快照，
-// 所以拿快照的几种典型形态（就绪 / 已停用 / 验签未过 / 熔断）逐一摆平即可覆盖全部门面文案分支。
+// 所以拿快照的几种典型形态（就绪 / 已停用 / 验签未过 / 检查失败）逐一摆平即可覆盖全部门面文案分支。
 const UPD_TS = Date.UTC(2026, 3, 18, 9, 30); // 固定到分钟：面板「最近检查」行当场可核
 const UPD_SHA = '9f2c1b7ad4e80635f1cc07e2b83a4d6e5f70a9c1b2d3e4f506172839a0b1c2d3';
 const UPD_BASE_SHA = '11aa22bb33cc44dd55ee66ff77aa88bb99cc00dd11ee22ff33aa44bb55cc66dd';
@@ -874,14 +958,12 @@ const UPD_READY = {
   readySha: UPD_SHA,
   pendingId: '1.4.0',
   checkedAt: UPD_TS,
-  failCount: 0,
   lastErr: '',
   notes: '',
   shellVer: '1.3.0',
   autoCheck: true,
   dismissedId: '',
   blockedId: '',
-  fuseTripped: false,
   revoked: false,
 };
 /** 壳交接的运行来源（真实值由 shell.js exec 前挂在 window.__pccShell__，此处合成同形对象） */
@@ -919,19 +1001,17 @@ CASES.push(
     render: () => buildUpdateSys(UPD_READY, UPD_SRC),
   },
   {
-    // 熔断态：本地无已下载包 + 失败原因 + 暂停说明（readyVer 回拉到正在运行的基线，与 pendingId 为空自洽）
-    name: 'upd-sys-fused',
+    // 检查失败态：本地无已下载包 + 失败原因如实上屏（检查不停摆，故不再有「暂停」文案）
+    name: 'upd-sys-failed',
     render: () =>
       buildUpdateSys(
         Object.assign({}, UPD_READY, {
           state: 'failed',
-          reason: 'fused',
+          reason: 'timeout',
           readyVer: '1.3.0',
           readySha: UPD_BASE_SHA,
           pendingId: '',
-          failCount: 3,
-          fuseTripped: true,
-          lastErr: 'latest.json 请求超时（1500ms）',
+          lastErr: 'latest timeout after 4000ms',
         }),
         UPD_SRC,
       ),

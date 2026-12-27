@@ -65,7 +65,16 @@ import { PilotEngine } from './pilot.js';
 import { PLANS, planIds } from './plans.js';
 import { ScoutEngine } from './scout.js';
 import { TeamEngine, sanitizeTeamUids, sanitizeTeamPresets } from './team.js';
-import { sunLocked, sessionSignText, sessionDayText } from './session.js';
+import {
+  sunLocked,
+  sessionSignText,
+  sessionDayText,
+  cq26RevealText,
+  cq26TeamOpenText,
+  cq26FightText,
+  cq26StealText,
+  cq26TicketText,
+} from './session.js';
 import {
   CMD_MARCH_MOVE,
   TABLE_ITEM,
@@ -86,6 +95,14 @@ const log = createLog('SECRETM');
 
 /** @type {object|null} reactor 上下文（install/run 时置入） */
 var ctxRef = null;
+/**
+ * 面板结构依赖的赛季代次（'v1'|'cq26'）：翻转时需重建 secretRealm 卡片
+ *   （方案A：常规季「自动组队」是普通分组头；印石季换成默认收起的折叠占位头，结构不同不能只切 hidden）。
+ * @type {string}
+ */
+var lastUiGen = '';
+/** 印石只读状态行刷新指纹（1s 拍比较用，变化才播报 UI_REFRESH）。 @type {string} */
+var cq26UiKey = '';
 /**
  * 当前激活的引擎实例（run 建、pause 停）。必须持有引用，否则引擎的 `stop()` 在全仓无调用方：
  *   reactor pause 只摘 ctx.on.* 登记的触发器，管不到引擎自建的 #timer / 在飞 await 循环，
@@ -125,8 +142,8 @@ var offWorld = null;
  *   buffEffects=要拿的增益类（effect_buff 数组，默认三类；空=不限即六类全要）；
  *   boss=BOSS 攻打档 {enabled,order,maxRounds,stone,relocate,feed,smallBossMode,progress}：攻打/投喂/石头恒开、轮次无限、就近选档、
  *     relocate 恒关（不自动挪台）——大小BOSS 时间错开不同现，次序项不影响选目标；smallBossMode=面板「小BOSS 攻打」
- *     （0=不打 / 1=只打一只（就近，一局锁一次）/ 2=两只都打（左上先 1 刀→右下打到底））；
- *     progress=运行时进度账（leftHits 左上已成行刀数、soloPick 就近锁定的位置、soloHits 锁定只已成行刀数，
+ *     （0=不打 / 1=拿BUFF（就近锁一只打到底，一局锁一次）/ 2=摸下就跑（每只各 1 刀后不再碰））；
+ *     progress=运行时进度账（leftHits/rightHits 两只各自已成行刀数、soloPick 就近锁定的位置、soloHits 锁定只已成行刀数，
  *     场次键变化即清零，pilot 只读同账选平台）；大BOSS 表 region===21 恒打不受限；仅队长可发（引擎内 isTeamLeader 已闸）；
  *   shop=商店补货派生总闸 {enabled}（enabled 非用户勾选，而是 pickItems 是否存在 shop=1 项的派生态；且**只在队伍已停靠 161 商店点时**补货，见 shop.js；
  *     低保 type3 前置闸不受本总闸与 drive 约束——系统默认行为，队长/队员同权）；
@@ -139,7 +156,7 @@ var offWorld = null;
  *   仅队长可发——8521 驱动的是全队那一条行军（boss.js 内 isTeamLeader 已闸）；大小BOSS 时间错开、不同现，
  *   故次序项不影响选目标，order 保留 'guard' 仅因 boss.js #orderCmp 需要一个合法值。
  *   smallBossMode 由 buildModuleCfg 从面板归一注入（本常量里的 0=不打小BOSS）；progress 运行时新建
- *   （leftHits 记左上已成行刀数——两只都打时打满 1 刀即转右下；soloPick/soloHits 供只打一只锁定就近一只）。
+ *   （leftHits/rightHits 记两只各自已成行刀数——摸下就跑每只满 1 刀即不再碰；soloPick/soloHits 供拿BUFF锁定就近一只）。
  * @type {{enabled:boolean,order:string,maxRounds:number,stone:boolean,relocate:boolean,feed:boolean,smallBossMode:number}}
  */
 const BOSS_AUTO = Object.freeze({
@@ -158,7 +175,7 @@ var modCfg = {
   pickRank: {},
   buffEffects: DEFAULT_BUFF_EFFECTS.slice(),
   boss: Object.assign({}, BOSS_AUTO, {
-    progress: { key: 0, leftHits: 0, soloPick: 0, soloHits: 0 },
+    progress: { key: 0, leftHits: 0, rightHits: 0, soloPick: 0, soloHits: 0 },
   }),
   shop: { enabled: false },
   drive: {
@@ -412,25 +429,56 @@ function buildPickPool() {
 }
 
 /**
- * 活动快照的「场次相关」指纹：面板状态行与「参赛场次」置灰只依赖这四项。
+ * 当前是否印石季（运行时口径，供字段 showIf / 自动驾驶可见性闭包实时求值）。
+ *   探测失败按常规季处理（宁可保持旧界面，也不误隐藏可用设置）。
+ * @returns {boolean}
+ */
+function isCq26Now() {
+  try {
+    return !!(secretRealm.isCq26SecretRealm && secretRealm.isCq26SecretRealm());
+  } catch (e) {
+    return false;
+  }
+}
+
+/** 是否常规季（V1）：与 isCq26Now 互补。 */
+function isV1Now() {
+  return !isCq26Now();
+}
+
+/**
+ * 活动快照的「场次相关」指纹：面板状态行与「参赛场次」置灰只依赖这几项。
+ * 印石季的 generateSecretMs/teamStartMs/type 一并纳入（面板只读时间轴翻转时即时刷新）。
  * @returns {string} 无快照回空串
  */
 function sessionRevision() {
   const s = secretRealm.activitySnapshot();
   if (!s) return '';
-  return [s.state, s.fightMs, s.stageEndMs, (s.battlesMs || []).join(',')].join('|');
+  return [
+    s.type,
+    s.state,
+    s.fightMs,
+    s.stageEndMs,
+    s.generateSecretMs,
+    s.teamStartMs,
+    (s.battlesMs || []).join(','),
+  ].join('|');
 }
 
 /**
- * 落一次活动快照（9470 应答 / 21538 推送的统一入口）：场次相关字段翻转时推一次面板刷新。
- *   select 的函数式 options 只在渲染时求值一次，不播报则面板开着时「周日」置灰不会自愈
- *   （服务端 19:30 自动登记 fightTime 后仍灰）。只发 ui.refresh（重算只读文本与函数式下拉），
- *   不 rebuild 卡片，避免打断用户正在操作的面板。
+ * 落一次活动快照（9470/9471 应答 / 21538 推送的统一入口）：
+ *   - 赛季代次翻转（常规↔印石）：发 rebuild 重建卡片——折叠占位头/常规分组头是渲染期结构；
+ *   - 场次相关字段翻转：只发 ui.refresh（重算只读文本与函数式下拉），不 rebuild 卡片，避免打断用户操作。
  * @param {object|null} info 服务端 info
  */
 function noteActivityAndRefresh(info) {
   const before = sessionRevision();
+  const genBefore = secretRealm.secretRealmGen();
   secretRealm.noteActivityInfo(info);
+  if (secretRealm.secretRealmGen() !== genBefore) {
+    bus.emit(EVT.UI_REFRESH, { rebuild: 'secretRealm' });
+    return;
+  }
   if (sessionRevision() !== before) bus.emit(EVT.UI_REFRESH);
 }
 
@@ -525,7 +573,7 @@ function buildEnv() {
     endgameActive: function () {
       return !!matchOver;
     },
-    // 打野档的品质闸：读 scout.js 的侦察账；未侦察回 null（pilot 按未知品质当 2 处理）。
+    // 打野档的品质闸：读 scout.js 的侦察账；未侦察回 null（pilot 直接跳过=星级不明不打，capture 拒拍档同口径）。
     scoutQuality: function (x, y) {
       const e = engines.scout;
       return e && typeof e.qualityAt === 'function' ? e.qualityAt(x, y) : null;
@@ -749,8 +797,8 @@ function sanitizeDrive(raw) {
 }
 
 /**
- * 面板「小BOSS 攻打」→ boss.smallBossMode：只认 0=不打 / 1=只打一只（就近）/ 2=两只都打，其余回 0。
- *   位置由本体坐标归属固定锚点（constants.pabSmallBossPick），与每场轮换的 bossId 无关。
+ * 面板「小BOSS 攻打」→ boss.smallBossMode：只认 0=不打 / 1=拿BUFF（打死就近一只）/ 2=摸下就跑（各打一下后不再碰），其余回 0。
+ *   位置由本场 BOSS 列表相对排序归属（constants.pabSmallBossPickMap），与每场轮换的 bossId 无关。
  * @param {*} v 面板原值
  * @returns {number}
  */
@@ -778,11 +826,11 @@ function buildModuleCfg(c) {
     pickOrder: order,
     pickRank: rank,
     buffEffects: sanitizeBuffEffects(c && c.buffEffects, BUFF_SLOT_MAX),
-    // boss.smallBossMode：面板「小BOSS 攻打」三档（0=不打 / 1=只打一只（就近）/ 2=两只都打）；
-    // progress 每次新对象（leftHits/soloPick/soloHits 由 boss.js 运行时记账、pilot 只读）。
+    // boss.smallBossMode：面板「小BOSS 攻打」三档（0=不打 / 1=拿BUFF / 2=摸下就跑）；
+    // progress 每次新对象（leftHits/rightHits/soloPick/soloHits 由 boss.js 运行时记账、pilot 只读）。
     boss: Object.assign({}, BOSS_AUTO, {
       smallBossMode: sanitizeSmallBossMode(raw.smallBossMode),
-      progress: { key: 0, leftHits: 0, soloPick: 0, soloHits: 0 },
+      progress: { key: 0, leftHits: 0, rightHits: 0, soloPick: 0, soloHits: 0 },
     }),
     // 商店无独立开关：只要持有清单里有任一行勾了「店」渠道就自动补货（enabled 为派生态，供 shop.js #tick 读）
     shop: { enabled: shopRestockWanted(pickItems) },
@@ -912,12 +960,29 @@ function run(ctx) {
       if (t && typeof t.kick === 'function') t.kick();
     });
   }
-  // 商店计划倒计时：面板只读行需要每秒重算（面板关着时 core 侧 EVT.UI_REFRESH 早退，无 DOM 开销）。
-  //   只在自动驾驶开着且身处秘境时播报，其余时段这一拍直接返回；句柄由 reactor 托管、pause 自动清。
+  // 只读行秒级刷新：句柄由 reactor 托管、pause 自动清。
+  //   ① 商店计划倒计时：自动驾驶开着且身处秘境时每秒重算（面板关着时 core 侧 EVT.UI_REFRESH 早退，无 DOM 开销）；
+  //   ② 赛季代次翻转：发 rebuild 让方案A折叠占位头/常规分组头结构跟上（1s 内自愈，不依赖特定推送）；
+  //   ③ 印石季只读状态行（区域揭晓/开放组队/本场开战/夺宝窗口/门票）：按指纹变化播报，不刷屏。
+  lastUiGen = secretRealm.secretRealmGen();
+  cq26UiKey = '';
   ctx.setInterval(function () {
-    if (!modCfg.drive || !modCfg.drive.enabled) return;
-    if (!realmActive()) return;
-    bus.emit(EVT.UI_REFRESH);
+    const gen = secretRealm.secretRealmGen();
+    if (gen !== lastUiGen) {
+      lastUiGen = gen;
+      cq26UiKey = '';
+      bus.emit(EVT.UI_REFRESH, { rebuild: 'secretRealm' });
+    }
+    if (modCfg.drive && modCfg.drive.enabled && realmActive()) {
+      bus.emit(EVT.UI_REFRESH);
+      return;
+    }
+    if (gen !== 'cq26') return;
+    const key = typeof secretRealm.cq26StatusKey === 'function' ? secretRealm.cq26StatusKey() : '';
+    if (key !== cq26UiKey) {
+      cq26UiKey = key;
+      bus.emit(EVT.UI_REFRESH);
+    }
   }, 1000);
   log.info(
     'started (item overrides=%d, buff classes=%d, boss=%s/%s, stone=%s, shop=%s, drive=%s/wild=%s/boss=%s/petLevel=%d).',
@@ -945,16 +1010,18 @@ function run(ctx) {
 /**
  * 自动驾驶设置组只在「队长模式」出现：该组全部子项仅队长生效（队员模式由队长那一条行军驱动），
  *   队员模式隐藏但值保留，切回队长模式即恢复。
+ *   印石季（isCq26Now）无「组队模式」配置项（自动组队整段隐藏，游戏内手动组队），
+ *   该组不再依赖隐藏的 teamMode：总闸直接可见，是否生效仍以游戏内队伍队长为准。
  * @param {object} cfg 面板配置
  * @returns {boolean}
  */
 function driveLeaderVisible(cfg) {
-  return !!(cfg && cfg.teamMode === 'leader');
+  return !!(cfg && (isCq26Now() || cfg.teamMode === 'leader'));
 }
 
-/** 自动驾驶设置组子项：队长模式 + 自动驾驶总闸都开时才出现。 */
+/** 自动驾驶设置组子项：队长模式（或印石季）+ 自动驾驶总闸都开时才出现。 */
 function driveLeaderOn(cfg) {
-  return !!(cfg && cfg.driveEnabled && cfg.teamMode === 'leader');
+  return !!(cfg && cfg.driveEnabled && (isCq26Now() || cfg.teamMode === 'leader'));
 }
 
 reactor.register({
@@ -963,16 +1030,20 @@ reactor.register({
   storageKey: 'pocketcc.feat.secretRealm',
   symbols: ['pabController', 'watchNet', 'mapNewBiz', 'dataCenter'],
   // 秘境隔离（P3 第 4 刀，原 core/pab-watcher.js 并入 world-state）：kind===pab 时 world 门只放行 kinds 显式含 'pab' 的 feat。
-  // 家园大厅允许运行组队引擎，其余地图动作仍由 realmActive() 二次收紧。
-  kinds: ['pab', 'homeland'],
+  // 家园大厅与 KVK 赛季（用户在 KVK 地图同样参与秘境）允许运行组队引擎，其余地图动作仍由 realmActive() 二次收紧。
+  kinds: ['pab', 'homeland', 'kvk'],
   places: ['world', 'base'], // 世界/大厅组队建队、审批、派兵；进战场即由 teamActive() 停，七地图引擎仍由 realmActive() 收紧
-  // 面板可用性：秘境图内常亮；大厅里只有活动在期（阶段 1~4）才亮，未开启/实例未接管整卡置灰。
+  // 面板可用性：秘境图内常亮；大厅里只有活动在期（阶段 1~4 且在 endMs 之前）才亮，未开启/实例未接管整卡置灰。
+  //   取 activitySnapshot（池 + 9470/9471/21538 缓存）并加 endMs>now：游戏池残留的旧条目/已结束活动不再误亮。
   // 纯观感：置灰不禁止勾选与改参数，活动开启后自动恢复。
   available: function () {
     if (realmActive()) return true;
-    var state = secretRealm.activityState();
-    if (state == null) return { ok: false, reason: '异能秘境活动未开启' };
-    return state >= 1 && state <= 4 ? true : { ok: false, reason: '异能秘境活动未开启' };
+    var s = secretRealm.activitySnapshot();
+    if (!s) return { ok: false, reason: '异能秘境活动未开启' };
+    var state = Number(s.state) || 0;
+    return state >= 1 && state <= 4 && s.endMs > Date.now()
+      ? true
+      : { ok: false, reason: '异能秘境活动未开启' };
   },
   // 不声明 offInCombat：本 feat 是停靠态拾取/拍宠物，无战斗语义；秘境地图内其它 feat 由 world 门的 kind===pab 隔离统一规避
   defaults: {
@@ -1046,11 +1117,94 @@ reactor.register({
     return out;
   },
   fields: [
+    // ── 印石季（CQ26，isCq26Now）只读状态行：开战前/战中时间轴 + 夺宝窗口 + 门票（阶段1 只读探针）──
+    {
+      key: '_c26Kind',
+      type: 'text',
+      label: '秘境类型',
+      status: true,
+      showIf: isCq26Now,
+      get: function () {
+        return '印石秘境';
+      },
+    },
+    {
+      key: '_c26Reveal',
+      type: 'text',
+      label: '区域揭晓',
+      status: true,
+      showIf: isCq26Now,
+      get: function () {
+        try {
+          return cq26RevealText(secretRealm.activitySnapshot(), Date.now());
+        } catch (e) {
+          return '—';
+        }
+      },
+    },
+    {
+      key: '_c26TeamOpen',
+      type: 'text',
+      label: '开放组队',
+      status: true,
+      showIf: isCq26Now,
+      get: function () {
+        try {
+          return cq26TeamOpenText(secretRealm.activitySnapshot(), Date.now());
+        } catch (e) {
+          return '—';
+        }
+      },
+    },
+    {
+      key: '_c26Fight',
+      type: 'text',
+      label: '本场开战',
+      status: true,
+      showIf: isCq26Now,
+      get: function () {
+        try {
+          return cq26FightText(secretRealm.activitySnapshot(), Date.now());
+        } catch (e) {
+          return '—';
+        }
+      },
+    },
+    {
+      key: '_c26Steal',
+      type: 'text',
+      label: '夺宝窗口',
+      status: true,
+      showIf: isCq26Now,
+      get: function () {
+        try {
+          return cq26StealText(secretRealm.cq26Status(), Date.now());
+        } catch (e) {
+          return '—';
+        }
+      },
+    },
+    {
+      key: '_c26Ticket',
+      type: 'text',
+      label: '门票',
+      status: true,
+      showIf: isCq26Now,
+      get: function () {
+        try {
+          return cq26TicketText(secretRealm.cq26Ticket());
+        } catch (e) {
+          return '—';
+        }
+      },
+    },
+    // ── 常规季（V1）状态行：印石季整批隐藏 ──
     {
       key: '_teamSession',
       type: 'text',
       label: '本周期场次',
       status: true,
+      showIf: isV1Now,
       get: function () {
         return sessionSignText(secretRealm.activitySnapshot(), Date.now());
       },
@@ -1060,6 +1214,7 @@ reactor.register({
       type: 'text',
       label: '周六场次',
       status: true,
+      showIf: isV1Now,
       get: function () {
         return sessionDayText(secretRealm.activitySnapshot(), 'sat', Date.now());
       },
@@ -1069,15 +1224,31 @@ reactor.register({
       type: 'text',
       label: '周日场次',
       status: true,
+      showIf: isV1Now,
       get: function () {
         return sessionDayText(secretRealm.activitySnapshot(), 'sun', Date.now());
       },
+    },
+    // ── 印石季「自动组队」折叠占位头（方案A）：默认收起只占一行，点开是一行说明（后续开放自动组队）；
+    //    常规季由 fields.js 动态判定 secCollapsible=false → 仍是原普通分组头，V1 字段按原样显示 ──
+    {
+      key: '_c26TeamNote',
+      type: 'note',
+      section: '自动组队',
+      secCollapsible: isCq26Now,
+      secCollapsed: true,
+      secSummary: function () {
+        return isCq26Now() ? '印石季暂不支持' : '';
+      },
+      showIf: isCq26Now,
+      text: '印石秘境暂未支持自动组队（后续会开放），本季请在游戏内手动组队；相关设置已隐藏，切回常规季自动恢复。',
     },
     {
       key: 'teamDay',
       type: 'select',
       label: '参赛场次',
       section: '自动组队',
+      showIf: isV1Now,
       options: function () {
         // 周日置灰 = 周六场已开战且服务端没把报名顺延到周日（sunLocked 与写包闸同口径）：
         // 已参加过周六的号服务端不会再允许参加周日（FAQ23），此时候选只剩周六（已过则等下周期）。
@@ -1097,6 +1268,7 @@ reactor.register({
       type: 'select',
       label: '组队模式',
       section: '自动组队',
+      showIf: isV1Now,
       options: [
         { value: 'leader', label: '队长模式' },
         { value: 'member', label: '队员模式' },
@@ -1108,6 +1280,7 @@ reactor.register({
       type: 'uidlist',
       label: '组队 UID 清单',
       section: '自动组队',
+      showIf: isV1Now,
       itemCheck: true,
       itemLabel: '玩家',
       max: 10,
@@ -1118,6 +1291,7 @@ reactor.register({
       type: 'checkbox',
       label: '自动派兵',
       section: '自动组队',
+      showIf: isV1Now,
       hint: '默认关。仅给本人尚未派兵的队伍派出下面三槽战斗预设；不自动准备、不开始战斗、不退出队伍。三槽共享兵力/英雄/军阵额度。',
     },
     ...[1, 2, 3].map(function (slot) {
@@ -1128,7 +1302,7 @@ reactor.register({
         section: '自动组队',
         options: [{ value: 0, label: '空槽' }].concat(battlePresetOptions()),
         showIf: function (cfg) {
-          return !!(cfg && cfg.teamAutoMarch);
+          return !isCq26Now() && !!(cfg && cfg.teamAutoMarch);
         },
         hint: '三槽按顺序派出，可选同一战斗预设；0=空槽。派兵前一次性重算三槽共享额度。',
       };
@@ -1138,6 +1312,7 @@ reactor.register({
       type: 'checkbox',
       label: '自动出发',
       section: '自动组队',
+      showIf: isV1Now,
       hint: '默认关。开战后（战斗阶段）由队长自动发「出发」全队进战场；仅队长生效、需全员已派兵；手动出发过不会重复发。',
     },
     {
@@ -1148,7 +1323,7 @@ reactor.register({
       min: 0,
       step: 1,
       showIf: function (cfg) {
-        return !!(cfg && cfg.teamAutoGo);
+        return !isCq26Now() && !!(cfg && cfg.teamAutoGo);
       },
       hint: '从开战时刻起延迟多少分钟发「出发」（0~60，默认 0=开战立即发）。',
     },
@@ -1158,7 +1333,7 @@ reactor.register({
       label: '出发状态',
       status: true,
       showIf: function (cfg) {
-        return !!(cfg && cfg.teamAutoGo);
+        return !isCq26Now() && !!(cfg && cfg.teamAutoGo);
       },
       get: function () {
         return TeamEngine.goStatusText();
@@ -1206,7 +1381,7 @@ reactor.register({
       label: '自动驾驶（异能井/商店/BOSS）',
       section: '自动驾驶',
       showIf: driveLeaderVisible,
-      hint: '默认关（风险最高）：开启后自动驾驶统一决定去向——受击逃营帐、BOSS 窗上平台、缺料去商店、空闲巡航资源/掉落箱。仅队长模式可见、仅队长生效。',
+      hint: '默认关（风险最高）：开启后自动驾驶统一决定去向——受击逃营帐、BOSS 窗上平台、缺料去商店、空闲巡航资源/掉落箱。仅队长生效（以游戏内队伍队长为准）。',
     },
     {
       key: '_shopPlan',
@@ -1292,7 +1467,7 @@ reactor.register({
         { value: 4, label: '至少4星' },
       ],
       showIf: driveLeaderOn,
-      hint: '不抓=完全不打野（172 不当落脚/跳板；已停在野宠点立即撤出、拒拍）；≥N 星只抓不低于 N 星野宠，未侦察按 2 星计。选抓宠后侦察默认生效（先免费预检确认星级）。手动接管时本开关随自动驾驶自动取消，再勾即恢复。',
+      hint: '不抓=完全不打野（172 不当落脚/跳板；已停在野宠点立即撤出、拒拍）；≥N 星只抓不低于 N 星野宠，星级不明不打（须先侦察确认达标）。选抓宠后侦察默认生效（先免费预检确认星级）。手动接管时本开关随自动驾驶自动取消，再勾即恢复。',
     },
     {
       key: 'smallBossMode',
@@ -1301,12 +1476,12 @@ reactor.register({
       section: '自动驾驶',
       options: [
         { value: 0, label: '不打' },
-        { value: 1, label: '只打一只' },
-        { value: 2, label: '两只都打' },
+        { value: 1, label: '拿BUFF（打死就近一只）' },
+        { value: 2, label: '摸下就跑（各打一下）' },
       ],
       // 与抓宠等级/开车方案等自动驾驶子项同口径：队员模式或 driveEnabled 关时整行隐藏（值保留，切回/重开后恢复）。
       showIf: driveLeaderOn,
-      hint: '不打=放弃小BOSS（大BOSS 恒打）；只打一只=按就近原则选中一只打到底；两只都打=先打左上 1 次、随即转右下打到底。仅队长生效。',
+      hint: '不打=放弃小BOSS（大BOSS 恒打）；拿BUFF=按就近原则选中一只一直打死（1 只即可）；摸下就跑=两只各打 1 次后满图逛、不再碰小BOSS。仅队长生效。',
     },
     {
       key: 'drivePlaneLeadSec',

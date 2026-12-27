@@ -62,7 +62,7 @@ import {
   dist as utilDist,
   bossPosAllowed,
   soloPickOk,
-  leftFirstOk,
+  smallTouchOk,
 } from './util.js';
 import { TtlLedger } from './ledger.js';
 import { matchReject, dropPhantomOnMoored } from './rejects.js';
@@ -76,6 +76,8 @@ import {
   pickHopTile,
   pickWeakTileNearBoss,
   pickNearBossNeedQuery,
+  advBoxFromShops,
+  inAdvBox,
   exitStageWant as exitStageWantPure,
   shopStageWant as shopStageWantPure,
   beastStageWant as beastStageWantPure,
@@ -101,7 +103,7 @@ import {
   PAB_TENT,
   PAB_BOSS_PLANE,
   PAB_BOSS,
-  pabSmallBossPick,
+  pabSmallBossPickMap,
   PAB_BOSS_GUARD,
   ST_PVP_FIGHTING,
   ST_BOSS_FIGHTING,
@@ -324,6 +326,11 @@ export class PilotEngine {
    *   （(95,163)/(250,96)，pt=161）而表锚点给全 4 家——若从视口找店（v3 旧病）会永远缺另外两家。
    */
   #shops = [];
+  /**
+   * @type {number|null} 最晚开放回合的 roundid（TABLE_REALM 全表 max roundid 的 memo；null=表未读到未缓存）。
+   *   该回合按 TABLE_TIMER.start 过点 = 「高级区已开」（建议1 的 bbox 闸生效条件）。
+   */
+  #advRound = null;
   /**
    * @type {Map<string,{time:number,sausage:number,piece:number,visited:number,sausageShelf:number}>}
    * 每店账本（点位键 → 该店记录）：
@@ -1611,6 +1618,8 @@ export class PilotEngine {
    * 装锚点：**商店坐标读表**（`enigma_secret_realm_building`，`build_type===3 && group===本房间`，`coords="x,y"`）。
    *   四个商店是固定建筑，坐标与镜头无关，表里就有（游戏侧 initMiniMapBuildingItem 也用它画小地图图标）。
    *   空表/读不到时 5s 后重试（表在进图后才下发）。
+   *   ⚠ group 读不到（21521/myTeam 均为 0）时**不得**混装多房间商店（印石之乱变体图各房间商店坐标不同）：
+   *   表里只有一组商店则用该组，多组则推迟重装，宁缺锚点（商店档回退视口 161）也不坐错房间。
    * @param {object} base roomBaseInfo
    */
   #syncAnchors(base) {
@@ -1637,10 +1646,28 @@ export class PilotEngine {
       return;
     }
     const out = [];
+    let gsel = g;
+    if (!(gsel > 0)) {
+      const groups = new Set();
+      for (let i = 0; i < rows.length; i++) {
+        const r = rows[i];
+        if (r && Number(r.build_type) === 3) groups.add(Number(r.group) || 0);
+      }
+      if (groups.size > 1) {
+        this.#note(
+          'shop-group-unknown',
+          'pilot: room group unknown but building table has ' +
+            groups.size +
+            ' shop groups, defer anchors (viewport 161 fallback).',
+        );
+        return;
+      }
+      gsel = groups.size === 1 ? Number(groups.values().next().value) : 0;
+    }
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i];
       if (!r || Number(r.build_type) !== 3) continue;
-      if (g > 0 && Number(r.group) !== g) continue;
+      if (gsel > 0 && Number(r.group) !== gsel) continue;
       const parts = String(r.coords || r.coord || '').split(',');
       const x = Math.floor(Number(parts[0]));
       const y = Math.floor(Number(parts[1]));
@@ -1830,6 +1857,74 @@ export class PilotEngine {
     }
     this.#roundTierCache.set(rid, tier);
     return tier;
+  }
+
+  /**
+   * 高级区矩形（建议1）：四商店锚点围成的 bbox（商店在**边上**不在顶角）。缺证回 null（不设闸）。
+   * @returns {{x1:number,y1:number,x2:number,y2:number}|null}
+   */
+  #advBox() {
+    return advBoxFromShops(this.#shops);
+  }
+
+  /**
+   * 高级区是否已开：TABLE_REALM 全表最大 roundid（越晚开放＝越靠中心的强异能区，字典 FAQ25）按
+   *   TABLE_TIMER.start 相对本场开战时刻已过期——即「最后一个回合刷了，图该一直在商店矩形里跑」。
+   *   闭开：表读不到/计时未建立一律 false（缺证不设闸）；max roundid 是静态配置，读出后 memo。
+   * @returns {boolean}
+   */
+  #advOpen() {
+    if (this.#advRound === null) {
+      let mx = 0;
+      try {
+        const rows = this.#env.l10n.tableRows(TABLE_REALM) || [];
+        for (let i = 0; i < rows.length; i++) {
+          const rid = Number(rows[i] && rows[i].roundid) || 0;
+          if (rid > mx) mx = rid;
+        }
+      } catch (e) {
+        mx = 0;
+      }
+      if (!(mx > 0)) return false; // 表未就绪：不缓存，下一拍再读
+      this.#advRound = mx;
+    }
+    const begin = this.#matchStartAt;
+    if (!(begin > 1e11)) return false;
+    let timer;
+    try {
+      timer = this.#env.l10n.tableRow(TABLE_TIMER, this.#advRound);
+    } catch (e) {
+      return false;
+    }
+    if (!timer) return false;
+    const start = Number(timer.start) || 0;
+    return Math.floor(Date.now() / 1000) > Math.floor(begin / 1000) + start;
+  }
+
+  /**
+   * 高级区 bbox 过滤（建议1，资源/打野/探索/逃袭/跳板共用的候选闸）：
+   *   未开/无商店锚点 → 原样放行；开了只留矩形内的点；**滤空回原集**并去重日志一条（fail-open 不停摆——
+   *   井都在圈外被榨干前宁可出圈采一把，也不原地空转）。
+   * @param {Array} pts 候选点（元素带数值 x/y）
+   * @returns {Array} 过滤后的候选（可能等于入参）
+   */
+  #advFilter(pts) {
+    if (!Array.isArray(pts) || !pts.length) return pts;
+    const box = this.#advOpen() ? this.#advBox() : null;
+    if (!box) return pts;
+    const kept = [];
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
+      if (p && inAdvBox(box, p.x, p.y)) kept.push(p);
+    }
+    if (!kept.length) {
+      this.#note(
+        'adv-bbox-empty',
+        'pilot: advanced-zone bbox emptied all candidates, filter skipped this tick. reason=bbox_empty',
+      );
+      return pts;
+    }
+    return kept;
   }
 
   /**
@@ -2152,17 +2247,43 @@ export class PilotEngine {
   }
 
   /**
-   * 小BOSS 攻打闸（面板 boss.smallBossMode，与 boss.js #pickTarget 同判据，见 util.bossPosAllowed/soloPickOk/leftFirstOk）：
-   *   0=不打小BOSS（一只都不去）；mode 1/2 按位置锚点放行；大BOSS（表 region===21）恒放行、表行缺失 fail-open；
-   *   mode 1 只去锁定的那一只（soloPick 由 boss 引擎就近写入，未锁时两只都可能去、由就近档自然选）；
-   *   mode 2 按顺序闸分阶段：左上未满 1 刀前只去左上，满 1 刀后只去右下（leftHits 由 boss 引擎写入）；
-   *   左上已死/账本满（leftOpen===false，见 #leftStageOpen）→ 右下接力，不整场卡死。
+   * 本场小BOSS 位置代号映射（constants.pabSmallBossPickMap 相对排序，不依赖写死坐标；
+   *   大BOSS 认 `enigma_realm_boss.region===征服者`，表行缺失按非大处理 fail-open）。
+   *   每拍算一次、沿 21535 全量列表传入各闸——单只散场/死亡不会让另一只换号。
+   * @param {Array} list bossBaseInfo（21535 落地态）
+   * @returns {Object<number, number>} bossId → 位置代号（1|2=小BOSS，0=大BOSS/无效）
+   */
+  #smallPickMap(list) {
+    return pabSmallBossPickMap(
+      (Array.isArray(list) ? list : []).map((s) => {
+        if (!s || s.pos == null) return null;
+        let row = null;
+        try {
+          row = l10n.tableRow(TABLE_BOSS, Number(s.bossId));
+        } catch (e) {
+          /* 表未就绪 → 按非大处理（大BOSS 反正走 region 豁免恒放行） */
+        }
+        return {
+          id: Number(s.bossId),
+          x: toNum(s.pos.x),
+          y: toNum(s.pos.y),
+          big: !!(row && Number(row.region) === BOSS_REGION_CONQUEROR),
+        };
+      }),
+    );
+  }
+
+  /**
+   * 小BOSS 攻打闸（面板 boss.smallBossMode，与 boss.js #pickTarget 同判据，见 util.bossPosAllowed/soloPickOk/smallTouchOk）：
+   *   0=不打小BOSS（一只都不去）；mode 1/2 按相对位置代号放行；大BOSS（表 region===21）恒放行、表行缺失 fail-open；
+   *   mode 1「拿BUFF」只去锁定的那一只（soloPick 由 boss 引擎就近写入，未锁时两只都可能去、由就近档自然选）；
+   *   mode 2「摸下就跑」每只各满 1 刀即不再碰（leftHits/rightHits 由 boss 引擎写入，两侧独立、互不接力）。
    *   必须与攻打引擎同步过滤——否则方向盘会把车开上「不打的 BOSS」平台空等开台。
    * @param {object} s 21535 候选条目
-   * @param {boolean} [leftOpen] 左上是否仍可打（#leftStageOpen 预扫；缺省=按仍可打处理）
+   * @param {Object<number, number>} [pickMap] 本场位置代号（#smallPickMap；缺省=全 0，小BOSS 在 mode>0 下不放行）
    * @returns {boolean} true=本候选可用
    */
-  #bossPicked(s, leftOpen) {
+  #bossPicked(s, pickMap) {
     const bid = Number(s && s.bossId) || 0;
     if (!bid) return true;
     let row = null;
@@ -2174,62 +2295,31 @@ export class PilotEngine {
     if (!row || Number(row.region) === BOSS_REGION_CONQUEROR) return true;
     const bcfg = (this.#env.cfg() || {}).boss || {};
     const mode = Number(bcfg.smallBossMode) || 0;
-    const pick = pabSmallBossPick(s.pos && s.pos.x, s.pos && s.pos.y);
+    const pick = (pickMap && pickMap[bid]) || 0;
     if (!bossPosAllowed(mode, pick, row, BOSS_REGION_CONQUEROR)) return false;
     const pr = this.#progress(bcfg);
     if (!soloPickOk(mode, pr.soloPick, pick)) return false;
-    return leftFirstOk(mode, pick, pr.leftHits, leftOpen);
+    return smallTouchOk(mode, pick, pr.leftHits, pr.rightHits);
   }
 
   /**
    * 本场进度账只读视图（boss 引擎写入 modCfg.boss.progress；场次键不同则视作未开局）。
    * @param {object} bcfg cfg().boss
-   * @returns {{leftHits:number, soloPick:number}}
+   * @returns {{leftHits:number, rightHits:number, soloPick:number}}
    */
   #progress(bcfg) {
+    const blank = { leftHits: 0, rightHits: 0, soloPick: 0 };
     const pr = bcfg && bcfg.progress;
-    if (!pr || typeof pr !== 'object') return { leftHits: 0, soloPick: 0 };
+    if (!pr || typeof pr !== 'object') return blank;
     const ob = this.#env.secret.getRoomBaseInfo();
     const end = ob ? toNum(ob.fightEndTime) : 0;
     const key = end > 1e11 ? end : 0;
-    if (pr.key !== key) return { leftHits: 0, soloPick: 0 };
-    return { leftHits: Number(pr.leftHits) || 0, soloPick: Number(pr.soloPick) || 0 };
-  }
-
-  /**
-   * 左上小BOSS 本拍是否仍可打（两只都勾时喂给 leftFirstOk 的 leftOpen，口径与 boss.js #pickTarget 的
-   *   「候选里还有左上」对齐）：state21 未散场、或 state22 未开台（可读开启时刻，过宽限仍无 21 即当散场），
-   *   且未被瓦片墓碑否决、守石账本未榨干、guard_policy 未舍弃 → true；
-   *   28/30、点被移除、账本全满、列表无左上条目 → false（右下接力，不把车钉在左上平台整场死等）。
-   *   21535 对小BOSS 死亡不即时推 28（实录拖约 10 分钟），墓碑/账本/宽限是这里唯一可信的即时判据。
-   * @param {Array} list bossBaseInfo（21535 落地态）
-   * @param {Array|null} rewardList 守石奖励账（getBossGuardRewardInfo）
-   * @returns {boolean}
-   */
-  #leftStageOpen(list, rewardList) {
-    if (!Array.isArray(list)) return false;
-    const now = Date.now();
-    for (let i = 0; i < list.length; i++) {
-      const s = list[i];
-      if (!s || !s.pos) continue;
-      if (pabSmallBossPick(s.pos.x, s.pos.y) !== 1) continue;
-      const st = Number(s.state) || 0;
-      if (st !== ST_BOSS_FIGHTING && st !== ST_PLANE_MARCH) continue;
-      const bx = Math.floor(toNum(s.pos.x));
-      const by = Math.floor(toNum(s.pos.y));
-      const end = toNum(s.stateEndTime);
-      if (st === ST_BOSS_FIGHTING) {
-        if (end > 1e11 && now > end) continue; // 已过战斗结束时刻 = 散场
-      } else {
-        if (!(end > 1e11)) continue; // 读不到开台时刻 → 不拿猜测当「还开着」
-        if (now - end > (Number(tuning.driveBossGraceMs) || 0)) continue; // 开台宽限已过仍无 21 → 当散场
-      }
-      if (this.#bossTileVeto(bx, by, st === ST_BOSS_FIGHTING ? ST_BOSS_FIGHTING : 0)) continue;
-      if (this.#stoneExhausted(Number(s.bossId))) continue;
-      if (!this.#bossGuardOk(s, rewardList)) continue;
-      return true;
-    }
-    return false;
+    if (pr.key !== key) return blank;
+    return {
+      leftHits: Number(pr.leftHits) || 0,
+      rightHits: Number(pr.rightHits) || 0,
+      soloPick: Number(pr.soloPick) || 0,
+    };
   }
 
   /**
@@ -2243,11 +2333,11 @@ export class PilotEngine {
     const list = env.secret.getBossBaseInfo();
     if (!Array.isArray(list) || !list.length) return null;
     const reward = env.secret.getBossGuardRewardInfo();
-    const leftOpen = this.#leftStageOpen(list, reward);
+    const pickMap = this.#smallPickMap(list);
     for (let i = 0; i < list.length; i++) {
       const s = list[i];
       if (!s || !s.pos) continue;
-      if (!this.#bossPicked(s, leftOpen)) continue; // 引力锚同样只向勾中的小BOSS 靠（未勾的不当作待抢石头的方向）
+      if (!this.#bossPicked(s, pickMap)) continue; // 引力锚同样只向可打的小BOSS 靠（摸完/未勾的不当方向）
       const bid = Number(s.bossId) || 0;
       let claimed = false;
       if (Array.isArray(reward)) {
@@ -2333,8 +2423,8 @@ export class PilotEngine {
     const list = env.secret.getBossBaseInfo();
     if (!Array.isArray(list) || !list.length) return null;
     const rewardList = env.secret.getBossGuardRewardInfo();
-    // 两只都勾＝「左上先 1 刀、随即转右下打到底」：本拍左上是否仍可打（左上死/账本满→右下接力），只算一次。
-    const leftOpen = this.#leftStageOpen(list, rewardList);
+    // 小BOSS 位置代号每拍算一次（本场列表相对排序）；「摸下就跑」摸完的由 #bossPicked 触碰闸拦下。
+    const pickMap = this.#smallPickMap(list);
     // 大BOSS 开台前预置挪台窗口毫秒：优先面板 cfg().drive.planeLeadSec（可填 30=半分钟），回落 tuning.driveBossLeadMs。
     const planeLeadMs = this.#planeLeadMs();
     let open = null;
@@ -2345,7 +2435,7 @@ export class PilotEngine {
       const s = list[i];
       if (!s || !s.pos) continue;
       if (!this.#bossGuardOk(s, rewardList)) continue; // 策略过滤
-      if (!this.#bossPicked(s, leftOpen)) continue; // 小BOSS 选择闸（未勾选不入窗，防开车空等）
+      if (!this.#bossPicked(s, pickMap)) continue; // 小BOSS 选择闸（未勾选/已摸过不入窗，防开车空等）
       const bx = Math.floor(toNum(s.pos.x));
       const by = Math.floor(toNum(s.pos.y));
       if (!(bx > 0) || !(by > 0)) continue;
@@ -2769,6 +2859,18 @@ export class PilotEngine {
   #explorePoint(cur) {
     const step = Number(tuning.driveExploreStep) || 0;
     if (!(step > 0)) return null;
+    const box = this.#advOpen() ? this.#advBox() : null;
+    // 高级区已开且车还在矩形外（闭圈前出发/被追击带出圈）：径直向矩形中心挪一步回圈，
+    //   不再扇区漫游——圈外的井已榨干，探索只为把视野拉回圈内。落点仍过拉黑/在途闸。
+    if (box && !inAdvBox(box, cur.x, cur.y)) {
+      const dx = (box.x1 + box.x2) / 2 - cur.x;
+      const dy = (box.y1 + box.y2) / 2 - cur.y;
+      const n = Math.max(Math.abs(dx), Math.abs(dy)) || 1;
+      const x = Math.round(cur.x + (dx / n) * step);
+      const y = Math.round(cur.y + (dy / n) * step);
+      const k = tileKey(x, y);
+      if (k && !this.#dayBlack.has(k) && !this.#marchBlocked(x, y)) return { x: x, y: y };
+    }
     // 热区回避（P1-1）：pass0 先跳过热区空格；全热/冷扇区无空格时 pass1 回落（fail-open 不停摆）
     for (let pass = 0; pass < 2; pass++) {
       for (let i = 0; i < 8; i++) {
@@ -2776,6 +2878,7 @@ export class PilotEngine {
         const x = Math.round(cur.x + Math.cos((sec * Math.PI) / 4) * step);
         const y = Math.round(cur.y + Math.sin((sec * Math.PI) / 4) * step);
         if (x < 1 || x > 1023 || y < 1 || y > 1023) continue;
+        if (box && !inAdvBox(box, x, y)) continue; // 圈内探索不出圈（建议1）
         const k = tileKey(x, y);
         if (!k || this.#tiles.has(k) || this.#dayBlack.has(k)) continue;
         if (this.#marchBlocked(x, y)) continue; // 问题 6.3：已有在途指向该点 → 不当探索落点
@@ -3782,7 +3885,7 @@ export class PilotEngine {
           const env = this.#env;
           const base = env.secret.getRoomBaseInfo();
           // 归属闸（§5.3）：teamId 是 Int64，经 toNum(→bits.int64ToNum) 取 double 后与 901 里被抹零的 callTId 同转 double 比。
-          const sel = pickBeast(pts, {
+          const sel = pickBeast(this.#advFilter(pts), {
             startPoint: snap.cur,
             minQuality: minQ,
             maxDist: hopMaxDist,
@@ -3837,6 +3940,8 @@ export class PilotEngine {
         const now = Date.now();
         const pts = this.#viewPointsFresh(now);
         if (pts) {
+          // 高级区 bbox 闸（建议1）：开了只在商店矩形内选井/跳板（一次过滤两路 pickResource 共用）
+          const advPts = this.#advFilter(pts);
           const mkCtx = (hop) => ({
             startPoint: snap.cur,
             serverTimeSec: Math.floor(now / 1000),
@@ -3864,7 +3969,7 @@ export class PilotEngine {
             },
             staleScorePerSec: Number(tuning.driveStaleScorePerSec) || 0,
           });
-          const sel = pickResource(pts, mkCtx(hopMaxDist));
+          const sel = pickResource(advPts, mkCtx(hopMaxDist));
           this.#pickDbg = {
             src: 'view901',
             seen: pts.length,
@@ -3878,7 +3983,7 @@ export class PilotEngine {
           };
           if (sel) return { x: sel.x, y: sel.y };
           // 需求 3/4：窗内无「最合理井」落脚跳板 → 取不封顶时的打分最优井作 goal，向它跳最近资源/平台/宠物。
-          const far = pickResource(pts, mkCtx(Infinity));
+          const far = pickResource(advPts, mkCtx(Infinity));
           if (far) {
             const hop = this.#hopTowardGoal(
               snap.curKey,
@@ -4453,6 +4558,18 @@ export class PilotEngine {
         );
       }
       if ((eg.phase === 'shop' || eg.phase === 'shop-work') && !this.#toKind && !this.#workMode) {
+        // 队长闸（12-27 陪跑反馈）：8521 由队长驱动，队员账号派这趟车必吃 164「不是队长不能操作」，
+        //   且游戏对 s=3 无条件弹原生提示、5s 退避重派就是刷屏 → 跳过商店趟直接收场（换场 fb 变化自然解闩）。
+        if (!env.secret.isTeamLeader()) {
+          eg.phase = 'done';
+          this.#noteMatchOver();
+          env.log.info(
+            'pilot: endgame final shop trip skipped (8521 is leader-driven), autopilot ended for this match. reason=endgame_not_leader',
+          );
+          this.#lastBranch = BR_MATCH_OVER;
+          this.#heartbeat(now);
+          return tuning.driveScanMs * 4;
+        }
         const cand = this.#pickFinalShop(curKey, cur);
         if (cand) {
           this.#lastBranch = 'endgame-shop';
@@ -4907,7 +5024,7 @@ export class PilotEngine {
    */
   #pickFleeTarget(curKey, cur) {
     const self = this;
-    return pickHopTile(Array.from(this.#tiles.values()), {
+    return pickHopTile(this.#advFilter(Array.from(this.#tiles.values())), {
       cur: cur,
       curKey: curKey,
       noMonster: true,
@@ -4937,7 +5054,7 @@ export class PilotEngine {
   #hopTowardGoal(curKey, cur, goal, hopMaxD) {
     if (!goal) return null;
     const self = this;
-    return pickHopTile(Array.from(this.#tiles.values()), {
+    return pickHopTile(this.#advFilter(Array.from(this.#tiles.values())), {
       cur: cur,
       curKey: curKey,
       goal: goal,
