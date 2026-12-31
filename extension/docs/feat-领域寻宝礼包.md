@@ -35,6 +35,17 @@
   - 日戳走 `storage.data`（UID 隔离），刷新/重开后同日零发包；日界取 `gameData.nextDailyResetTs`。
 - 合规：只读游戏数据（经 ACL）+ 直发 9849，不调游戏 Update/OpenUI；`offInCombat:false`，场景门控 `base/world` + `homeland`。
 
+## 日界结算窗（core/day-window.js）
+
+- 0 点后 90s 内，活动 extra 的次数字段（`diamondBuyCountMap` 等）可能是**上一日**的余账：
+  841 整表替换让快照看着很新，字段却还是日界前那一帧带来的。据此判「今日配额已耗尽」并落日戳，
+  会把整天锁死（2027-01-01 钻石特惠礼包漏领就是这么发生的）。
+- 现口径：窗内（`inSettleWindow`）一律按「未知」处理 → 睡到窗末（`msUntilSettled`）再判；
+  睡向日界的缓冲由 `DAY_SETTLE_SEC` 推导（90s + 5s 抖动），不再写死 60s。
+- 字段取数新鲜度可用 `activityHub.extraFieldAt(aid, 'diamondBuyCountMap')` 与
+  `authoritySinceMs(dayStart, nowSec)` 对比，判断是否结算窗之后下发。
+- 详见 [core/day-window.md](core/day-window.md)。
+
 ## 落地前待真机复核
 
 1. 实际活动中 `type_para3` 的免费礼包条目格式/下标是否与源码推导一致；
