@@ -9,6 +9,8 @@
  *   - 单拍一次 1453+856 快照，拍内按空闲名额批量派兵（单兵受 maxTeams 剩余名额约束；指定队列每预设每拍至多一次并做英雄去重），
  *     902 串行 await（拍内第 2 条起间隔 TOWER_FOLLOWUP_MS）；902 拒单不中止整拍——被拒站进入站级 TOWER_RETRY_MS 冷却，
  *     当拍跳过该站、后续队列继续派；队列不足时不撤采集队，记录 no-free-slot 等下一拍或回城/事件重扫。
+ *     maxTeams 按「队列占用」计：回程（state 3）到家前仍占一条行军队列，不补派（2026-12-31 玩家反馈：
+ *     建电站的队伍在返程路上又派出一队；实证同日 07:35:44 回程未到家时 902 被 world_130516「行军队列已满」拒）。
  *   - 回城/13201/10452/chat 放置消息/config
  *     在飞期间合并为 cycle.pending，本轮正常结束立即补扫。不加速；服务端英雄互斥拒因退避 180s。
  *   - 弹回检测（2026-12-30 玩家日志实证）：watched 派兵记录到达后被拒收/弹回（返程或余量恒不降）计入站点
@@ -752,8 +754,9 @@ export class AllianceTowerEngine {
         );
       }
     }
+    // 名额按「队列占用」计：回程（state 3）到家前仍占一条行军队列，不能当空位补派
     var occupied =
-      logic.countTowerOccupancy(marches, MARCH_TYPE_TO_KVK_ALLIANCE_BUILD) + this.pending.length;
+      logic.countTowerQueueUsage(marches, MARCH_TYPE_TO_KVK_ALLIANCE_BUILD) + this.pending.length;
     var maxTeamsLeft = this.cfg.maxTeams - occupied;
     if (this.cfg.mode === 'single' && maxTeamsLeft <= 0) {
       this._note('max-teams-reached');

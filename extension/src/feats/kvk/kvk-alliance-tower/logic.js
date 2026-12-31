@@ -16,6 +16,7 @@ import {
 
 export const PRESET_MAX = 8;
 export const MAX_TEAMS_MAX = 20;
+export const MARCH_STATE_INIT = 0;
 export const MARCH_STATE_MARCHING = 1;
 export const MARCH_STATE_RETURNING = 3;
 export const MARCH_STATE_ARRIVED_HOME = 4;
@@ -380,6 +381,26 @@ export function countTowerOccupancy(marches, marchType) {
   var n = 0;
   for (var i = 0; i < marches.length; i++) {
     if (isTowerMarch(marches[i], mt) && isMarchOccupying(marches[i])) n++;
+  }
+  return n;
+}
+
+/**
+ * 队列占用口径（电站队伍上限 maxTeams 用），与站点占用分开：回程（state 3）在到家前仍占一条行军
+ * 队列（实证 2026-12-31 07:35:44 回程未到家时 902 被 world_130516「行军队列已满」拒），只有
+ * state 4 到家 / 0 初始化才释放；state 不可读按占用计（宁可少派，不重复派）。
+ */
+export function countTowerQueueUsage(marches, marchType) {
+  if (!Array.isArray(marches)) return 0;
+  var mt = toFiniteNumber(marchType);
+  if (mt == null) mt = MARCH_TYPE_TO_KVK_ALLIANCE_BUILD;
+  var n = 0;
+  for (var i = 0; i < marches.length; i++) {
+    var m = marches[i];
+    if (!isTowerMarch(m, mt)) continue;
+    var st = toFiniteNumber(m.state);
+    if (st === MARCH_STATE_ARRIVED_HOME || st === MARCH_STATE_INIT) continue;
+    n++;
   }
   return n;
 }

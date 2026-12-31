@@ -629,6 +629,18 @@ test('占用/去重纯函数：state 1 在途、state 2 已入驻、more/pending
   assert.equal(logic.countTowerOccupancy(marches), 2);
   assert.equal(logic.countTowerOccupancyAt(marches, 10, 20), 1);
   assert.equal(logic.countTowerOccupancyAt(marches, 30, 40), 1);
+  // 队列占用口径：回程（state 3）到家前仍占一条行军队列，仅 state 4 到家 / 0 初始化释放
+  assert.equal(logic.countTowerQueueUsage(marches), 4);
+  assert.equal(
+    logic.countTowerQueueUsage([
+      { type: 40, state: 3 },
+      { type: 40, state: 4 },
+      { type: 40, state: 0 },
+      { type: 40, state: null },
+      { type: 41, state: 1 },
+    ]),
+    2,
+  );
   assert.equal(logic.hasTowerInFlightAt(marches, 10, 20), true);
   assert.equal(logic.hasTowerInFlightAt(marches, 30, 40), false);
   assert.equal(logic.hasTowerOccupyingAt(marches, 30, 40), true);
@@ -1233,6 +1245,29 @@ test('单兵模式成功：minimal 固定 1 支、marchType 40、followup 2s、p
   now += 1000;
   await engine.tickOnce();
   assert.equal(engine.getReason(), 'max-teams-reached');
+});
+
+test('回程名额：电站队伍 state 3 返程仍占 maxTeams，到家（state 4）后才补派', async () => {
+  const returning = { type: 40, state: 3, target: { x: 320, y: 60 }, isOccupying: false };
+  const { engine, march } = setup({
+    march: makeMarch({ marches: [returning] }),
+    cfg: { ...DEFAULT_CFG, mode: 'single', maxTeams: 1 },
+  });
+
+  // 回程未到家：queueUsage=1 >= maxTeams=1，不派新队（旧口径会当成空位补派）
+  const d = await engine.tickOnce();
+  assert.equal(d, constants.TOWER_TICK_MS);
+  assert.equal(engine.getReason(), 'max-teams-reached');
+  assert.equal(march.calls.attack.length, 0);
+  assert.equal(engine.pending.length, 0);
+
+  // 到家（state 4）释放名额后补派
+  returning.state = 4;
+  const d2 = await engine.tickOnce();
+  assert.equal(d2, constants.TOWER_FOLLOWUP_MS);
+  assert.equal(engine.getReason(), 'attack-ok');
+  assert.equal(march.calls.attack.length, 1);
+  assert.deepEqual(march.calls.attack[0].target, { x: 320, y: 60 });
 });
 
 test('单兵 maxTeams=2：同拍批量派 2 队到最近同站（串行间隔 2s）、pending 递增占位、达上限不派', async () => {

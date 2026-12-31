@@ -190,7 +190,7 @@ function buildFields() {
       min: 1,
       max: 20,
       step: 1,
-      title: '本功能在电站同时占用的队列总数上限（在途 + 已入驻），1–20。',
+      title: '本功能同时占用的行军队列总数上限（在途 + 已入驻 + 返程到家前），1–20。',
       showIf: function (c) {
         return !!c && c.mode === 'single';
       },
