@@ -72,6 +72,7 @@ const { activity, fresh } = await activityHub.refreshEx(aid, { force: true }); /
 await activityHub.scan();       // 立即 841（受 2s 最小间隔约束）
 activityHub.requestScan();      // 同上，供领取成功后踢一拍
 activityHub.tune(label, ms);   // 改本订阅者声明的周期档并立即重调定时器，返回命中数
+activityHub.extraFieldAt(aid, 'diamondBuyCountMap'); // 该 extra 顶层字段最近一次由真实载荷带来的本机毫秒（0=从未下发）
 ```
 
 `watch` 返回退订函数；`attach` 返回 detach。两者都幂等。
@@ -128,6 +129,10 @@ const unwatch = activityHub.watch(
 - **不把 `worldUIRed` 门控收进 hub**：它是活动业务语义，留 feat 的 `match/onChange`。
 - **回调是 per-activity 的**：一次 841 首扫/周期扫描会对快照里每个活动各回调一次（`reason=scan`），watch 首挂同理（`reason=watch`）。`onChange` 不得逐条打日志，否则 30s 档位每轮刷 30+ 行；只对 `push-activity/push-extra/refresh` 留痕。
 - **不要把 hub 当活动开关闸门**：hub 只保证「状态最新」，是否可领由 feat/descriptor 判。
+- **日界结算窗（必读，core/day-window.js）**：0 点后 90s 内到手的活动数据一律不可信。841 整表替换让快照看着很新，但某个 extra 字段可能还是上一日的值（实证 2027-01-01 英雄大满贯：260824012 的 `extra.diamondBuyCountMap={0:0}` 来自日界前的 841，真正归零的 10912 `count=1` 在 267ms 后才到）。判「今日配额耗尽/已领满」前必须过两道闸：
+  1. **字段取数时刻**：`extraFieldAt(aid, field)` 与 `authoritySinceMs(dayStart, nowSec)`（core/day-window.js）比较，早于该时刻的值不算当日权威；
+  2. **窗内不下结论**：`inSettleWindow(nowSec, dayStart)` 为真时一律按「未知」处理，`msUntilSettled()` 睡到窗末再判。
+  日界一律取 `gameData.nextDailyResetTs()`（带 UTC 偏移），不要用本机日历日。
 
 ## 7. 调试面
 
@@ -138,6 +143,7 @@ const unwatch = activityHub.watch(
 ## 8. 变更记录
 
 - 2026-11-28：首版。收口 841/10904/10912/3103 感知；迁移台账见下。
+- 2027-01-01：新增 `extraFieldAt(aid, field)`——为 extra 每个顶层字段记「最近一次由真实载荷带来」的本机毫秒，配合 `core/day-window.js` 的 `authoritySinceMs` 判日界结算窗；841 整表替换不再污染未下发字段的时刻。事故背景：英雄大满贯钻石特惠礼包漏领（日界 267ms 内旧字段被判成「今日已领满」）。
 - 2026-11-30：10912 未知 aid 不再立即 3103 单查（日切推送会回 `activity_120003` 弹参数错误），改为只暂存 `pendingExtras` 等 841/10904；后续 841 仍不含则丢弃。
 
 ## 迁移台账（本次范围）

@@ -20,6 +20,7 @@
 | [core/activity-hub.md](core/activity-hub.md)   | `src/core/activity-hub.js`  | B 原语：活动感知总线（841 快照 + 10904/10912 合并 + 3103 重查），已收口 7 feat + city-award |
 | [core/claim-runner.md](core/claim-runner.md)   | `src/core/claim-runner.js`  | C 原语：活动领取执行器（协议分派/节奏/退避/回执分类），收口 feat 自建退避                   |
 | [core/snapshot-pool.md](core/snapshot-pool.md) | `src/core/snapshot-pool.js` | D 原语：快照观测池（边沿推送即事实、无重放读通道时的入池/键控去重/延迟消耗）                |
+| [core/day-window.md](core/day-window.md)       | `src/core/day-window.js`    | 游戏日「日界结算窗」口径（0 点后 90s 内数据不作数）+ 已接入链台账 + 反模式                |
 | [core/resource.md](core/resource.md)           | `src/core/resource.js`      | 资源田编号真相+只读查询薄底座（groupType/族级天花板/`RESOURCE_MAX_LEVEL`）                  |
 | [core/world-state.md](core/world-state.md)     | `src/core/world/state.js`   | 世界态归一层（Kind/Place/Phase/Gen），为 `world` 门控与跨服图降级提供单一真相               |
 | [core/reactor.md](core/reactor.md)             | `src/core/reactor.js`       | 功能调度中枢：spec 说明书驱动的生命周期装配、门控重算、`ctx.on.*` 退订托管                  |
