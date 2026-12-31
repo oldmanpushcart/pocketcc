@@ -8,12 +8,12 @@
  *   需要「不补位」的占用/满编/轮询判据用 plan().preset(n).adjust({autoFill:false}).build()。
  * 未指定来源/读取失败 → 派空；重算符号不可用时按口径降级（普通=手写过滤，活动=满编原样）。详见 docs/core/battle.md。
  *
- * 统一补位（adjust 默认开启；autoFill(opts) 可显式开启/覆盖雷神开关）：
+ * 统一补位（adjust 默认开启；autoFill(opts) 可显式开启/覆盖雷神开关与严格军种档）：
  *   adjust 校准后对「预设有兵但整格被剔」的九宫格空缺格，以及「预设 extraRaw 已配置补位兵 + 军阵补位名额>0 +
  *   被剔空」的 pos30 补位格，以预设中本队军种（含补位兵）最高等级的非机甲兵为上限，从该等级向下找可派部队
  *   补满；该最高级是雷神时才允许雷神参与（opts.allowThor 可显式覆盖）。无英雄（军种判不出）按全部预设兵种的
- *   最高级为上限。本军种无兵退其它军种（同受上限约束）；预设未配置的格/补位格绝不补；预设兵种表读不到时
- *   回落旧口径（不补雷神、不封顶）。
+ *   最高级为上限。本军种无兵退其它军种（同受上限约束；autoFill({strictBranch:true}) 时不退，整格留空）；
+ *   预设未配置的格/补位格绝不补；预设兵种表读不到时回落旧口径（不补雷神、不封顶）。
  * heroStatus() —— 预设英雄可派差集（同步只读、零发包），出征前「英雄是否全部归队」闸的唯一口径；
  *   不得用 build() 后 heroList 长度比较（那是可派遣+数量上限双重截断，会把上阵名额缩减误报成英雄外出）。
  * marchTroopCount(d) —— 总兵数口径（armyListNew 之和 + extraArmy.armyNum），空兵闸/容量闸共用。
@@ -383,12 +383,13 @@ function presetFillRef(d, branch) {
 }
 
 /**
- * 补位候选（全序、含所有军种）：只收 Normal && CanBattle 且在营的三军种部队；未 allowThor 时排除雷神；
- * maxLevel>0 时只收等级不超过它的部队（预设推导的封顶）。排除在途口径下预筛「可派额度>0」
- * （仅初筛，最终由重算器逐格裁决）。排序：本队军种优先（0/1）→ 等级降序 → 战力降序 → ArmyId 降序
- * （本军种由高到低，再接其它军种由高到低）。
- * @param {number} branch 本队军种（0=无英雄，不设军种优先）
- * @param {{allowThor:boolean, maxLevel?:number}} opts autoFill 意图
+ * 补位候选（全序）：只收 Normal && CanBattle 且在营的三军种部队；strictBranch 时只收本队军种；
+ * 未 allowThor 时排除雷神；maxLevel>0 时只收等级不超过它的部队（预设推导的封顶）。排除在途口径下
+ * 预筛「可派额度>0」（仅初筛，最终由重算器逐格裁决）。
+ * 排序：本队军种优先（0/1）→ 等级降序 → 战力降序 → ArmyId 降序（本军种由高到低，再接其它军种由高到低）；
+ * strictBranch 下顺序退化为「等级降序」。
+ * @param {number} branch 本队军种（0=无英雄，不设军种优先；strictBranch 在 branch=0 时不生效）
+ * @param {{allowThor:boolean, maxLevel?:number, strictBranch?:boolean}} opts autoFill 意图
  * @param {boolean} excludeMarched 与重算同口径（true 时预筛可派额度）
  * @returns {{armyId:number, type:number, level:number, power:number}[]}
  */
@@ -397,12 +398,14 @@ function collectFillCandidates(branch, opts, excludeMarched) {
   if (!u || typeof u.userArmyForEach !== 'function') return [];
   var allowThor = !!(opts && opts.allowThor);
   var maxLevel = (opts && opts.maxLevel) | 0;
+  var strictBranch = !!(opts && opts.strictBranch) && branch > 0;
   var cands = [];
   u.userArmyForEach(function (army) {
     if (!army || !army.ArmyId) return;
     if (!army.Normal || !army.CanBattle) return; // 与 getCanUseArmyLenByArmyId 同判据
     var type = (army.Data && army.Data.type) | 0;
     if (type !== 101 && type !== 201 && type !== 301) return; // 只认三军种（机甲/异常部队不进候选）
+    if (strictBranch && type !== branch) return; // 严格同军种：不跨军种抓兵（同军种没兵 = 该格留空）
     if (!allowThor && isThorArmy(army)) return;
     var level = (army.Data && army.Data.level) | 0;
     if (maxLevel > 0 && level > maxLevel) return;
@@ -431,12 +434,14 @@ function collectFillCandidates(branch, opts, excludeMarched) {
  * 时按同源规则补位（预设未配置的格/补位格绝不补）。
  * 候选范围由预设推导（presetFillRef）：本队军种最高级非机甲兵为等级上限，且仅当该最高级是雷神时允许雷神；
  * 无英雄（军种判不出）按全部预设兵种的最高级为上限、不设军种优先。opts.allowThor 可显式覆盖雷神开关。
+ * opts.strictBranch=true 时补位候选只认本队军种（排到低等级也在本军种内找，找不到就整格留空），
+ * 与缺省「本军种优先、耗尽退其它军种」区分——下田这类「补员只为凑负重、换军种会打乱阵容」的场景用严格档。
  * 约束（docs/core/battle.md §5/§6）：九宫格先按 pos 升序定案、补位格最后试配（重算器按数组序扣池）；
  * 每轮从 raw 重建 entry.armyInfo 并 sort(pos) 后喂重算器（重算会就地剔除 num<=0 条目，不能复用）；
  * 中途 recalc 失败 → 回滚到补位前快照（fail closed，不补位）。
  * @param {object} entry 已完成首次 recalc 的自建 entry（就地改写）
  * @param {object} d raw 完备集
- * @param {{allowThor?:boolean}} opts autoFill 意图（allowThor 缺省按预设推导）
+ * @param {{allowThor?:boolean, strictBranch?:boolean}} opts autoFill 意图（allowThor 缺省按预设推导）
  * @param {boolean} excludeMarched 与首次 recalc 同口径
  * @returns {{branch:number, filled:{pos:number,armyId:number,cross:boolean}[], skipped:number[]}|null}
  *   null = 无可补（无空缺 / 无候选），此时 entry 未被改写；filled/skipped 的 pos 为战斗位编码（补位格为 30）
@@ -470,9 +475,11 @@ function fillVacantCells(entry, d, opts, excludeMarched) {
   var branch = queueBranch(entry.heroIds); // 0 = 无英雄：不设军种优先，上限按全局参考
   var ref = presetFillRef(d, branch);
   var thorOverride = opts && typeof opts.allowThor === 'boolean' ? opts.allowThor : null;
+  var strictBranch = !!(opts && opts.strictBranch);
   var eff = {
     allowThor: thorOverride != null ? thorOverride : !!(ref && ref.allowThor),
     maxLevel: ref ? ref.level : 0,
+    strictBranch: strictBranch,
   };
   var cands = vacant.length ? collectFillCandidates(branch, eff, excludeMarched) : [];
 
@@ -485,6 +492,7 @@ function fillVacantCells(entry, d, opts, excludeMarched) {
     var extraEff = {
       allowThor: thorOverride != null ? thorOverride : !!(extraRef && extraRef.allowThor),
       maxLevel: extraRef ? extraRef.level : 0,
+      strictBranch: strictBranch, // 补位格按它自己的军种（extraBranch）严格择优
     };
     extraCands = collectFillCandidates(extraBranch, extraEff, excludeMarched);
   }
@@ -602,10 +610,11 @@ function fillVacantCells(entry, d, opts, excludeMarched) {
     return a.pos - b.pos;
   });
   log.info(
-    'autoFill. branch=%d;thor=%s;cap=%d;filled=%s;skipped=%s',
+    'autoFill. branch=%d;thor=%s;cap=%d;strict=%s;filled=%s;skipped=%s',
     info.branch,
     eff.allowThor ? 'y' : 'n',
     eff.maxLevel,
+    strictBranch ? 'y' : 'n',
     info.filled.length
       ? info.filled
           .map(function (f) {
@@ -1027,15 +1036,18 @@ class MarchPlan {
    * 显式开启缺格补兵（覆盖 adjust({autoFill:false})）：校准后对「预设有兵但整格被剔」的九宫格空缺格，
    * 以及「预设已配置补位兵且军阵有补位名额但被剔空」的 pos30 补位格，以预设中本队军种最高级非机甲兵
    * 为上限（含 extraRaw 补位兵），从该等级向下找可派部队补满；该最高级是雷神才允许雷神参与；
-   * 无英雄按全部预设兵种的最高级为上限；本军种无兵退其它军种。预设未配置的格/补位格绝不补。
+   * 无英雄按全部预设兵种的最高级为上限；本军种无兵退其它军种（strictBranch 时不退，整格留空）。
+   * 预设未配置的格/补位格绝不补。
    * 仅对 preset+adjust 路径有效（补位依赖重算器给的每格容量；无 adjust 时静默无效）。
-   * @param {{allowThor?:boolean}} [opts] 显式指定雷神是否参与（缺省按预设推导）
+   * @param {{allowThor?:boolean, strictBranch?:boolean}} [opts] allowThor=雷神是否参与（缺省按预设推导）；
+   *   strictBranch=true 时补位候选只认本队军种（下田补员用）
    * @returns {MarchPlan} this
    */
   autoFill(opts) {
+    var o = opts || {};
     this.#autoFillExplicit = true;
-    this.#autoFill =
-      opts && typeof opts.allowThor === 'boolean' ? { allowThor: opts.allowThor } : {};
+    this.#autoFill = o.strictBranch === true ? { strictBranch: true } : {};
+    if (typeof o.allowThor === 'boolean') this.#autoFill.allowThor = o.allowThor;
     return this;
   }
 

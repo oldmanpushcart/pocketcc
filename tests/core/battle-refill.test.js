@@ -4,6 +4,7 @@
 // 顶部是雷神才补雷神、跨军种同受上限、无英雄用全局上限）；⑤ minimal 与满编快照不受影响；
 // ⑥ heroStatus 可派差集五形态；
 // ⑦ 军种投票（票数/平票比战力/再平按军种号）；⑧ 本队军种无兵跨军种兜底（cross=true）；
+// ⑧b strictBranch 严格同军种（不跨军种兜底，同军种低档按等级降序顶上）；
 // ⑨ 预设 num<=0 的格不补；⑩ 多格空缺按 pos 升序定案且重复 build 结果确定。
 // 桩法：先挂 globalThis.__require 假游戏模块，再动态 import battle.js——acl-engine 的 probe 成功即缓存、
 // 失败自愈，故本文件共用一个可变 world（fake 壳引用固定，状态在每个用例开头 resetWorld()）。
@@ -658,6 +659,91 @@ test('跨军种兜底：本队军种无兵时用其它军种最高级，autoFill
   const d = new Battle().plan().preset(1).adjust().autoFill().build();
   assert.deepEqual(d.autoFillInfo.filled, [{ pos: 2, armyId: 31, cross: true }]);
   assert.deepEqual(d.armyListNew[1], { pos: 2, armyId: 31, armyNum: 100 });
+});
+
+// ── ⑧b 严格同军种（下田补员 fillLower）─────────────────────────────
+test('strictBranch：同军种没兵不跨军种兜底，整格留空（缺省档对照会抓跨军种）', () => {
+  resetWorld();
+  world.presets = [
+    preset(
+      [
+        { armyId: 11, num: 100, pos: 0 },
+        { armyId: 12, num: 100, pos: 1 },
+      ],
+      [1],
+    ),
+  ];
+  world.armies = [
+    army(11, { level: 5 }), // 陆（本队军种），格 0 正在用
+    army(12, { level: 4 }), // 陆，全在外 → 格 1 空缺
+    army(21, { type: 201, level: 4 }), // 海，档位在封顶内（缺省档会跨军种抓它）
+  ];
+  world.pool = { 11: 100, 12: 0, 21: 100 };
+  world.heroMarchable = [{ _id: 1 }];
+  world.tables = { hero: { 1: { army_type: 101, power: 10 } } };
+  armyTable({ 11: specRow(101, 5), 12: specRow(101, 4), 21: specRow(201, 4) });
+
+  const strict = new Battle()
+    .plan()
+    .preset(1)
+    .adjust({ autoFill: false })
+    .autoFill({ strictBranch: true })
+    .build();
+  assert.deepEqual(
+    strict.armyListNew,
+    [{ pos: 1, armyId: 11, armyNum: 100 }],
+    '同军种无兵 → 格留空',
+  );
+  assert.deepEqual(strict.autoFillInfo, { branch: 101, filled: [], skipped: [2] });
+
+  const loose = new Battle().plan().preset(1).adjust().autoFill().build();
+  assert.deepEqual(loose.autoFillInfo.filled, [{ pos: 2, armyId: 21, cross: true }]);
+});
+
+test('strictBranch：预设 101 级缺兵 → 同军种 100/99 按等级降序顶上', () => {
+  resetWorld();
+  world.presets = [
+    preset(
+      [
+        { armyId: 11, num: 100, pos: 0 },
+        { armyId: 12, num: 100, pos: 1 },
+      ],
+      [1],
+    ),
+  ];
+  world.armies = [
+    army(11, { level: 101 }), // 陆 101，格 0 正在用
+    army(12, { level: 101 }), // 陆 101，全在外 → 格 1 空缺
+    army(13, { level: 100 }), // 陆 100（下一档）
+    army(14, { level: 99 }), // 陆 99
+    army(21, { type: 201, level: 101 }), // 海 101（严格档不抓）
+  ];
+  world.pool = { 11: 100, 12: 0, 13: 100, 14: 100, 21: 100 };
+  world.heroMarchable = [{ _id: 1 }];
+  world.tables = { hero: { 1: { army_type: 101, power: 10 } } };
+  armyTable({
+    11: specRow(101, 101),
+    12: specRow(101, 101),
+    13: specRow(101, 100),
+    14: specRow(101, 99),
+    21: specRow(201, 101),
+  });
+
+  const d = new Battle()
+    .plan()
+    .preset(1)
+    .adjust({ autoFill: false })
+    .autoFill({ strictBranch: true })
+    .build();
+  assert.deepEqual(
+    d.autoFillInfo.filled,
+    [{ pos: 2, armyId: 13, cross: false }],
+    '取最高可用档 100',
+  );
+  assert.deepEqual(d.armyListNew, [
+    { pos: 1, armyId: 11, armyNum: 100 },
+    { pos: 2, armyId: 13, armyNum: 100 },
+  ]);
 });
 
 // ── ⑨ 预设 num<=0 的格不算预设格 ────────────────────────────────────

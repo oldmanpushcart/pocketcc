@@ -207,20 +207,37 @@ const CASES = [
               kind: 'check',
               text: '派兵前自动装配采集技能（派完即卸归还）',
             },
+            {
+              key: 'fillLower',
+              label: '补员',
+              kind: 'check',
+              text: '缺格补同军种低级兵（不高于预设等级）',
+            },
           ],
-          summary: (r) => ({
-            name: '战斗' + r.preset,
-            badge: r.skill ? '技' : '',
-            sub:
-              (r.families.length
-                ? r.families.map((x) => ({ 7: '金', 1: '油', 16: '雷' })[x]).join('-')
-                : '未选') +
-              ' · ' +
-              (r.kinds.length
-                ? r.kinds.map((x) => ({ relic: '遗', tower: '机', normal: '普' })[x]).join('-')
-                : '未选'),
+          summary: (r) => {
+            const badges = [];
+            if (r.skill) badges.push('技');
+            if (r.fillLower) badges.push('补');
+            return {
+              name: '战斗' + r.preset,
+              badge: badges,
+              sub:
+                (r.families.length
+                  ? r.families.map((x) => ({ 7: '金', 1: '油', 16: '雷' })[x]).join('-')
+                  : '未选') +
+                ' · ' +
+                (r.kinds.length
+                  ? r.kinds.map((x) => ({ relic: '遗', tower: '机', normal: '普' })[x]).join('-')
+                  : '未选'),
+            };
+          },
+          newRule: () => ({
+            preset: 2,
+            families: [7],
+            kinds: ['tower', 'normal'],
+            skill: false,
+            fillLower: false,
           }),
-          newRule: () => ({ preset: 2, families: [7], kinds: ['tower', 'normal'], skill: false }),
           topBtn: {
             label: '归还技能组2',
             title: '把被征用的技能组2恢复到征用前原样并清除征用快照',
@@ -231,8 +248,15 @@ const CASES = [
     },
     cfg: {
       rules: [
-        { preset: 5, families: [7, 1, 16], kinds: ['relic', 'tower', 'normal'], skill: true },
-        { preset: 9, families: [7], kinds: ['tower', 'normal'], skill: false },
+        {
+          preset: 5,
+          families: [7, 1, 16],
+          kinds: ['relic', 'tower', 'normal'],
+          skill: true,
+          fillLower: true,
+        },
+        { preset: 9, families: [7], kinds: ['tower', 'normal'], skill: false, fillLower: true },
+        { preset: 10, families: [1], kinds: ['tower'], skill: false, fillLower: false },
       ],
     },
   },

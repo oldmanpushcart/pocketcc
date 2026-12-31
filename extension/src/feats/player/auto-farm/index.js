@@ -48,8 +48,9 @@
  * idleScanInterval，而由 cycleRun 把长睡截到「最早驻留到点」（earliestDwellReady），到点即重评换田；
  * 限流退避期间不截（提前醒只会再撞一次同一条码）。
  *
- * 时段闸（按种类生效）：时段外 allowedKinds 恒收窄为 ['relic']——撤田只撤「不被允许的种类」，
- * 遗迹田保留在田、缺位的遗迹行照常补下；kind 未知时按 marchType=26→机械、targetType=38/itemId 组 15→遗迹、坐标反查池子判定。
+ * 时段闸（按种类生效，本服图与 KVK 图同一口径）：时段外本服收窄为 ['relic']、KVK 收窄为空（KVK 无遗迹田），
+ * 撤田只撤「不被允许的种类」，缺位的遗迹行照常补下；kind 未知时按 marchType=26→机械、targetType=38/itemId 组 15→遗迹、坐标反查池子判定。
+ * 中立田（kvkGather 的资源区采集队）不受时段闸：撤田时按「归属登记 + 资源区几何」双判豁免（见 recallAllFarms）。
  *
  * 地图闸（不是赛季闸）：遗迹/机械/普通与三个扫描器一律按「此刻在 KVK 图上」判（worldState.mapKind，mapType 口径），
  * 不按赛季位——永恒八国整季都能在本服图与 KVK 图之间来回切，按赛季位会在回本服时把本服的遗迹/机械/时段整批关掉。
@@ -85,6 +86,8 @@ import { createCycle } from '../../../core/cycle.js';
 import { kvk } from '../../../core/game-api.js';
 import { worldState } from '../../../core/world/state.js';
 import { neutralClaims } from '../../../core/neutral-claims.js';
+import { districtPoly, distToPoly } from '../../../core/kvk-area-select.js';
+import { validLettersFor } from '../../../core/kvk-gather-meta.js';
 import {
   KIND,
   KIND_ORDER,
@@ -134,6 +137,11 @@ const ERR_HERO_BUSY = 'hero_mutually_exclusive_tip';
 const KIND_FARM = 3;
 /** @type {number} 行军类型：联盟机械田（资源塔）采集（枚举名 ATTACK_TOWER，复用值 26） */
 const KIND_TOWER = 26;
+/**
+ * @type {number} 判中立田时对资源区多边形的贴边容差（格）：与 kvk-gather 的 AREA_EDGE_TOLERANCE 同口径，
+ * 免刚落区边上的中立区队被判成区外普通田而误撤。
+ */
+const NEUTRAL_EDGE_TOL = 4;
 /** @type {string} 账本逻辑键（storage.data 下，UID 前缀隔离） */
 const LEDGER_NAME = 'autoFarm';
 /** @type {number[]} 合法资源家族编码：1 石油 / 5 粮食 / 7 金矿 / 16 雷神 */
@@ -430,7 +438,7 @@ function assignUniquePresets(rows) {
  * 遗迹只在「本行勾选的家族全都开不出 6 级田」（只剩雷神）时剔除；预设全局唯一。
  * 旧档的单值 family 经注册表 migrate 升成 families，此处不再做形兼容（遇到就当空处理）。
  * @param {Array<object>} raw 面板原始行
- * @returns {Array<{preset:number, families:number[], kinds:string[]}>}
+ * @returns {Array<{preset:number, families:number[], kinds:string[], skill:boolean, fillLower:boolean}>}
  */
 function normalizeRules(raw) {
   var list = Array.isArray(raw) ? raw : [];
@@ -459,6 +467,8 @@ function normalizeRules(raw) {
       families: fams,
       kinds: picked,
       skill: !!(r.skill | 0), // v3：采集技能装载位（缺省关，旧行为不变）
+      // v4：缺格补员位（缺省关）。勾了才在派兵前用同军种低级兵补空缺格，见 dispatchRows 的 sendPlan
+      fillLower: !!(r.fillLower | 0),
     });
   }
   assignUniquePresets(out);
@@ -578,14 +588,44 @@ function msToNextWindowEdge() {
 }
 
 /**
+ * 坐标是否落在当前 KVK 形态的资源区（中立区）多边形内。判据与 kvk-gather 选点同源：
+ * 它的候选按构造必落在区内（贴边 NEUTRAL_EDGE_TOL 格），而本 feat 在本服/KVK 的普通田实测全在区外，
+ * 故「mt=3 + 落在区内 + 不在本 feat 账本」可以安全地当中立田用，且不依赖页面级内存登记。
+ * 形态/几何读不到一律回 false：宁可按普通田撤，也不误留。
+ * @param {number} x
+ * @param {number} y
+ * @returns {boolean}
+ */
+function inNeutralDistrict(x, y) {
+  if (x == null || y == null) return false;
+  var form = '';
+  var seasonId = null;
+  try {
+    form = typeof kvk.form === 'function' ? kvk.form() : '';
+    seasonId = typeof kvk.seasonId === 'function' ? kvk.seasonId() : null;
+  } catch (e) {
+    return false;
+  }
+  if (!form) return false;
+  var letters = validLettersFor(form, seasonId);
+  for (var i = 0; i < letters.length; i++) {
+    var poly = districtPoly(form, letters[i]);
+    if (poly && distToPoly(poly, x, y) <= NEUTRAL_EDGE_TOL) return true;
+  }
+  return false;
+}
+
+/**
  * 全局允许的种类（时段闸）：KVK 图上没有遗迹田（遗迹只由本服图邮件刷新），机械/普通都有；
  * 本服图按时段：时段内/未启用 → 全部，时段外 → 恒只留遗迹。
+ * ❗KVK 图不得短路时段（20261231 修正）：时段外返回空数组——机械/普通一并撤，遗迹不存在；
+ * 中立区队由 recallAllFarms 的归属/几何闸豁免，不靠 allow 放行。
  * @returns {string[]}
  */
 function globalAllowedKinds() {
-  if (onKvkMap()) return [KIND.TOWER, KIND.NORMAL];
-  if (!windowActive() || inFarmWindow()) return KIND_ORDER.slice();
-  return [KIND.RELIC];
+  var open = !windowActive() || inFarmWindow();
+  if (onKvkMap()) return open ? [KIND.TOWER, KIND.NORMAL] : [];
+  return open ? KIND_ORDER.slice() : [KIND.RELIC];
 }
 
 // ── 账本持久化 ──────────────────────────────────────────────────────
@@ -1060,6 +1100,9 @@ async function sendFarm(coord, plan) {
 /**
  * 时段外撤田：逐条 904 撤回当前「占用中」的采集行军，条间 sleep(recallInterval) 规避行军时间限流。
  * allow 非空时只撤「不被允许的种类」；❗遗迹田是全局硬闸——无论 allow 传什么都永不撤（见文件头不变量）。
+ * ❗中立田（kvkGather 的资源区采集队）同样不撤：先认 neutralClaims 归属，再按资源区几何兜底
+ *（页面刷新后登记是空的，而 kvk-gather 只在派兵时登记、不会补登记在途队）。
+ * 几何兜底只对 mt=3 生效且要求「不在本 feat 账本」：机械田（26）永不走这条，本 feat 派的一律照撤。
  * @param {object[]} marches fetchMyFarmMarches() 结果
  * @param {string[]|null} allow 允许保留的种类（null/空 = 除遗迹外全撤）
  * @returns {Promise<number>} 本轮所见仍占用的（该撤）采集行军数
@@ -1079,6 +1122,15 @@ async function recallAllFarms(marches, allow) {
     // 中立区采集队（kvkGather 认领）永不撤：mt=KIND_FARM 的在途里混着它的队，时段 KVK 生效后这里兜底
     if (neutralClaims.ownerOfMarch(m.marchId) === 'kvkGather') continue;
     if (neutralClaims.ownerOfPoint(m.x, m.y) === 'kvkGather') continue;
+    // 中立田几何兜底（刷新后登记丢失也成立）：只认普通田（mt=3）、只认非本 feat 账本的队。
+    // 机械田落在区外且 mt=26，直接跳过；本 feat 的田在账本里，按「普通田一律受时段」照撤。
+    if (
+      mt === KIND_FARM &&
+      onKvkMap() &&
+      !findLedgerEntry(m.marchId) &&
+      inNeutralDistrict(m.x, m.y)
+    )
+      continue;
     if (!aliveFn()) return n;
     n++;
     var rr = await march.recall(m.marchId);
@@ -1205,7 +1257,31 @@ async function dispatchRows(rows, allow, taken) {
       backlogActive = true;
       break;
     }
-    var needTroops = marchTroops(plan); // 本次实发兵数：机械田剩余容量闸（余量不足的塔不发 902）
+    // 缺格补员（fillLower）：上面两道闸（占用/英雄）都只看原样投影——补位后的 armyListNew 永远非空，
+    // 拿它判「整队在外」会把在外的队再派一次。故补位只换派兵载荷：闸用 plan，发用 sendPlan。
+    // 候选严格限定同军种、封顶预设等级（autoFill({strictBranch:true})，见 core/battle.js），补不到就原样派；
+    // 补进来的兵跟这支采集中队一起在外、回来即还，没有归还快照（区别于技能装载的借还）。
+    var sendPlan = plan;
+    if (row.fillLower) {
+      try {
+        var filled = new Battle()
+          .plan()
+          .preset(pa.index, pa.type)
+          .adjust({ autoFill: false })
+          .autoFill({ strictBranch: true })
+          .build();
+        // 只认校准成功的那份投影：重算器不可用时 build() 会降级成手写过滤（不挂 autoFillInfo），
+        // 换过去等于丢掉容量校准，宁可原样派
+        if (filled && filled.autoFillInfo && filled.armyListNew.length) sendPlan = filled;
+      } catch (err) {
+        log.warn(
+          'fillLower projection failed, march preset as-is. row=%d: %s',
+          idx,
+          err && err.message,
+        );
+      }
+    }
+    var needTroops = marchTroops(sendPlan); // 本次实发兵数：机械田剩余容量闸（余量不足的塔不发 902）
 
     // 6 级田靠抢：被拒（多为目标已被别人先一步下）不等于本行本轮无田——同行内换点续抢，
     // 上一发被拒的点已由 relic.block 记入解禁表，pick 不会重复选中；上限 cfg.relicRetryMax。
@@ -1289,7 +1365,7 @@ async function dispatchRows(rows, allow, taken) {
         }
         // 装配期间开关被关：技能照还（finally），兵不再派——20261121 真机：在途轮跑完还把 902 发了
         if (aliveFn()) {
-          ret = await sendFarm(cand, plan);
+          ret = await sendFarm(cand, sendPlan);
         } else {
           log.debug(
             'farm march skipped. feat paused during attach (row=%d x=%d y=%d).',
@@ -2178,17 +2254,23 @@ function kindFormOptions(_c, q) {
   });
 }
 
-/** 摘要（单行档，§2.1 第二档）：预设名 +「技」徽标（r.skill）+ 值位「家族串·种类串」（2026-12-30 用户定稿压单行） */
+/**
+ * 摘要（单行档，§2.1 第二档）：预设名 + 徽标串（技=技能装载 / 补=缺格补员，各自独立药丸）
+ * + 值位「家族串·种类串」（2026-12-30 用户定稿压单行）
+ */
 function farmRuleSummary(r) {
   var row = r || {};
+  var badges = [];
+  if (row.skill) badges.push('技');
+  if (row.fillLower) badges.push('补');
   return {
     name: presetLabel(Number(row.preset) || 1),
-    badge: row.skill ? '技' : '',
+    badge: badges,
     val: famShorts(row.families) + '·' + kindShorts(row.kinds),
   };
 }
 
-/** 新行默认：第一支空闲预设 + 金矿 + 机械/普通田（技能默认关，配好后手动开） */
+/** 新行默认：第一支空闲预设 + 金矿 + 机械/普通田（技能/补员默认关，配好后手动开） */
 function farmNewRule(c) {
   var used = {};
   (Array.isArray(c.rules) ? c.rules : []).forEach(function (r) {
@@ -2196,7 +2278,13 @@ function farmNewRule(c) {
   });
   var free = 1;
   while (free <= 16 && used[free]) free++;
-  return { preset: free, families: [7], kinds: ['tower', 'normal'], skill: false };
+  return {
+    preset: free,
+    families: [7],
+    kinds: ['tower', 'normal'],
+    skill: false,
+    fillLower: false,
+  };
 }
 
 /** 草稿联动：家族改成只剩雷神 → 同步剔除已勾的遗迹，不留数据与控件的矛盾态（旧 farmrules 同口径） */
@@ -2239,11 +2327,12 @@ reactor.register({
   /**
    * @type {number} 配置版本：v2 起规则行由「资源匹配队伍」改为「队伍匹配资源」
    *（preset 单选 + families 多选 + kinds 多选）；v3 起规则行增加 skill 布尔位（采集技能装载）；
-   * 当前存盘为 v2，无 _v 的更旧数据计 0。
+   * v4 起规则行增加 fillLower 布尔位（缺格补同军种低级兵）。无 _v 的更旧数据计 0。
    */
-  version: 3,
+  version: 4,
   /**
-   * 旧档迁移：v0/v1 每行的单值 family → v2 的 families 数组；v2 及以下行补 skill:false（缺省关，旧行为不变）。
+   * 旧档迁移：v0/v1 每行的单值 family → v2 的 families 数组；v2 及以下行补 skill:false；
+   * v3 及以下行补 fillLower:false（两者缺省关 = 旧行为不变）。
    * 只做形状换算、行序与 preset 不动（账本 rowIdx 仍对齐，不会把别人的田钉到本行），
    * 也不替用户猜新意愿：原来几个族、勾了哪些种类，迁移后照旧。
    * @param {object} c 存量配置（已与 defaults 合并）
@@ -2260,9 +2349,10 @@ reactor.register({
         row = { preset: row.preset | 0 || 1, families: fam ? [fam] : [], kinds: row.kinds || [] };
       }
       if (row.skill == null) row.skill = false; // v3：技能装载位缺省关（旧行为不变）
+      if (row.fillLower == null) row.fillLower = false; // v4：缺格补员位缺省关（旧行为不变）
       return row;
     });
-    log.info('rules migrated to v%d (from v%d): %d row(s).', 3, from | 0, out.length);
+    log.info('rules migrated to v4 (from v%d): %d row(s).', from | 0, out.length);
     return Object.assign({}, c, { rules: out });
   },
   defaults: {
@@ -2280,8 +2370,8 @@ reactor.register({
       label: '下田规则',
       type: 'dynlist',
       addNoun: '队伍',
-      // 复杂档两行式（规范 §2.1/§2.2，继任 farmrules，2026-12-30 批次4）：行=「预设名 [技] › × / 家族串 · 种类串」，
-      // 弹层表单（预设互斥置灰 / 类型种类多选 chips / 技能勾选）；存储形状与 farmrules 完全同形，旧档零迁移（§2.5）。
+      // 复杂档两行式（规范 §2.1/§2.2，继任 farmrules，2026-12-30 批次4）：行=「预设名 [技][补] › × / 家族串 · 种类串」，
+      // 弹层表单（预设互斥置灰 / 类型种类多选 chips / 技能勾选 / 补员勾选）；存储形状与 farmrules 完全同形，旧档零迁移（§2.5）。
       form: [
         { key: 'preset', label: '预设', kind: 'select', options: presetFormOptions },
         { key: 'families', label: '资源类型', kind: 'multichips', options: FAMILY_CHIPS },
@@ -2293,6 +2383,14 @@ reactor.register({
           text: '派兵前自动装配采集技能（派完即卸归还）',
           title:
             '派兵前自动装配采集技能：组2 空槽按资源族优先级补采集书（泰温/甘索专属 ≥Lv3 先占第一个可装配槽），找田与装配并行，派完即卸归还（书在预设间轮转）',
+        },
+        {
+          key: 'fillLower',
+          label: '补员',
+          kind: 'check',
+          text: '缺格补同军种低级兵（不高于预设等级）',
+          title:
+            '缺格补同军种低级兵：预设某一格因该级兵不足被剔空时，用同军种、不高于预设等级的兵从高到低补齐，填满为止；同军种没有兵就留空照常派。只改本次派兵载荷，不回写预设。',
         },
       ],
       summary: farmRuleSummary,

@@ -31,6 +31,8 @@ const { MENU } = await import('../../extension/src/core/menu.js');
 const { reactor } = await import('../../extension/src/core/reactor.js');
 const { kvk } = await import('../../extension/src/core/game-api.js');
 const { neutralClaims } = await import('../../extension/src/core/neutral-claims.js');
+const { districtPoly, distToPoly } = await import('../../extension/src/core/kvk-area-select.js');
+const { validLettersFor, areaPoints } = await import('../../extension/src/core/kvk-gather-meta.js');
 const { farmrulesType } = await import('../../extension/src/core/ui/field-types/farmrules.js');
 const { worldState } = await import('../../extension/src/core/world/state.js');
 await import('../../extension/src/feats/player/auto-farm/index.js');
@@ -256,3 +258,106 @@ test('autoFarm KVK 静态链路：1463 只读前置、1029 补状态、共享在
   assert.ok(indexSrc.includes('march.list({ probe: true })'));
   assert.ok(indexSrc.includes('if (!marches) {'));
 });
+
+/**
+ * 20261231 回归（UID 11981629951662 实录：时段 09:00-14:00 启用后两支 mt=26 机械田全程未被 904）：
+ * KVK 图必须与本服图同一时段口径。①globalAllowedKinds 不得按图短路；②中立田豁免只能落在
+ * 「mt=3 + 资源区几何 + 非本 feat 账本」三重交集上（机械田永不走几何，否则 c4 错形态假阳性会漏撤）。
+ */
+test('autoFarm KVK 时段回归：时段外 KVK 收空，中立田仅按普通田+区几何+非本账本豁免', () => {
+  const src = fs.readFileSync(
+    new URL('../../extension/src/feats/player/auto-farm/index.js', import.meta.url),
+    'utf8',
+  );
+
+  const allowFn = src.match(/function globalAllowedKinds\(\)[\s\S]*?\n}/);
+  assert.ok(allowFn, 'globalAllowedKinds 在场');
+  assert.ok(allowFn[0].includes('inFarmWindow'), 'KVK 分支必须带时段判定');
+  assert.ok(allowFn[0].includes('if (onKvkMap()) return open ? [KIND.TOWER, KIND.NORMAL] : [];'));
+  assert.ok(
+    !/if \(onKvkMap\(\)\)\s*return \[KIND\.TOWER, KIND\.NORMAL\];/.test(allowFn[0]),
+    'KVK 图不得无条件放行机械/普通（即 f029c2f 遗留的短路）',
+  );
+
+  assert.ok(
+    src.includes("import { districtPoly, distToPoly } from '../../../core/kvk-area-select.js';"),
+  );
+  assert.ok(src.includes("import { validLettersFor } from '../../../core/kvk-gather-meta.js';"));
+  assert.ok(
+    src.includes('const NEUTRAL_EDGE_TOL = 4;'),
+    '贴边容差与 kvk-gather AREA_EDGE_TOLERANCE 同口径',
+  );
+
+  const geoFn = src.match(/function inNeutralDistrict\(x, y\)[\s\S]*?\n}/);
+  assert.ok(geoFn, 'inNeutralDistrict 在场');
+  assert.ok(geoFn[0].includes('validLettersFor(form, seasonId)'));
+  assert.ok(geoFn[0].includes('distToPoly(poly, x, y) <= NEUTRAL_EDGE_TOL'));
+  assert.ok(geoFn[0].includes('return false'), '几何读不到时宁可按普通田撤');
+
+  const recallFn = src.match(/async function recallAllFarms\([\s\S]*?\n}/);
+  assert.ok(recallFn, 'recallAllFarms 在场');
+  // 归属登记优先于几何：页面未刷新时先认 kvkGather 认领，几何只补「刷新后登记丢失」的洞
+  assert.ok(
+    recallFn[0].indexOf("ownerOfMarch(m.marchId) === 'kvkGather'") <
+      recallFn[0].indexOf('inNeutralDistrict(m.x, m.y)'),
+    '内存归属闸必须先于几何兜底',
+  );
+  const geoBlock = recallFn[0].match(/if \(\s*mt === KIND_FARM[\s\S]*?\)\s*continue;/);
+  assert.ok(geoBlock, '几何豁免分支在场');
+  assert.ok(geoBlock[0].includes('mt === KIND_FARM'), '只认普通田');
+  assert.ok(!/KIND_TOWER/.test(geoBlock[0]), '机械田不得走几何豁免');
+  assert.ok(geoBlock[0].includes('onKvkMap()'));
+  assert.ok(geoBlock[0].includes('!findLedgerEntry(m.marchId)'), '本 feat 账本内的田一律照撤');
+  assert.ok(geoBlock[0].includes('inNeutralDistrict(m.x, m.y)'));
+  // 时段外 KVK 撤田出口：空 allow 仍必须带上撤回动作（不能被 return 提前吞掉）
+  assert.ok(recallAllFarmsStaticHasRecall(src));
+
+  // 几何判据实证（与实现同源的三条断言，防止容差/形态表被改动后静默失效）：
+  // ① kvk-gather 候选锚点必落在本形态区内；② 本 feat 实录普通/机械田在 c8/c8s2 恒落在区外；
+  // ③ c4 形态下塔点 (695,563) 会落区（错形态假阳性）→ 故几何豁免必须叠加 mt===KIND_FARM。
+  const inAnyDistrict = (form, x, y) =>
+    [...validLettersFor(form, null)].some((L) => {
+      const poly = districtPoly(form, L);
+      return !!poly && distToPoly(poly, x, y) <= 4;
+    });
+  for (const form of ['c4', 'c8', 'c8s2']) {
+    const anchors = areaPoints(form);
+    assert.ok(anchors.length, form + ' 锚点表非空');
+    for (const p of anchors) {
+      assert.ok(
+        inAnyDistrict(form, p.x, p.y),
+        form + ' 锚点 ' + p.area + '(' + p.x + ',' + p.y + ') 应在区内',
+      );
+    }
+    for (const [x, y] of [
+      [691, 449],
+      [690, 450],
+      [696, 446],
+      [717, 453],
+      [329, 479],
+      [697, 485],
+    ]) {
+      assert.equal(
+        inAnyDistrict(form, x, y),
+        false,
+        form + ' 实录田点 (' + x + ',' + y + ') 应落区外',
+      );
+    }
+  }
+  assert.equal(inAnyDistrict('c8', 695, 563), false, 'C8 实录机械田 (695,563) 在区外');
+  assert.equal(inAnyDistrict('c8s2', 695, 563), false, 'C8S2 实录机械田 (695,563) 在区外');
+  assert.equal(inAnyDistrict('c4', 695, 563), true, 'C4 错形态会假阳性命中 → 必须用 mt 排除机械田');
+});
+
+/**
+ * recallAllFarms 时段外仍真的发 904（回归：几何豁免的 continue 不得覆盖到撤回主路径）。
+ * @param {string} src index.js 源码
+ * @returns {boolean}
+ */
+function recallAllFarmsStaticHasRecall(src) {
+  const fn = src.match(/async function recallAllFarms\([\s\S]*?\n}/);
+  if (!fn) return false;
+  const geo = fn[0].indexOf('inNeutralDistrict(m.x, m.y)');
+  const recall = fn[0].indexOf('await march.recall(m.marchId)');
+  return geo >= 0 && recall > geo;
+}

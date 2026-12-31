@@ -36,7 +36,6 @@ function bodyOf(code, sig) {
 
 test('显式 opt-out：占用/满编/轮询/集结判据不自动补位', () => {
   const cases = [
-    ['player/auto-farm/index.js', 2],
     ['battle/auto-defense/index.js', 2],
     ['player/auto-hunt/index.js', 1],
     ['player/fear-star-rally/index.js', 1],
@@ -65,6 +64,26 @@ test('显式 opt-out：占用/满编/轮询/集结判据不自动补位', () => 
       `${rel} 须同时引入 marchTroopCount`,
     );
   }
+});
+
+// auto-farm 是唯一个「既有占用判据、又允许按行补员」的点：补员不得污染判据，
+// 故闸仍读未补位的 plan、只有派兵载荷换成补位后的 sendPlan（strictBranch 严格同军种）。
+test('auto-farm：闸用原样投影，补员只换派兵载荷', () => {
+  const code = readCode('player/auto-farm/index.js');
+  const offs = code.match(/\.adjust\(\{\s*autoFill:\s*false\s*\}\)/g) || [];
+  assert.ok(offs.length >= 2, `须保留 ≥2 处显式 opt-out（占用投影/身份投影），实际 ${offs.length}`);
+  assert.equal(/\.adjust\(\s*\)/.test(code), false, '不应存在无参 .adjust()（会默认开启补位）');
+  const fills = code.match(/\.autoFill\(/g) || [];
+  assert.equal(fills.length, 1, '补位只允许在 fillLower 派兵投影处开启');
+  assert.match(
+    code,
+    /\.adjust\(\{\s*autoFill:\s*false\s*\}\)\s*\.autoFill\(\{\s*strictBranch:\s*true\s*\}\)/,
+    '补位投影须显式严格同军种（不跨军种抓兵）',
+  );
+  // 占用判据仍读未补位的 plan：补位后 armyListNew 恒非空，拿它判「整队在外」会在外再派
+  assert.match(code, /if \(!plan\.armyListNew\.length\)/);
+  assert.match(code, /var needTroops = marchTroops\(sendPlan\)/);
+  assert.match(code, /ret = await sendFarm\(cand, sendPlan\)/);
 });
 
 test('auto-farm：marchTroops 复用 core 口径 marchTroopCount（补位兵计入需求数）', () => {
