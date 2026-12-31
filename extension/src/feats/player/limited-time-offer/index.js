@@ -35,6 +35,7 @@
 import { CODE_NOT_SENT, safeParse } from '../../../core/util.js';
 import { createLog } from '../../../core/log.js';
 import { gameData, l10n } from '../../../core/game-api.js';
+import { dayStartOf, msUntilSettled, DAY_SETTLE_SEC } from '../../../core/day-window.js';
 import { reactor } from '../../../core/reactor.js';
 import { createCycle } from '../../../core/cycle.js';
 import { dailyText } from '../../../core/daily-stats.js';
@@ -55,8 +56,11 @@ const log = createLog('LIMITED-OFFER');
 /** @type {number} 数据未就绪/等待重置推送时的巡检间隔（毫秒） */
 const IDLE_TICK_MS = 1000 * 60 * 15;
 
-/** @type {number} 睡过服务器 0 点日界后的抖动余量（毫秒），让当日重置结算先落定 */
-const DAILY_ANCHOR_BUFFER_MS = 1000 * 60;
+/**
+ * @type {number} 睡过服务器 0 点日界后的抖动余量（毫秒）：结算窗 90s + 5s，让当日重置结算先落定
+ *（口径见 core/day-window.js；醒早了读到的是上一日的余账）
+ */
+const DAILY_ANCHOR_BUFFER_MS = DAY_SETTLE_SEC * 1000 + 5000;
 
 /** @type {number} 瞬态未发出（CODE_NOT_SENT：在途频控/发送超时）的短重试（毫秒） */
 const TRANSIENT_RETRY_MS = 1000 * 20;
@@ -179,6 +183,19 @@ function sleepToTs(untilTs) {
   if (!untilTs) return IDLE_TICK_MS;
   var leftMs = (untilTs - gameData.serverTime()) * 1000 + DAILY_ANCHOR_BUFFER_MS;
   return Math.max(leftMs, IDLE_TICK_MS);
+}
+
+/**
+ * 日界结算窗剩余毫秒（0=已出窗）：窗内服务器可能还没把免费奖励重置成可领，
+ * 此刻 742 的「已领取」拒绝是**上一日**的余账，据此落日戳会把整天的免费奖励锁死
+ * （2027-01-01 英雄大满贯漏领同一类事故，口径见 core/day-window.js）。
+ * @param {number} nowSec 服务器秒
+ * @returns {number}
+ */
+function daySettleLeftMs(nowSec) {
+  var dayStart = dayStartOf(gameData.nextDailyResetTs(nowSec));
+  if (!(dayStart > 0)) return 0;
+  return msUntilSettled(nowSec, dayStart);
 }
 
 // ── 发包 ──────────────────────────────────────────────────────────────
@@ -328,6 +345,17 @@ async function runFreeLine(snap, now) {
     return { delay: TRANSIENT_RETRY_MS, progressed: false };
   }
   rejectStreak++;
+  var settleLeft = daySettleLeftMs(gameData.serverTime());
+  if (settleLeft > 0) {
+    // 结算窗内不落戳：此刻的拒绝多半是上一日的「奖励已领取」，落戳等于把今天锁死
+    log.info(
+      'free reward rejected inside day settle window, not stamped (streak #%d). code=%s;retryInMs=%d',
+      rejectStreak,
+      res.code,
+      settleLeft,
+    );
+    return { delay: settleLeft, progressed: false };
+  }
   resolvedResetTs = nextResetTs;
   saveStamp(false);
   log.info(
@@ -435,6 +463,32 @@ async function cycleRun() {
 const cycle = createCycle({ log: log, alive: aliveFn, run: cycleRun, fallback: IDLE_TICK_MS });
 
 /**
+ * 10053/LOGIN 的 free 字段与本地日戳对账（push 里的权威值压过本地防重戳）：
+ * 服务器说「可领」（0=未领/刚重置）与本地日戳矛盾时清戳——日戳只是本地防重，
+ * 绝不能挡住服务器说能领的那一天：0 点重置推送迟到/丢失时，旧日戳会把整天的免费奖励锁死
+ * （2027-01-01 英雄大满贯漏领同类事故）。kick 归调用方。
+ * @param {*} freeVal push 里的 limitedTimeOfferScoreFreeReward 原值
+ * @returns {boolean} 是否清掉了本地日戳
+ */
+function reconcileFreeStamp(freeVal) {
+  var v = Number(freeVal);
+  if (!(resolvedResetTs > 0)) return false;
+  if (v === 0) {
+    log.info('push says free reward claimable (0), clear day-stamp resetTs=%d.', resolvedResetTs);
+    resolvedResetTs = 0;
+    freeClaimedToday = false;
+    storage.data.set(STAMP_KEY, { resetTs: 0, claimed: false }).catch(function () {});
+    bus.emit(EVT.UI_REFRESH);
+    return true;
+  }
+  if (v > 0 && !freeClaimedToday) {
+    freeClaimedToday = true; // 已领（含手动）：只刷新面板凭证，不新增发包抑制
+    bus.emit(EVT.UI_REFRESH);
+  }
+  return false;
+}
+
+/**
  * push 10053/LOGIN 的 limitedTimeOffer 字段回写：清本地进度镜像并 kick 重判。
  * 买礼包加进度（limitedTimeOfferScore）、0 点重置（limitedTimeOfferScoreFreeReward:"0"）、
  * 手动领过（"1"）都会命中；无相关字段的 10053 忽略。
@@ -447,6 +501,7 @@ function onOfferPush(ev) {
   var freeHit = d.limitedTimeOfferScoreFreeReward != null;
   if (!scoreHit && !freeHit) return;
   if (scoreHit) scoreMirror = null; // 服务器权威进度到达，本地镜像作废
+  if (freeHit) reconcileFreeStamp(d.limitedTimeOfferScoreFreeReward);
   log.debug(
     'push write-back (score=%s, free=%s), kick re-eval.',
     scoreHit ? d.limitedTimeOfferScore : '-',
@@ -535,7 +590,12 @@ reactor.register({
 });
 
 // 单测导出（仅供 tests/feats/limited-time-offer.test.js 断言判据，运行期无消费方）
-export { computeClaimable, cycleRun, install as installForTest };
+export {
+  computeClaimable,
+  cycleRun,
+  install as installForTest,
+  reconcileFreeStamp as reconcileFreeForTest,
+};
 /** 单测专用：复位在飞态（等价 run() 的复位段，不 kick 循环） */
 export function resetForTest() {
   rejectStreak = 0;

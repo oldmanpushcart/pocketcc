@@ -200,12 +200,12 @@ test('免费线：字段可领 → 发 1 条 742 并落日戳；同日第二拍�
   const delay = await feat.cycleRun();
   // 免费线先发 742，再查一次 741 算档位（0 档可领 → 全清睡日界）
   assert.deepEqual(cmds(), [CMD_FREE_REWARD, CMD_OFFER_INFO]);
-  assert.equal(delay, (DAY_START + 86400 - NOW) * 1000 + 60000);
+  assert.equal(delay, (DAY_START + 86400 - NOW) * 1000 + 95000);
   sent.length = 0;
   stub.offer = { score: 1, freeRewardReady: false, freeRewardRaw: 0 }; // push 10053 回写已领
   const delay2 = await feat.cycleRun();
   assert.deepEqual(cmds(), [CMD_OFFER_INFO]); // 日戳闸生效：只剩档位巡检
-  assert.equal(delay2, (DAY_START + 86400 - NOW) * 1000 + 60000);
+  assert.equal(delay2, (DAY_START + 86400 - NOW) * 1000 + 95000);
 });
 
 test('免费线：字段=已领且日戳已过（重置推送迟到/丢失）→ 每日仍探一次兜底，被拒落日戳', async () => {
@@ -220,10 +220,45 @@ test('免费线：字段=已领且日戳已过（重置推送迟到/丢失）→
     const delay = await feat.cycleRun();
     assert.deepEqual(cmds(), [CMD_FREE_REWARD, CMD_OFFER_INFO]);
     assert.ok(box.saved && box.saved.claimed === false);
-    assert.equal(delay, (DAY_START + 86400 - NOW) * 1000 + 60000);
+    assert.equal(delay, (DAY_START + 86400 - NOW) * 1000 + 95000);
     sent.length = 0;
     await feat.cycleRun(); // 日戳闸：同日不再探测
     assert.deepEqual(cmds(), [CMD_OFFER_INFO]);
+  });
+});
+
+test('日界结算窗：742 被拒不落日戳（旧拒绝不作数），睡到窗末再判', async () => {
+  await withSavedStamp(async (box) => {
+    stub.serverTime = DAY_START + 5; // 日界后 5 秒：仍在结算窗内，服务器可能还没重置成可领
+    stub.offer = { score: 0, freeRewardReady: false, freeRewardRaw: 0 };
+    respond = (cmd) =>
+      cmd === CMD_FREE_REWARD
+        ? { ok: false, code: 4, reason: 'already received' }
+        : defaultRespond(cmd);
+    const delay = await feat.cycleRun();
+    assert.deepEqual(cmds(), [CMD_FREE_REWARD], '窗内不再往下走档位线');
+    assert.equal(box.saved, null, '绝不落「今日已解决」日戳');
+    assert.equal(delay, (DAY_START + 90 - (DAY_START + 5)) * 1000, '睡到结算窗末');
+  });
+});
+
+test('0 点重置推送（free=0）与本地日戳矛盾：以服务器为准清戳，重领', async () => {
+  await withSavedStamp(async (box) => {
+    stub.offer = { score: 0, freeRewardReady: true, freeRewardRaw: 1 };
+    await feat.cycleRun(); // 先制造「今日已领」日戳
+    assert.equal(box.saved && box.saved.claimed, true);
+    // 服务器推 10053 {limitedTimeOfferScoreFreeReward:"0"} = 今日可领，日戳必须让路
+    assert.equal(feat.reconcileFreeForTest('0'), true);
+    assert.deepEqual(box.saved, { resetTs: 0, claimed: false });
+    // 清戳后再跑一轮即重领（此前日戳会把它挡死一整天）
+    sent.length = 0;
+    await feat.cycleRun();
+    assert.deepEqual(cmds()[0], CMD_FREE_REWARD);
+    // 服务器说「已领」(1)：不反转日戳，也不新增发包
+    assert.equal(feat.reconcileFreeForTest('1'), false);
+    sent.length = 0;
+    await feat.cycleRun();
+    assert.ok(!cmds().includes(CMD_FREE_REWARD));
   });
 });
 
