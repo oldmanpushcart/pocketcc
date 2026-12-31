@@ -6,6 +6,12 @@
 
 /** @type {number} ResponseId.PUSH_ALLIANCE_Assembly_Created，联盟集结创建推送 */
 export const CMD_PUSH_ASSEMBLY_CREATED = 12003;
+/** @type {number} ResponseId.PUSH_ALLIANCE_Assembly，集结成员/实占更新推送（整行载荷） */
+export const CMD_PUSH_ASSEMBLY = 12000;
+/** @type {number} ResponseId.PUSH_ALLIANCE_Assembly_Success，集结发车推送（整行载荷，marchState 转 1） */
+export const CMD_PUSH_ASSEMBLY_STARTED = 12002;
+/** @type {number} ResponseId.PUSH_ALLIANCE_Assembly_DEL，集结删除推送（载荷只有 teamId） */
+export const CMD_PUSH_ASSEMBLY_DEL = 12001;
 /** @type {number} RequestId.ALLIANCE_Assembly_Join，加入集结请求 */
 export const CMD_ASSEMBLY_JOIN = 1204;
 /** @type {number} ResponseId.USER_MARCH_INFO，本人行军状态推送（集结队伍上限账本实时维护源） */

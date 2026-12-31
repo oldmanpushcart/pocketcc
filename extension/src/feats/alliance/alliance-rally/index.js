@@ -45,7 +45,14 @@
  *   其余（含 74 雷达集结怪、18 难民营）→ 无条件加入。难民营的 1026 GET_JION_ALL_RCTIME 前置（游戏查 num 空才加）未复刻：
  *     那要为每次加入多烧一个只读包，现状「服务器拒 + info 日志」已够收敛，列为边界。
  *   另补两条游戏有、我们没有的闸：marchState 须为 INIT=0（还在召集态）；成员数须 < data_config 上限（8005 普通集结 /
- *     61057 超级集结 —— rallyCapacity 是容量墙，真实上限才是这个配置；实证见过 rallySize=130 而容量 260 的集结）。读数不可得一律放行。
+ *     61057 超级集结 —— rallyCapacity 是容量墙，真实上限才是这个配置；实证见过 rallySize=130 而容量 260 的集结）。
+ *     读数不可得时回落 8→5、10→10 的实证值（放行一条注定被拒的 1204 会连带退避冷却，代价更高）。
+ *
+ * 延迟加入的余位复查（room-book.js）：上面的闸都在 12003 推送瞬间判定，joinDelayMs 到点发 1204 前会拿
+ *   12000（整行更新）/ 12002（发车）/ 12001（删除）维护的账本再判一次「已发车 / 已删除 / 人数满 / 实占满」。
+ *   容量口径是「实占 >= 容量」而非「余位 >= 本次派兵数」：语料实证服务器允许整队顶穿上限（5 条可见进队前
+ *   实占 < 容量、进队后越界），按余位比较会误杀。这三项判据单调（marchState 只 0→1、成员只增、实占只增），
+ *   所以陈旧快照只会乐观漏判、不会误杀 —— 不复刻 patch 的 1200 回查与世代失效。
  *   以及集结类玩法 inherently 需在盟：游戏 getAutoHuntMonsterList 对 searchType>=3 有 !isInAlliance() 即不列，这里同口径跳过（三态，读不到放行）。
  *
  * KVK 图（地图轴判，见 onKvkMap）：目录换成游戏 AllianceAssemlbyBossPanel 的 KVK 口径 ——
@@ -76,9 +83,17 @@ import { createSnapshotPool } from '../../../core/snapshot-pool.js';
 import { battlePresetOptions } from '../../../core/preset-label.js';
 import { worldState } from '../../../core/world/state.js';
 
-import { CMD_PUSH_ASSEMBLY_CREATED, CMD_ASSEMBLY_JOIN, CMD_USER_MARCH_INFO } from './constants.js';
+import {
+  CMD_PUSH_ASSEMBLY_CREATED,
+  CMD_ASSEMBLY_JOIN,
+  CMD_USER_MARCH_INFO,
+  CMD_PUSH_ASSEMBLY,
+  CMD_PUSH_ASSEMBLY_STARTED,
+  CMD_PUSH_ASSEMBLY_DEL,
+} from './constants.js';
 import { createBreaker } from './breaker.js';
 import { createTeamLedger } from './team-ledger.js';
+import { createRoomBook, roomRejectReason, MEMBER_CAP_FALLBACK } from './room-book.js';
 
 /** @type {ReturnType<createLog>} 模块日志器（tag=ALLIANCE_RALLY） */
 const log = createLog('ALLIANCE_RALLY');
@@ -982,9 +997,13 @@ const pool = createSnapshotPool({
     return ctxRef;
   },
   onWake: function (key, payload) {
-    return joinFlow(payload.key, key, payload.expireTime, payload.label).catch(function (err) {
-      log.warn('join flow threw!', err);
-    });
+    return joinFlow(payload.key, key, payload.expireTime, payload.label)
+      .catch(function (err) {
+        log.warn('join flow threw!', err);
+      })
+      .finally(function () {
+        rooms.drop(key); // 账本只为在途延迟条目存在，出池即清（墓碑不再需要）
+      });
   },
 });
 
@@ -1027,6 +1046,9 @@ var breaker = createBreaker();
 
 /** @type {ReturnType<createTeamLedger>} 全局集结队伍上限账本（10019 推送 + 1204 响应维护） */
 var teamLedger = createTeamLedger();
+
+/** @type {ReturnType<createRoomBook>} 延迟加入的余位账本（12000/12002/12001 维护，唤醒时复查） */
+var rooms = createRoomBook();
 
 /** @type {number} 上次上限跳过 info 日志时刻（毫秒），同窗口内降 debug */
 var capSkipLoggedAt = 0;
@@ -1121,7 +1143,32 @@ function onMarchPush(ev) {
 }
 
 /**
- * 该集结形态的成员数上限（data_config）；取不到回 0=不卡这道闸。
+ * 12000/12002 整行推送：服务器给出的余位/人数/状态是延迟加入的唯一真值源。
+ * 只跟进可能加入的 teamId（在池者及其唤醒后的在飞者），否则每场集结都白记一条。
+ * @param {object} ev net.on 事件
+ */
+function onAssemblyRow(ev) {
+  if (!aliveFn()) return;
+  var d = ev && ev.data;
+  if (!d || !d.teamId) return;
+  var teamId = String(d.teamId);
+  if (!pool.has(teamId) && !rooms.has(teamId)) return;
+  rooms.set(teamId, d);
+}
+
+/**
+ * 12001 删除推送（载荷只有 teamId）：留墓碑，唤醒时才分得清「已经没了」与「没听说过」。
+ * @param {object} ev net.on 事件
+ */
+function onAssemblyDel(ev) {
+  if (!aliveFn()) return;
+  var d = ev && ev.data;
+  if (!d || !d.teamId) return;
+  rooms.markDeleted(d.teamId);
+}
+
+/**
+ * 该集结形态的成员数上限（data_config）；读不到回落实证值 8→5、10→10，未知形态回 0=不卡这道闸。
  * @param {number} marchType 12003 载荷 marchType（8 普通 / 10 超级）
  * @returns {number}
  */
@@ -1129,7 +1176,8 @@ function memberCapOf(marchType) {
   var id = JOINABLE_MARCH_TYPES[marchType];
   if (!id) return 0;
   var n = Number(gameConf.dataConfig(id));
-  return n > 0 ? n | 0 : 0;
+  if (n > 0) return n | 0;
+  return MEMBER_CAP_FALLBACK[marchType] | 0;
 }
 
 /**
@@ -1340,6 +1388,7 @@ function onAssemblyCreated(ev) {
     },
   );
   if (!accepted) return;
+  rooms.set(teamId, d); // 播种创建瞬间的余位快照；之后由 12000/12002/12001 覆盖，唤醒时复查
 
   log.info(
     'rally push. target=%s;teamId=%s;leader=%s;delay=%dms',
@@ -1526,6 +1575,24 @@ async function joinFlow(key, teamId, expireTime, label) {
   // 过期检查：集结已开始（expireTime 已过）则放弃
   if (expireTime && Date.now() / 1000 > expireTime) {
     log.info('rally expired, abandon. target=%s;teamId=%s', targetName, teamId);
+    return;
+  }
+
+  // 余位复查（账本由 12000/12002/12001 实时维护）：已发车 / 已删除 / 人数满 / 实占满。
+  // 都是预期业务态，跳过不写行为失败、不计 breaker——否则抢手目标会被自己的跳过记成故障，退避 30~120s。
+  var room = rooms.get(teamId);
+  var roomReason = roomRejectReason(room, memberCapOf(room && room.marchType));
+  if (roomReason) {
+    log.info(
+      'rally room changed, abandon. target=%s;teamId=%s;reason=%s;members=%d;size=%d/%d;marchState=%s',
+      targetName,
+      teamId,
+      roomReason,
+      room.membersCount,
+      room.rallySize,
+      room.rallyCapacity,
+      room.marchState,
+    );
     return;
   }
 
@@ -1771,9 +1838,19 @@ function run(ctx) {
   scheduleCatalogRecovery(ctx); // 表加载时序导致回落时，恢复后重推配置（pause 自动清定时器）
   ctx.on.push(CMD_PUSH_ASSEMBLY_CREATED, onAssemblyCreated);
   ctx.on.push(CMD_USER_MARCH_INFO, onMarchPush); // 集结队伍上限账本的 10019 实时维护
+  ctx.on.push(CMD_PUSH_ASSEMBLY, onAssemblyRow); // 余位账本：成员/实占整行更新
+  ctx.on.push(CMD_PUSH_ASSEMBLY_STARTED, onAssemblyRow); // 余位账本：发车（整行 + marchState=1）
+  ctx.on.push(CMD_PUSH_ASSEMBLY_DEL, onAssemblyDel); // 余位账本：删除（只带 teamId）
   // 上限启用时权威播种账本（0=不限不白打 856；失败 fail-open，后续由 10019 推送与 120s 对账收敛）
   if (cfg.maxRallyTeams > 0) syncTeamLedger('run', true);
-  log.info('started, listening push=%d/%d.', CMD_PUSH_ASSEMBLY_CREATED, CMD_USER_MARCH_INFO);
+  log.info(
+    'started, listening push=%d(create);%d;%d(started);%d(del);%d(march).',
+    CMD_PUSH_ASSEMBLY_CREATED,
+    CMD_PUSH_ASSEMBLY,
+    CMD_PUSH_ASSEMBLY_STARTED,
+    CMD_PUSH_ASSEMBLY_DEL,
+    CMD_USER_MARCH_INFO,
+  );
 }
 
 /**
