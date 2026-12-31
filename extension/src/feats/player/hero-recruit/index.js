@@ -2,7 +2,7 @@
  * 英雄招募每日自动化（普通/高级/技能研究三池免费领取 + 高级池券消耗补足，reactor 说明书形态，直发不碰 UI）
  *
  * 玩法：每个游戏日内，普通招募按「当日剩余免费次数」、高级招募按「免费冷却到点」、技能研究按
- *   「当日已用次数 < 每日上限」判定有免费即发一次免费单抽，循环排空到当日无可领；免费排空后，
+ *   「当日已用次数 < 每日上限」判定有免费即发一次免费领取，循环排空到当日无可领；免费排空后，
  *   若高级池当日总抽数（hero2Today，含玩家手抽/免费抽）不足 2，再发券消耗单抽补足（每次发前现检
  *   高级招募券 2100002 余额≥1，券不足绝不发包——游戏侧券不足会弹钻石购买窗，脚本不复刻）。
  *   不花钻石（useDiamond 恒 false）。
@@ -21,6 +21,12 @@
  *     裸池号被服务器判 system_131823「数据错误」；本 feat 发前现读映射（pickSendId），无替换区原样。
  *   客户端限频：MsgIdSettings 对 862 配 cdTime=200ms，同命令连发不足间隔 NET.send 直接返回 false
  *     （4402 区实录 35ms 连发全被拦）；claimOnce 统一按 RECRUIT_SEND_GAP_MS  pacing。
+ *   军级免费连抽（HeroController.getIsCanHeroFreeRecuitSweep）：task_relax_recruit 开关开启且
+ *     UserData.VipLevel >= DATACONFIG[79088] 时，普通(1)/技能(4) 的剩余免费次数恰为 5 且 t=1，
+ *     游戏把一次免费单抽改成一次 num:5,isFree:true（同一个 862，extractId 仍走 getHeroPickConfig）。
+ *     资格不满足或剩余不为 5 → 原逐次 num:1；高级(2) 不参与。
+ *     服务端五连口径未实证：num=5 的包一旦没成功，本游戏日该池降级回逐次 num:1（`sweepDown`），
+ *     不拿未证实的形态硬闯，也不影响当日额度（剩余 5 时单抽恒合法）。
  *
  * 可领判据（逐字复刻游戏 HeroController.doRecruit 的 r=免费可用 分支，num=1 口径）：
  *   普通(1/200)：hero1FreeTodayNum>0 && hero1FreeEndTime<ServerTime；
@@ -69,6 +75,9 @@ import {
   EXTRACT_ADVANCED,
   EXTRACT_SKILL,
   CONFIG_SKILL_FREE_CAP,
+  CONFIG_FREE_SWEEP_VIP,
+  FUNCTION_TASK_RELAX_RECRUIT,
+  FREE_SWEEP_DRAWS,
   SUPPORTED_EXTRACTS,
   ITEM_ADVANCED_TICKET,
   ADV_DAILY_TARGET,
@@ -117,13 +126,17 @@ var rejectStreak = 0;
 /** @type {Object<number,number>} 各池连续被服务器拒绝次数（key=extractId），仅用于日志降噪；任一成功即清该池计数 */
 var rejectByPool = {};
 
+/** @type {Object<number,boolean>} 军级免费五连降级标记（key=extractId，跨日清零）：num=5 的包一旦没成功就退回逐次单抽，
+ *   不拿「服务端五连口径未实证」的分支硬闯。剩余免费仍是 5 时单抽恒合法，降级不影响当日额度。 */
+var sweepDown = {};
+
 /** @type {number} 高级券抽连续被拒次数（与免费领 rejectStreak 分账），达阈值后退巡检；任一成功即清零 */
 var advRejectStreak = 0;
 
 /** @type {number} 单池连拒超过此数后，被拒日志降为 debug（不再 info 刷屏；排程不靠它，冷却 epoch 已精确唤醒） */
 const REJECT_LOG_ESCALATE = 3;
 
-/** @type {{day:string,n:number}} 本游戏日累计成功领取数（内存态，仅面板反馈，跨 reload 清零） */
+/** @type {{day:string,n:number}} 本游戏日累计成功领取抽数（免费五连一次计 5；内存态，仅反馈，跨 reload 清零） */
 var claimed = { day: '', n: 0 };
 
 /** @type {object|null} 最近一次 861 应答解析结果（供面板只读行现算，零额外发包） */
@@ -166,6 +179,60 @@ function clampInt(v, lo, hi) {
 }
 
 /**
+ * 军级免费五连资格（纯函数）。逐字对齐游戏 HeroController.getIsCanHeroFreeRecuitSweep：
+ *   FunctionKey.task_relax_recruit 开关打开，且 UserData.VipLevel >= DATACONFIG 79088。
+ * 字段缺失/非数字时返回 false（不拿缺字段推断成「已经满足」）。
+ * @param {boolean} featureOn 功能开关 task_relax_recruit
+ * @param {*} vipLevel UserData.VipLevel 原值
+ * @param {*} thresholdRaw DATACONFIG 79088 原值
+ * @returns {boolean}
+ */
+export function canFreeSweep(featureOn, vipLevel, thresholdRaw) {
+  if (!featureOn) return false;
+  if (vipLevel == null || String(vipLevel).trim() === '') return false;
+  if (thresholdRaw == null || String(thresholdRaw).trim() === '') return false;
+  var vip = Number(vipLevel);
+  var need = Number(thresholdRaw);
+  return Number.isFinite(vip) && Number.isFinite(need) && vip >= need;
+}
+
+/**
+ * 技能研究剩余免费次数；字段缺失/非法或每日上限无效时回 null（不是 0）。
+ * @param {object|null} d 861 应答
+ * @param {*} cap DATACONFIG 20009 每日免费上限
+ * @returns {number|null}
+ */
+function skillFreeRemain(d, cap) {
+  if (!d) return null;
+  var c = Number(cap);
+  if (!Number.isFinite(c) || c <= 0) return null;
+  var raw = d.heroSkillFreeTodayNum;
+  if (raw == null || raw === '') return null;
+  var used = Number(raw);
+  return Number.isFinite(used) ? c - used : null;
+}
+
+/**
+ * 该池本次免费领取的抽数：资格满足且剩余免费次数恰为 5 → 5；否则一律 1。
+ *   普通=hero1FreeTodayNum；技能=cap(20009)-heroSkillFreeTodayNum；高级不在军级连抽分支内。
+ * @param {number} extractId 池号（1 普通 / 2 高级 / 4 技能）
+ * @param {object|null} d 861 应答
+ * @param {*} cap DATACONFIG 20009 每日免费上限
+ * @param {boolean} eligible 军级免费五连资格
+ * @returns {number}
+ */
+export function freeRecruitNum(extractId, d, cap, eligible) {
+  if (!eligible) return 1;
+  if (extractId === EXTRACT_NORMAL) {
+    return d && num(d.hero1FreeTodayNum) === FREE_SWEEP_DRAWS ? FREE_SWEEP_DRAWS : 1;
+  }
+  if (extractId === EXTRACT_SKILL && skillFreeRemain(d, cap) === FREE_SWEEP_DRAWS) {
+    return FREE_SWEEP_DRAWS;
+  }
+  return 1;
+}
+
+/**
  * 面板原始配置 → 归一化运行时配置（toModuleCfg 产出；configure 只整体赋值、绝不二次归一）。
  * 三池默认开（缺键/非法回落 true，与 defaults 一致）；enabled 由 registry 追加、此处不读。
  * @param {object} [raw] 面板 cfg
@@ -181,14 +248,16 @@ function normalize(raw) {
 }
 
 /**
- * 组装一次免费单抽请求体——逐键对齐录制（键序 extractId,num,useDiamond,isFree,useHaveNum；isFree 恒 true）。
+ * 组装一次免费领取请求体——逐键对齐录制（键序 extractId,num,useDiamond,isFree,useHaveNum；isFree 恒 true）。
+ * num 默认 1（原录制）；军级免费连抽资格满足时由调用方传 5（游戏同样只改 num）。
  * @param {number} extractId 池号
+ * @param {number} [draws] 抽数（默认 1）
  * @returns {{extractId:number,num:number,useDiamond:boolean,isFree:boolean,useHaveNum:boolean}}
  */
-function recruitBody(extractId) {
+function recruitBody(extractId, draws) {
   return {
     extractId: extractId,
-    num: 1,
+    num: draws === FREE_SWEEP_DRAWS ? FREE_SWEEP_DRAWS : 1,
     useDiamond: false,
     isFree: true,
     useHaveNum: false,
@@ -236,11 +305,14 @@ export function advText(d, target) {
 
 /**
  * 普通招募有免费：当日剩余次数>0 且（复刻游戏）免费时刻已过。
+ * 军级免费连抽资格满足且剩余恰为 5 时，游戏 doRecruit/UI 会直接按免费五抽点亮（不看 EndTime）。
  * @param {object} d 861 应答
  * @param {number} now 服务器秒
+ * @param {boolean} [sweepEligible] 军级免费五连资格
  * @returns {boolean}
  */
-function normalReady(d, now) {
+function normalReady(d, now, sweepEligible) {
+  if (sweepEligible && freeRecruitNum(EXTRACT_NORMAL, d, 0, true) === FREE_SWEEP_DRAWS) return true;
   return num(d.hero1FreeTodayNum) > 0 && num(d.hero1FreeEndTime) < now;
 }
 
@@ -258,19 +330,25 @@ function advancedReady(d, now) {
 
 /**
  * 技能研究有免费：cap>0 且 今日已用 < 上限 且（复刻游戏）免费时刻已过。
+ * 军级免费连抽资格满足且剩余恰为 5 时，游戏 doRecruit/UI 会直接按免费五抽点亮（不看 EndTime）。
  * @param {object} d 861 应答
  * @param {number} now 服务器秒
  * @param {number} cap DATACONFIG 20009 每日上限
+ * @param {boolean} [sweepEligible] 军级免费五连资格
  * @returns {boolean}
  */
-function skillReady(d, now, cap) {
+function skillReady(d, now, cap, sweepEligible) {
+  if (sweepEligible && freeRecruitNum(EXTRACT_SKILL, d, cap, true) === FREE_SWEEP_DRAWS) {
+    return true;
+  }
   return cap > 0 && num(d.heroSkillFreeTodayNum) < cap && num(d.heroSkillFreeEndTime) < now;
 }
 
 /**
  * 池行为表：extractId → 面板开关键/标签/可领判据。遍历顺序走 constants 的 SUPPORTED_EXTRACTS，
  * 单点维护池覆盖集，避免「加池只补常量忘加判据」或两处顺序漂移。
- * @type {Object<number, {key:string, label:string, ready:function(object, number, number):boolean}>}
+ * @type {Object<number, {key:string, label:string, ready:function}>}
+ *   （normalReady/advancedReady 接 (d,now,sweepEligible)；skillReady 接 (d,now,cap,sweepEligible)，由 planPools 分派）
  */
 const POOL_BEHAVIOR = {
   [EXTRACT_NORMAL]: { key: 'normal', label: '普通', ready: normalReady },
@@ -325,15 +403,24 @@ export function claimQuota(d, cap, nextDaySec, enabled) {
  * @param {object} d 861 应答
  * @param {number} now 服务器秒
  * @param {number} cap 技能每日上限
- * @returns {Array<{extractId:number,label:string}>}
+ * @param {boolean} [sweepEligible] 军级免费五连资格（true 且剩余恰 5 时 num=5）
+ * @returns {Array<{extractId:number,label:string,num:number}>}
  */
-function planPools(cfg, d, now, cap) {
+function planPools(cfg, d, now, cap, sweepEligible) {
   var out = [];
   if (!d) return out;
   SUPPORTED_EXTRACTS.forEach(function (id) {
     var def = POOL_BEHAVIOR[id];
-    if (def && cfg[def.key] && def.ready(d, now, cap))
-      out.push({ extractId: id, label: def.label });
+    var ready =
+      id === EXTRACT_SKILL
+        ? skillReady(d, now, cap, sweepEligible)
+        : def && def.ready(d, now, sweepEligible);
+    if (def && cfg[def.key] && ready)
+      out.push({
+        extractId: id,
+        label: def.label,
+        num: freeRecruitNum(id, d, cap, sweepEligible),
+      });
   });
   return out;
 }
@@ -436,6 +523,25 @@ function readSkillCap() {
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
+/**
+ * 当前账户是否具备军级免费连抽资格（每轮现读，不缓存）：
+ *   gameData.functionOn('task_relax_recruit') 且 UserData.VipLevel >= DATACONFIG 79088。
+ * 任一读取异常/缺字段 → false（保持原来的逐次单抽路径，绝不误发五抽）。
+ * @returns {boolean}
+ */
+function readFreeSweepEligible() {
+  try {
+    var u = userData();
+    return canFreeSweep(
+      gameData.functionOn(FUNCTION_TASK_RELAX_RECRUIT),
+      u && u.VipLevel,
+      gameConf.dataConfig(CONFIG_FREE_SWEEP_VIP),
+    );
+  } catch (e) {
+    return false;
+  }
+}
+
 // ── 发包 ──────────────────────────────────────────────────────────────
 /**
  * 现读一次 861 权威免费态。V1 send 应答 data 可能是 JSON 串，自行解析；不可得返 null。
@@ -515,6 +621,22 @@ async function claimOnce(body) {
 }
 
 /**
+ * 军级免费五连降级：num=5 的包一旦没成功（服务器拒收/未上线）就置本日该池退回逐次单抽。
+ *   为何必须降级：sweep 判据按游戏源码绕过了 `*FreeEndTime`，若五连口径在服务端不成立，
+ *   「剩余仍 5 且冷却未到」的窗口里会按 CLAIM_GAP 反复重发；降成 num=1 后这一包必然合法
+ *   （剩余免费恰 5，单抽一定领得到），861 剩余数随之下移，窗口自然关闭。
+ * @param {number} extractId 池号
+ */
+function degradeSweep(extractId) {
+  if (sweepDown[extractId]) return;
+  sweepDown[extractId] = true;
+  log.info(
+    'hero-recruit extractId=%d 军级免费五连未成功，本游戏日退回逐次单抽（剩余免费仍以 861 服务端为准）。',
+    extractId,
+  );
+}
+
+/**
  * 高级池券补：hero2Today（含手抽/免费抽）未达目标时发一次券消耗单抽。每拍至多一抽——
  *   发后 10401 券余推送未必落账，同拍连发有超耗风险，下一拍重读 861 + 现检券余再补。
  * @param {object} d 本轮最新 861 快照
@@ -577,6 +699,7 @@ async function cycleRun() {
     claimed.day = day;
     claimed.n = 0;
     rejectByPool = {};
+    sweepDown = {};
   }
   var cap = readSkillCap();
   var d = await fetchFreeInfo();
@@ -592,27 +715,32 @@ async function cycleRun() {
   lastInfo = d;
   pokePanel(); // 每轮现读后即把权威免费态（含各池冷却 epoch）刷进面板，避免「无领可排」的轮次里状态停在旧快照
 
-  var pools = planPools(mcfg, d, now, cap);
+  var sweepEligible = readFreeSweepEligible();
+  var pools = planPools(mcfg, d, now, cap, sweepEligible);
   var claimedAny = false;
   for (var i = 0; i < pools.length; i++) {
     var p = pools[i];
-    var r = await claimOnce(recruitBody(p.extractId));
+    var draws = sweepDown[p.extractId] ? 1 : p.num;
+    var r = await claimOnce(recruitBody(p.extractId, draws));
     if (!aliveFn()) return 0;
     if (r.claimed) {
       claimedAny = true;
       delete rejectByPool[p.extractId];
       rejectStreak = 0;
-      claimed.n++;
+      claimed.n += draws;
       log.info(
-        'hero-recruit 领取 %s(extractId=%d) 成功，今日累计 %d。',
+        'hero-recruit 领取 %s(extractId=%d,num=%d) 成功，今日累计 %d。',
         p.label,
         p.extractId,
+        draws,
         claimed.n,
       );
     } else if (r.code === CODE_NOT_SENT) {
       // 未上线（限速被打断/在途折叠/通道异常）：既非服务器拒绝也不该计连拒，下拍自然重试
+      if (draws > 1) degradeSweep(p.extractId);
       log.debug('hero-recruit %s(extractId=%d) 本拍未发包，不计连拒。', p.label, p.extractId);
     } else {
+      if (draws > 1) degradeSweep(p.extractId);
       rejectStreak++;
       var rk = (rejectByPool[p.extractId] = (rejectByPool[p.extractId] || 0) + 1);
       var rejectMsg = 'hero-recruit %s(extractId=%d) 免费被拒(本池连拒 #%d). code=%s;reason=%s';

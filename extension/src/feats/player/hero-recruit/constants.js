@@ -32,6 +32,18 @@ export const EXTRACT_SKILL = 4;
  */
 export const CONFIG_SKILL_FREE_CAP = 20009;
 
+/**
+ * @type {number} DATACONFIG 表项：军级免费连抽门槛（游戏 getIsCanHeroFreeRecuitSweep 里
+ *   `Number(getDataConfigData(79088))` 与 UserData.VipLevel 比较；需同时开 task_relax_recruit）。
+ */
+export const CONFIG_FREE_SWEEP_VIP = 79088;
+
+/** @type {string} FunctionKey.task_relax_recruit：军级免费连抽的功能开关名（枚举值同名）。 */
+export const FUNCTION_TASK_RELAX_RECRUIT = 'task_relax_recruit';
+
+/** @type {number} 军级免费连抽一次领取的抽数（doRecruit: 单抽 t=1 且剩余免费次数恰为 5 → t=5）。 */
+export const FREE_SWEEP_DRAWS = 5;
+
 /** @type {number[]} 本 feat v1 覆盖的池（其余池 3/5/6/7/9/200/202 含 PK/优先池，不领） */
 export const SUPPORTED_EXTRACTS = [EXTRACT_NORMAL, EXTRACT_ADVANCED, EXTRACT_SKILL];
 

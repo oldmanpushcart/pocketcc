@@ -4,6 +4,7 @@
 // feat 模块 import 链会触到浏览器全局（reactor/storage/bus），故先最小桩化 window/document/chrome，再动态 import 取导出纯函数。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 // ── 浏览器全局最小桩（模块加载期需要，函数体不触碰）─────────────────────
 globalThis.window = globalThis.window || {
@@ -36,6 +37,8 @@ const mod = await import('../../extension/src/feats/player/hero-recruit/index.js
 const {
   normalize,
   recruitBody,
+  freeRecruitNum,
+  canFreeSweep,
   normalReady,
   advancedReady,
   skillReady,
@@ -47,6 +50,11 @@ const {
   advNeed,
   advText,
 } = mod;
+
+const SRC = readFileSync(
+  new URL('../../extension/src/feats/player/hero-recruit/index.js', import.meta.url),
+  'utf8',
+);
 
 // 录制里 861 应答 ts=1796379594368ms → 服务器秒口径
 const NOW = 1796379594;
@@ -85,6 +93,66 @@ test('recruitBody：逐键对齐录制（键序 extractId,num,useDiamond,isFree,
     isFree: true,
     useHaveNum: false,
   });
+});
+
+test('recruitBody：仅军级五连时显式传 5；默认/其他抽数仍为 1', () => {
+  assert.equal(recruitBody(1, 5).num, 5);
+  assert.equal(recruitBody(4, 5).num, 5);
+  assert.deepEqual(Object.keys(recruitBody(4, 5)), [
+    'extractId',
+    'num',
+    'useDiamond',
+    'isFree',
+    'useHaveNum',
+  ]);
+  assert.equal(recruitBody(1, 1).num, 1);
+  assert.equal(recruitBody(1, 10).num, 1);
+});
+
+test('canFreeSweep：任务开关打开且 VipLevel >= DATACONFIG 79088；缺字段 fail-closed', () => {
+  assert.equal(canFreeSweep(true, 5, 5), true);
+  assert.equal(canFreeSweep(true, '5', '5'), true);
+  assert.equal(canFreeSweep(true, 4, 5), false);
+  assert.equal(canFreeSweep(false, 99, 5), false);
+  assert.equal(canFreeSweep(true, null, 5), false);
+  assert.equal(canFreeSweep(true, 10, ''), false);
+  assert.equal(canFreeSweep(true, 10, '  '), false);
+  assert.equal(canFreeSweep(true, 0, 0), true); // 配置门槛 0：游戏原式同样放行
+});
+
+test('freeRecruitNum：资格 + 剩余免费次数恰为 5 → 5；否则逐次单抽 1', () => {
+  assert.equal(freeRecruitNum(1, { hero1FreeTodayNum: 5 }, 0, true), 5);
+  assert.equal(freeRecruitNum(1, { hero1FreeTodayNum: 4 }, 0, true), 1);
+  assert.equal(freeRecruitNum(1, { hero1FreeTodayNum: 6 }, 0, true), 1);
+  assert.equal(freeRecruitNum(1, {}, 0, true), 1);
+  assert.equal(freeRecruitNum(1, { hero1FreeTodayNum: 5 }, 0, false), 1);
+
+  assert.equal(freeRecruitNum(4, { heroSkillFreeTodayNum: 0 }, 5, true), 5); // cap5-used0=5
+  assert.equal(freeRecruitNum(4, { heroSkillFreeTodayNum: 1 }, 5, true), 1); // 剩4
+  assert.equal(freeRecruitNum(4, { heroSkillFreeTodayNum: 5 }, 10, true), 5); // cap10-used5
+  assert.equal(freeRecruitNum(4, { heroSkillFreeTodayNum: 4 }, 10, true), 1);
+  assert.equal(freeRecruitNum(4, { heroSkillFreeTodayNum: 0 }, 5, false), 1);
+  assert.equal(freeRecruitNum(4, { heroSkillFreeTodayNum: 0 }, 0, true), 1);
+  assert.equal(freeRecruitNum(4, {}, 5, true), 1); // 缺字段不猜成 5
+  assert.equal(freeRecruitNum(2, { hero2FreeEndTime: 1 }, 5, true), 1); // 高级不参与
+});
+
+test('军级免费五连可领：剩余恰 5 时不受 *FreeEndTime 限制；无资格仍走原冷却判据', () => {
+  const normalBlocked = { hero1FreeTodayNum: 5, hero1FreeEndTime: NOW + 300 };
+  assert.equal(normalReady(normalBlocked, NOW, true), true);
+  assert.equal(normalReady(normalBlocked, NOW, false), false);
+  assert.equal(
+    normalReady({ hero1FreeTodayNum: 4, hero1FreeEndTime: NOW + 300 }, NOW, true),
+    false,
+  );
+
+  const skillBlocked = { heroSkillFreeTodayNum: 0, heroSkillFreeEndTime: NOW + 300 };
+  assert.equal(skillReady(skillBlocked, NOW, 5, true), true);
+  assert.equal(skillReady(skillBlocked, NOW, 5, false), false);
+  assert.equal(
+    skillReady({ heroSkillFreeTodayNum: 1, heroSkillFreeEndTime: NOW + 300 }, NOW, 5, true),
+    false,
+  );
 });
 
 test('normalReady：录制态 hero1FreeTodayNum=5>0 且 EndTime(300)<ServerTime → 可领；剩余归 0 → 不可领', () => {
@@ -278,6 +346,43 @@ test('planPools：全开且三池都可领→[普通,高级,技能研究]；逐�
   assert.deepEqual(planPools(all, null, NOW, 1), []);
 });
 
+test('planPools：军级免费五连资格 + 剩余恰 5 → 普通/技能带 num=5；无资格仍 num=1', () => {
+  const all = { normal: true, advanced: true, skill: true };
+  const sweep = planPools(all, REC, NOW, 5, true);
+  assert.deepEqual(
+    sweep.map((p) => [p.extractId, p.num]),
+    [
+      [1, 5],
+      [2, 1],
+      [4, 5],
+    ],
+  );
+  const normal = planPools(all, REC, NOW, 5, false);
+  assert.deepEqual(
+    normal.map((p) => [p.extractId, p.num]),
+    [
+      [1, 1],
+      [2, 1],
+      [4, 1],
+    ],
+  );
+  const restFour = planPools(
+    all,
+    { ...REC, hero1FreeTodayNum: 4, heroSkillFreeTodayNum: 1 },
+    NOW,
+    5,
+    true,
+  );
+  assert.deepEqual(
+    restFour.map((p) => [p.extractId, p.num]),
+    [
+      [1, 1],
+      [2, 1],
+      [4, 1],
+    ],
+  );
+});
+
 // ── 高级池券消耗补足（报文实证 rec/14179309129759/dashcam-rec-20261227T222810-…part.ndjson）──
 test('paidRecruitBody：券消耗单抽体与真人录制 862 req 逐键一致', () => {
   assert.deepEqual(paidRecruitBody(), {
@@ -305,4 +410,38 @@ test('advText：面板高级段「已抽/2」，超目标钳位、缺判定 —'
   assert.equal(advText({ hero2Today: 11 }, 2), '2/2'); // 手抽超额钳位，不冒 11/2
   assert.equal(advText({}, 2), '—');
   assert.equal(advText(null, 2), '—');
+});
+
+test('接线：cycleRun 读取军级资格并把每池 num 传入 862；高级券补仍固定单抽', () => {
+  const cycleStart = SRC.indexOf('async function cycleRun(');
+  const cycleEnd = SRC.indexOf('const cycle = createCycle(', cycleStart);
+  const cycle = SRC.slice(cycleStart, cycleEnd);
+  assert.ok(cycleStart > 0 && cycleEnd > cycleStart);
+  assert.match(cycle, /var sweepEligible = readFreeSweepEligible\(\);/);
+  assert.match(cycle, /planPools\(mcfg, d, now, cap, sweepEligible\)/);
+  assert.match(cycle, /claimOnce\(recruitBody\(p\.extractId, draws\)\)/);
+  assert.match(cycle, /claimed\.n \+= draws;/);
+  assert.match(SRC, /function readFreeSweepEligible\(\) \{/);
+  assert.match(SRC, /gameData\.functionOn\(FUNCTION_TASK_RELAX_RECRUIT\)/);
+  assert.match(SRC, /gameConf\.dataConfig\(CONFIG_FREE_SWEEP_VIP\)/);
+  assert.match(SRC, /num: freeRecruitNum\(id, d, cap, sweepEligible\)/);
+
+  const paidStart = SRC.indexOf('export function paidRecruitBody()');
+  const paidEnd = SRC.indexOf('export function advNeed(', paidStart);
+  const paid = SRC.slice(paidStart, paidEnd);
+  assert.match(paid, /extractId: EXTRACT_ADVANCED/);
+  assert.match(paid, /num: 1,/);
+  assert.match(paid, /isFree: false,/);
+});
+
+test('接线：五连包未成功即本日该池降级为 num:1（sweepDown 跨日清零）', () => {
+  const cycleStart = SRC.indexOf('async function cycleRun(');
+  const cycleEnd = SRC.indexOf('const cycle = createCycle(', cycleStart);
+  const cycle = SRC.slice(cycleStart, cycleEnd);
+  assert.match(cycle, /var draws = sweepDown\[p\.extractId\] \? 1 : p\.num;/);
+  assert.match(cycle, /if \(draws > 1\) degradeSweep\(p\.extractId\);/);
+  assert.equal((cycle.match(/if \(draws > 1\) degradeSweep\(p\.extractId\);/g) || []).length, 2); // 被拒 + 未上线两路
+  assert.match(cycle, /sweepDown = \{\};/);
+  assert.match(SRC, /function degradeSweep\(extractId\) \{/);
+  assert.match(SRC, /var sweepDown = \{\};/);
 });
