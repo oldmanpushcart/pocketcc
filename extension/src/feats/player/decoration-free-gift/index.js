@@ -16,6 +16,7 @@
 import { CODE_NOT_SENT, rejectText } from '../../../core/util.js';
 import { createLog } from '../../../core/log.js';
 import { gameData } from '../../../core/game-api.js';
+import { DAY_SECONDS, DAY_SETTLE_SEC, msUntilSettled } from '../../../core/day-window.js';
 import { reactor } from '../../../core/reactor.js';
 import { createCycle } from '../../../core/cycle.js';
 import { storage } from '../../../core/storage.js';
@@ -28,8 +29,11 @@ const log = createLog('DECORATION-GIFT');
 const IDLE_TICK_MS = 1000 * 60 * 15;
 /** @type {number} 未发出/领取后额度未归零的短重试（毫秒） */
 const TRANSIENT_RETRY_MS = 1000 * 20;
-/** @type {number} 周一刷新后的缓冲（毫秒） */
-const WEEK_ANCHOR_BUFFER_MS = 1000 * 60;
+/**
+ * @type {number} 周界刷新后的缓冲（毫秒）：结算窗 90s + 5s 抖动。
+ * 必须盖住结算窗（core/day-window.js）：周界刚过就醒来读到的是上一周的余账
+ */
+const WEEK_ANCHOR_BUFFER_MS = DAY_SETTLE_SEC * 1000 + 5000;
 /** @type {string} UID 隔离运行数据中的本周已解决日戳键 */
 const STAMP_KEY = 'decorationFreeGift.resolved';
 /** @type {number} 本地哨兵：成功应答缺少业务体 */
@@ -69,6 +73,21 @@ function sleepToReset(resetTs) {
   return resetTs && now
     ? Math.max((resetTs - now) * 1000 + WEEK_ANCHOR_BUFFER_MS, 1000)
     : IDLE_TICK_MS;
+}
+
+/**
+ * 本周结算窗剩余毫秒（0=已出窗）。
+ * 周界刚过时服务器可能还没轮换本周的免费额度，此刻 3963 读到的 canGetFreeNum 可能是**上一周的余账**
+ * （0=上周已领 / 1=上周没领），据此落周戳会把整周锁死或把上周的领取记到本周——
+ * 与 2027-01-01 英雄大满贯漏领同一类事故，口径见 core/day-window.js（周期换成 7 天）。
+ * @param {number} nowSec 服务器秒
+ * @param {number} roundResetTs 下一周界（本周起点 = 它 - 7 天）
+ * @returns {number}
+ */
+function weekSettleLeftMs(nowSec, roundResetTs) {
+  var start = Number(roundResetTs) - 7 * DAY_SECONDS;
+  if (!(start > 0)) return 0;
+  return msUntilSettled(nowSec, start);
 }
 
 /**
@@ -216,6 +235,15 @@ async function cycleRun() {
     return paused ? 0 : 1000;
   }
   if (info.remaining <= 0) {
+    var settleLeft = weekSettleLeftMs(gameData.serverTime(), roundResetTs);
+    if (settleLeft > 0) {
+      // 结算窗内的 0 不作数：可能是上一周已领完的余账，落戳会把本周整周锁死
+      log.info(
+        'cmd 3963 free quota=0 inside week settle window, not stamped. waitMs=%d',
+        settleLeft,
+      );
+      return paused ? 0 : settleLeft;
+    }
     saveStamp(roundResetTs, false);
     if (paused) return 0;
     log.debug('cmd 3963 no free decoration coins; mark week resolved.');
@@ -259,6 +287,16 @@ async function cycleRun() {
     return paused ? 0 : 1000;
   }
   if (after.remaining <= 0) {
+    var settleLeftAfter = weekSettleLeftMs(gameData.serverTime(), roundResetTs);
+    if (settleLeftAfter > 0) {
+      // 结算窗内这一领可能是**上一周**没领的额度：此刻落「本周已领」会把本周的免费额度一起吞掉。
+      // 不落戳，睡到窗后再走一轮（窗后若本周额度仍在，会再正常领一次）
+      log.info(
+        'cmd 3963 remaining=0 inside week settle window, week-stamp deferred. waitMs=%d',
+        settleLeftAfter,
+      );
+      return paused ? 0 : settleLeftAfter;
+    }
     saveStamp(roundResetTs, true);
     if (paused) return 0;
     log.info('free decoration coins claimed; server remaining=0.');

@@ -148,6 +148,50 @@ test('3963 额度为 0：不发 3965，直接落已解决周戳', async () => {
   });
 });
 
+test('周界结算窗：刚过周界读到 0 不落周戳，睡到窗末再判', async () => {
+  const boundary = nextReset(NOW);
+  now = boundary + 5; // 服务器钟已周切，但配额可能还没轮换（读到的是上一周的余账）
+  respond = () => ({
+    ok: true,
+    code: 0,
+    data: { decorationContentShopGetInfo: { canGetFreeNum: 0 } },
+  });
+  const wait = await feat.cycleRun();
+  assert.deepEqual(
+    sent.map((s) => s.cmd),
+    [3963],
+    '窗内不发 3965',
+  );
+  assert.equal(stamps.size, 0, '绝不在结算窗内落周戳');
+  assert.equal(wait, (boundary + 90 - now) * 1000, '睡到结算窗末');
+
+  // 窗后仍是 0：这才是本周权威，落戳并睡到下一周界
+  now = boundary + 100;
+  const next = nextReset(now);
+  assert.equal(await feat.cycleRun(), (next - now) * 1000 + 95 * 1000);
+  assert.deepEqual(stamps.get('decorationFreeGift.resolved'), {
+    resetTs: next,
+    claimed: false,
+  });
+});
+
+test('周界结算窗：窗内领取成功也不记成本周已领（那可能是上一周没领的额度）', async () => {
+  const boundary = nextReset(NOW);
+  now = boundary + 5;
+  respond = (cmd) =>
+    cmd === 3965
+      ? { ok: true, code: 0, data: { decorationContentShopFreeGet: { reward: {} } } }
+      : {
+          ok: true,
+          code: 0,
+          data: { decorationContentShopGetInfo: { canGetFreeNum: queries++ === 0 ? 1 : 0 } },
+        };
+  const wait = await feat.cycleRun();
+  assert.equal(sent.filter((s) => s.cmd === 3965).length, 1, '窗内仍可领（服务器确实给了额度）');
+  assert.equal(stamps.size, 0, '不把这次领取记成「本周已领」');
+  assert.equal(wait, (boundary + 90 - now) * 1000, '睡到结算窗末再走一轮');
+});
+
 test('3963 CODE_NOT_SENT：短重试，不发 3965、不落周戳', async () => {
   respond = () => ({ ok: false, code: CODE_NOT_SENT });
   assert.equal(await feat.cycleRun(), 20000);

@@ -33,6 +33,7 @@ import { item } from '../../../core/item.js';
 import { reactor } from '../../../core/reactor.js';
 import { createCycle } from '../../../core/cycle.js';
 import { dailyText } from '../../../core/daily-stats.js';
+import { dayStartOf, msUntilSettled } from '../../../core/day-window.js';
 
 import { CMD_WATCH_INFO, CMD_WATCH_REWARD } from './constants.js';
 
@@ -482,6 +483,15 @@ async function cycleRun() {
   if (yieldsToMonthlyCard()) {
     log.info('yielded to monthly card, stand by.');
     return IDLE_TICK_MS;
+  }
+  // 日界结算窗（core/day-window.js）：窗内 9706 可能还是昨日的 viewCount，
+  // 据此判「全槽 capped」会睡掉一整天——先睡出窗再读。
+  var nowSec = gameData.serverTime();
+  if (!nowSec) return IDLE_TICK_MS;
+  var settleLeft = msUntilSettled(nowSec, dayStartOf(gameData.nextDailyResetTs(nowSec)));
+  if (settleLeft > 0) {
+    log.info('ad diamond inside day settle window, defer. waitMs=%d', settleLeft);
+    return settleLeft;
   }
   var list = slots();
   if (!list.length) {

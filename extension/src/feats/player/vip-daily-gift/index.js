@@ -20,7 +20,8 @@
  * 日界静置（实证 dashcam-log-20261127）：服务器 2002 判据是 ServerTime > VipRewardCdTime
  * （严格大于、秒粒度），客户端 serverTime 也是整秒，于是 0 点整同一秒内 VipRewardCdTime -
  * ServerTime <= 0 在客户端已成立、服务器却仍判不成立。本 feat 在 00:00:00.592 发车被
- * code=3 拒（用户 00:59 手工领取成功），故睡到冷却锚点后再静置 RESET_SETTLE_MS 才发车。
+ * code=3 拒（用户 00:59 手工领取成功），故必须等过日界结算窗（90s，core/day-window.js）且
+ * 冷却锚点后再静置 RESET_SETTLE_MS 才发车；窗内读到的 UserData 冷却态可能还是昨日的余账。
  * 业务拒绝不再一次即整日抑制：先按 REJECT_RETRY_MS 阶梯重试（日界附近被拒多为服务器
  * 秒数尚未越过锚点），阶梯耗尽才落 claimed=false 日戳抑制到下一日界。
  */
@@ -30,6 +31,7 @@ import { gameData } from '../../../core/game-api.js';
 import { reactor } from '../../../core/reactor.js';
 import { createCycle } from '../../../core/cycle.js';
 import { dailyText } from '../../../core/daily-stats.js';
+import { msUntilSettled } from '../../../core/day-window.js';
 import { storage } from '../../../core/storage.js';
 import { bus, EVT } from '../../../core/bus.js';
 import { CMD_VIP_DAY_REWARD, PUSH_VIP_FREE_REWARD_UPDATE } from './constants.js';
@@ -229,9 +231,13 @@ async function cycleRun() {
   }
   // 日界静置：0 点整同一秒内发车必被服务器严格大于判据拒（实证 00:00:00.592 code=3），
   // 睡醒落点或页面加载恰在日界头几秒时，先补齐静置再发。
+  // 结算窗（core/day-window.js）：窗内 UserData 冷却态可能还是昨日的余账，同样等出窗再发。
   var intoDay = now - dayStart;
+  var settleMs = msUntilSettled(now, dayStart);
   if (intoDay < RESET_SETTLE_MS / 1000) {
-    var settleMs = (RESET_SETTLE_MS / 1000 - intoDay) * 1000 + 200;
+    settleMs = Math.max(settleMs, (RESET_SETTLE_MS / 1000 - intoDay) * 1000 + 200);
+  }
+  if (settleMs > 0) {
     log.debug('cmd 2002 boundary settle %dms after daily reset, level=%d.', settleMs, vip.level);
     return settleMs;
   }

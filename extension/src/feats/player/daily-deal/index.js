@@ -48,6 +48,7 @@ import { gameData } from '../../../core/game-api.js';
 import { reactor } from '../../../core/reactor.js';
 import { createCycle } from '../../../core/cycle.js';
 import { dailyText } from '../../../core/daily-stats.js';
+import { msUntilSettled, DAY_SETTLE_SEC } from '../../../core/day-window.js';
 import { storage } from '../../../core/storage.js';
 import { bus, EVT } from '../../../core/bus.js';
 
@@ -59,8 +60,11 @@ const log = createLog('DAILY-DEAL');
 /** @type {number} 数据未就绪/玩法未开时的巡检间隔（毫秒） */
 const IDLE_TICK_MS = 1000 * 60 * 15;
 
-/** @type {number} 睡过服务器 0 点日界后的抖动余量（毫秒），让当日额度完成刷新结算再领 */
-const DAILY_ANCHOR_BUFFER_MS = 1000 * 60;
+/**
+ * @type {number} 睡过服务器 0 点日界后的抖动余量（毫秒）：结算窗 90s + 5s。
+ * 必须盖住结算窗（core/day-window.js），否则日界刚过就醒来，服务器可能还按昨日额度裁决
+ */
+const DAILY_ANCHOR_BUFFER_MS = DAY_SETTLE_SEC * 1000 + 5000;
 
 /** @type {number} 瞬态未发出（CODE_NOT_SENT：在途频控/发送超时）的短重试（毫秒），不拖进巡检退避 */
 const TRANSIENT_RETRY_MS = 1000 * 20;
@@ -166,6 +170,14 @@ async function cycleRun() {
   }
   if (state > 0)
     log.debug('daily-deal field=1 without fresh write-back (stale suspect), try claim anyway.');
+
+  // 日界结算窗（core/day-window.js）：窗内服务器可能还按昨日额度裁决，被拒也不作数——
+  // 先睡出窗再发，免得把「昨日的拒绝」落成今日日戳，白丢一天（与 2027-01-01 英雄大满贯同类）
+  var settleLeft = msUntilSettled(gameData.serverTime(), dayStart);
+  if (settleLeft > 0) {
+    log.info('daily-deal inside day settle window, claim deferred. waitMs=%d', settleLeft);
+    return settleLeft;
+  }
 
   // 否则发一拍领取，由服务器裁决可否。日戳只在成功/真拒绝后落：
   // 瞬态未发出若提前落日戳，下一拍会被日戳闸住睡到次日，短重试承诺失效（单测抓出的旧缺陷）

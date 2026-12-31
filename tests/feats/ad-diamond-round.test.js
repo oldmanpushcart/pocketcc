@@ -269,6 +269,20 @@ test('跨日：日序翻转清空拒绝静默，冷却/静默不拖过日切', a
   assert.equal(srv.get(1).viewCount, 2);
 });
 
+test('日界结算窗内不读 9706：窗内的「全槽 capped」可能是昨日的余账', async () => {
+  rows = [{ id: 1, times: 1, cd: 0, level: 1 }];
+  const dayStart = nextReset(NOW) - 86400;
+  now = dayStart + 5; // 刚过 0 点
+  const delay = await ad.roundForTest();
+  assert.equal(delay, 85000, '睡到结算窗末');
+  assert.deepEqual(sent, [], '窗内连查询都省掉');
+
+  now = dayStart + 100; // 出窗后才读权威态
+  sent = [];
+  await ad.roundForTest();
+  assert.equal(sent[0].cmd, 9706);
+});
+
 test('面板进度：已完成=各槽 viewCount 之和，钳到配额上限', async () => {
   rows = [
     { id: 1, times: 1, cd: 0, level: 1 },

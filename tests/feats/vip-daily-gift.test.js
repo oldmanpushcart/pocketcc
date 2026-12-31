@@ -162,13 +162,16 @@ test('freeFlag=0 或空/零数量奖励：均无实际领取凭证，不落 clai
   }
 });
 
-test('日界同秒（0 点整）先静置 10 秒再发：实证 00:00:00.592 被 code=3 拒', async () => {
+test('日界同秒（0 点整）睡过结算窗再发：实证 00:00:00.592 被 code=3 拒', async () => {
   const dayStart = nextReset() - 86400;
   now = dayStart; // 恰在日界整秒，上一日 freeFlag 锚点正是此刻
   vip = { level: 13, cooldownTs: dayStart };
-  assert.equal(await feat.cycleRun(), 10200);
+  assert.equal(await feat.cycleRun(), 90000);
   assert.equal(sent.length, 0);
-  now = dayStart + 10; // 服务器秒数已严格越过锚点
+  now = dayStart + 10; // 服务器秒数已严格越过锚点，但仍在结算窗内
+  assert.equal(await feat.cycleRun(), 80000);
+  assert.equal(sent.length, 0, '窗内读到的是昨日冷却态，不发车');
+  now = dayStart + 90; // 出窗
   respond = () => ({ ok: true, code: 0, data: { freeFlag: dayStart + 86400 } });
   assert.ok((await feat.cycleRun()) > 0);
   assert.equal(sent.length, 1);
