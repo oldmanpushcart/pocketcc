@@ -468,13 +468,14 @@ function ownGatherZones(board) {
  * @param {object} ctx 谓词上下文
  * @param {Function} fn legs.js 谓词
  * @param {Array<{why:string}>} blocked 归因收集（debug 用）
+ * @param {number} [notBefore] 只认扫描时刻不早于该毫秒的 entry（跨日界快照作废，见 helpTick）
  * @returns {object[]} 过闸的点（survey.js 产出的标量小对象，本层只附一个日志用的 `zoneTag`）
  */
-function pointsFromMemo(zones, nowMs, ctx, fn, blocked) {
+function pointsFromMemo(zones, nowMs, ctx, fn, blocked, notBefore) {
   var out = [];
   for (var i = 0; i < zones.length; i++) {
     var key = zoneKey(zones[i]);
-    var e = memoGet(key, nowMs);
+    var e = memoGet(key, nowMs, notBefore);
     if (!e) continue;
     for (var j = 0; j < e.points.length; j++) {
       var p = e.points[j];
@@ -514,6 +515,21 @@ function actionable(p, nowMs) {
   var key = pointKey(p);
   if ((Number(rejectCount[key]) || 0) >= MAX_REJECT) return false;
   return !(Number(coolUntil[key]) > nowMs);
+}
+
+/**
+ * 写成功后把本人写回该点的 uid 名单：服务器同秒已成事实，本地 memo 不回写就会在同一份快照上
+ *   再选一次同一个点（20261231 502,588 / 20270101 508,634 的 tips_021 都是这一发）。
+ * @param {object} p 目标点（memo 里的同一对象，就地改）
+ * @param {string} listKey `protectUidList`（2116）/ `stealUidList`（2115）
+ * @param {string} me 本人 StrUid
+ */
+function markPointTouched(p, listKey, me) {
+  if (!p || !me) return;
+  var list = p[listKey];
+  if (!Array.isArray(list)) list = p[listKey] = [];
+  for (var i = 0; i < list.length; i++) if (String(list[i]) === me) return;
+  list.push(me);
 }
 
 /**
@@ -1063,7 +1079,9 @@ async function stealTick() {
     if (!target) continue;
     var ret = await doSteal(net, target);
     if (!aliveFn()) return D.chainMs;
-    settleWrite(target, ret, 'steal ' + CMD_STEAL, true);
+    if (settleWrite(target, ret, 'steal ' + CMD_STEAL, true)) {
+      markPointTouched(target, 'stealUidList', g.me);
+    }
     markZoneHit(c.key);
     // 命中即停：本拍不再扫下一个区（额度只有 3 次/日，多扫的每发都是纯成本）
     return ret.ok ? D.chainMs : D.activeMs;
@@ -1124,19 +1142,25 @@ async function helpTick() {
   };
   var blocked = [];
   lastCandidate.help = false;
-  var pool = pointsFromMemo(zones, g.nowMs, ctx, canHelp, blocked);
+  // 协助腿不吃跨日界快照：0 点全员额度重置，日切前扫到的空位几秒内就被抢满（20270101 00:00 连拒 9 发 tips_021）
+  var notBefore = gameData.serverDayStartMs();
+  var pool = pointsFromMemo(zones, g.nowMs, ctx, canHelp, blocked, notBefore);
   var target = bestActionable(pool, g, 'help');
   if (!target) {
     // 缓存里没有可协点：本腿自己扫区（与采集腿共用 memo，多数情况下这一发已被另一腿买过）
     var scanned = 0;
     for (var i = 0; i < zones.length && scanned < MAX_ZONES_PER_TICK; i++) {
       var key = zoneKey(zones[i]);
-      if (memoGet(key, g.nowMs)) continue;
-      var res = await scanZone(net, zones[i], { speedOf: speedOf, nowMs: g.nowMs });
+      if (memoGet(key, g.nowMs, notBefore)) continue;
+      var res = await scanZone(net, zones[i], {
+        speedOf: speedOf,
+        nowMs: g.nowMs,
+        notBefore: notBefore,
+      });
       if (!aliveFn()) return D.instantIdleMs;
       if (!res.joined) scanned++;
       if (!res.ok) continue;
-      pool = pointsFromMemo([zones[i]], g.nowMs, ctx, canHelp, blocked);
+      pool = pointsFromMemo([zones[i]], g.nowMs, ctx, canHelp, blocked, notBefore);
       target = bestActionable(pool, g, 'help');
       if (target) break;
     }
@@ -1147,7 +1171,9 @@ async function helpTick() {
   }
   var ret = await doHelp(net, target);
   if (!aliveFn()) return D.chainMs;
-  settleWrite(target, ret, 'help ' + CMD_HELP, true);
+  if (settleWrite(target, ret, 'help ' + CMD_HELP, true)) {
+    markPointTouched(target, 'protectUidList', g.me);
+  }
   return ret.ok ? D.chainMs : D.activeMs;
 }
 

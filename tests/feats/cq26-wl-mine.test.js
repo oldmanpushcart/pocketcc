@@ -504,6 +504,24 @@ test('scanZone: 单区精扫恰为 1×2120 + 2×901，两窗重叠点去重，�
   assert.equal(survey.memoGet(r.key, NOW_MS), null, 'reset 丢全部读通道缓存');
 });
 
+test('memoGet/scanZone: notBefore 早于扫描时刻的缓存不认（跨日界快照作废，协助腿 0 点后不吃旧空位）', async () => {
+  survey.reset();
+  const zone = { sid: ORIGIN_SID, showNum: 9, wkid: 140155, type: 3, status: 4 };
+  const net = stubNet({
+    anchor: { pos: { x: 713, y: 356, k: 14011512 } },
+    windows: [[tileRow(100, 200)], [tileRow(101, 201)]],
+  });
+  const r = await survey.scanZone(net, zone, { nowMs: NOW_MS });
+  const at = r.entry.scannedAt;
+  assert.equal(survey.memoGet(r.key, NOW_MS + 1000), r.entry, '无下限：TTL 内照常命中');
+  assert.equal(survey.memoGet(r.key, NOW_MS + 1000, at), r.entry, '下限等于扫描时刻：仍命中');
+  assert.equal(survey.memoGet(r.key, NOW_MS + 1000, at + 1), null, '下限晚于扫描时刻：不认');
+  const sent = net.calls.send.length;
+  const again = await survey.scanZone(net, zone, { nowMs: NOW_MS + 1000, notBefore: at + 1 });
+  assert.equal(again.fromMemo, false, 'scanZone 同口径，不吃旧缓存');
+  assert.ok(net.calls.send.length > sent, '真去重扫');
+});
+
 test('scanZone: 2120 无应答即整区失败且不写 memo（不把「扫不动」伪装成「没有点」）', async () => {
   survey.reset();
   const net = stubNet({ anchor: { pos: null } });
