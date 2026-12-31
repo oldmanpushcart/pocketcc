@@ -39,6 +39,12 @@ export const ARK_MAX_SLEEP_MS = 60 * 1000;
 /** @type {number} 904 已发但要等投影确认回城的最小重发间隔（防重复刷 904） */
 export const ARK_RECALL_RETRY_MS = 30 * 1000;
 
+/**
+ * @type {string} 轮换基线 + 实测行军时长落盘键（storage.data；UID 命名空间由 storage.setNamespace 统一加前缀）。
+ * 单轮时长不落盘：它来自场次表 `prepare_time + battle_time`，表变了就该跟着变。
+ */
+export const ARK_STATE_KEY = 'pocketcc.feat.kvk_ark_fight.state';
+
 /** @type {number} 队列行上限 */
 export const ARK_MAX_ROWS = 8;
 /** @type {number} 战斗预设上限（1–8，0 = 单兵） */

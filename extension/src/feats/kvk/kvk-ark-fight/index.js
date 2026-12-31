@@ -3,7 +3,8 @@
  *
  * 状态区 3 行只读（KVK 赛季 / 当前阶段 / 运行状态；覆盖数只在地图抬头）；设置区 = 方舟位置只读小地图（kvkarkmap，
  * 按真实坐标投影、方舟点位 + 我的位置、不绑点击、可收起）、队列行（dynlist 复杂档：预设 + 目标方舟多选）、
- * 轮换策略下拉（败退轮换 onReturn 默认 / 每场轮换 perRound）、队列不够时撤普通田单勾选（recallFarm 默认未勾）。
+ * 轮换策略下拉（败退轮换 onReturn 默认 / 每场轮换 perRound：轮长取场次表、按行军时长倒推到点出发）、
+ * 队列不够时撤普通田单勾选（recallFarm 默认未勾）。
  * 引擎按 §3.5 的时间窗（stages + fr_kvk_ark_match）派 902 `marchType=41`；目标/场次/表读不到一律整拍停手。
  * 测试可注入 liveReady:false 验证零发包、零定时器。
  */
@@ -14,6 +15,7 @@ import { bus, EVT } from '../../../core/bus.js';
 import { createLog } from '../../../core/log.js';
 import { netApi } from '../../../core/net.js';
 import { march } from '../../../core/march.js';
+import { storage } from '../../../core/storage.js';
 import { Battle } from '../../../core/battle.js';
 import { KVK_ARK_LIVE_READY, ARK_MAX_ROWS, ARK_PRESET_MAX } from './constants.js';
 import { presetLabel } from '../../../core/preset-label.js';
@@ -40,6 +42,10 @@ const env = {
   },
   getBattle: function () {
     return Battle;
+  },
+  // 轮换基线落盘（storage.data，UID 命名空间隔离）：跨暂停/刷新/重启不失忆
+  getStorage: function () {
+    return storage;
   },
   // 地图级判据：赛季位为真但人切回本服图时整拍停手（KVK 图的方舟坐标在别的图上不成立）
   mapKind: function () {
@@ -230,7 +236,7 @@ function buildFields() {
         { value: 'onReturn', label: '败退轮换' },
         { value: 'perRound', label: '每场轮换' },
       ],
-      hint: '败退轮换：驻守期间不主动撤回，被打败或自动回城后改派下一座；每场轮换：每场结束撤回并等回城确认后派下一座',
+      hint: '败退轮换：驻守期间不主动撤回，被打败或自动回城后改派下一座；每场轮换：按场次表每轮（备战+战斗）切换，轮界后主动撤回，并按实测行军时长倒推在下一轮开战前抵达',
     },
     {
       key: 'rows',
