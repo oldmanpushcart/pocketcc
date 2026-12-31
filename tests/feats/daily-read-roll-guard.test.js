@@ -142,7 +142,7 @@ test('truck-intercept 日账：loaded 闸门前置，cycle/kick 不抢跑，各�
 test('mask-dance 镜像跨日：持久化用 mirrorDay，推送/领取/面板读前先 rollDayIfNeeded', () => {
   const src = readFeat('activity/mask-dance/index.js');
   const persist = fnBody(src, 'persistMirror');
-  assert.ok(persist.indexOf('date: mirrorDay') >= 0, 'persistMirror 日期须与内存镜像同源');
+  assert.ok(persist.indexOf('day: mirrorDay') >= 0, 'persistMirror 归属日须与内存镜像同源');
   const push = fnBody(src, 'onUserDataPush');
   const pushRoll = push.indexOf('rollDayIfNeeded()');
   assert.ok(

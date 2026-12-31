@@ -66,6 +66,7 @@
 import { CODE_NOT_SENT, todayStr, safeParse, rejectText } from '../../../core/util.js';
 import { createLog } from '../../../core/log.js';
 import { gameData, l10n, bits, worldMap } from '../../../core/game-api.js';
+import { dayStartOf, msUntilSettled, DAY_SETTLE_SEC } from '../../../core/day-window.js';
 import { getUid } from '../../../core/player.js';
 import { reactor } from '../../../core/reactor.js';
 import { createCycle } from '../../../core/cycle.js';
@@ -130,8 +131,16 @@ const IDLE_TICK_MS = 1000 * 60 * 5;
 /** @type {number} 有候选时的排空间隔（毫秒）：候选由推送喂，这里只兜住「在飞期间的积压」 */
 const DRAIN_TICK_MS = 1000 * 20;
 
-/** @type {number} 日切唤醒缓冲（毫秒），对齐每日补给/矿洞的日界留白口径 */
+/** @type {number} 日切唤醒缓冲（毫秒），须 ≥ 日界结算窗（90s），对齐每日补给/矿洞的日界留白口径 */
 const DAY_ROLL_BUFFER_MS = 1000 * 60 * 5;
+
+/** @type {number} 日界结算窗（毫秒），口径见 core/day-window.js */
+const DAY_SETTLE_MS = DAY_SETTLE_SEC * 1000;
+
+/**
+ * @type {number} 结算窗内复查的抖动（毫秒）：睡到日界 + 90s 之外再多留一点，让服务端的每日配额轮换先落地
+ */
+const DAY_SETTLE_JITTER_MS = 1000 * 5;
 
 /** @type {number} 候选队列上界（超出丢最旧，防长时间挂机无界增长） */
 const QUEUE_MAX = 60;
@@ -197,8 +206,14 @@ DEFAULT_BOX_ITEMS.split(/[,，\s]+/).forEach(function (t) {
 /** @type {Object<string,number>} 逐道具的今日已领次数镜像（限额是逐道具口径，全局求和会提前封顶） */
 var todayByItem = {};
 
-/** @type {string} 镜像所属本地日期（yyyy-mm-dd），跨日即复位 */
+/**
+ * @type {string|number} 镜像所属游戏日（见 gameDayKey：优先日界秒，日界不可用时回退本机日历日字符串）。
+ * 跨日即复位；落盘自证，旧版并存 string `date` 存档一律不认（重建代价只是重启后可能多发一次被拒请求）
+ */
 var mirrorDay = '';
+
+/** @type {number} 本进程上次跨日复位的本机毫秒（0=未复位过）：日界结算窗内不采信封顶这类陈旧结论 */
+var rolledAtMs = 0;
 
 /** @type {string[]} 镜像的已领实例 id（与 todayByItem 同日生效） */
 var mirrorInstIds = [];
@@ -266,13 +281,54 @@ function isMaskDanceItem(itemId) {
 }
 
 /**
+ * 本日游戏日界（服务器秒；不可用回 0）。
+ * 日界带 UTC 偏移（core/acl/game-data 的 GAME_DAY_RESET_OFFSET），**不能**拿本机日历日顶替：
+ * 跨时区浏览器用 todayStr() 会在错误的时刻换日，早放会让昨日额度续命、晚放会白锁一整天的候选。
+ * @param {number} [nowSec] 服务器秒；缺省现取
+ * @returns {number}
+ */
+function gameDayStart(nowSec) {
+  var sec = Number(nowSec) || Number(gameData.serverTime()) || 0;
+  if (!sec) return 0;
+  return dayStartOf(gameData.nextDailyResetTs(sec));
+}
+
+/**
+ * 镜像/播报用的归属日键：优先游戏日界秒，日界不可用（登录未就绪/符号漂移）时回退本机日历日，
+ * 保住跨日复位本身不失效。
+ * @param {number} [nowSec] 服务器秒；缺省现取
+ * @returns {string|number}
+ */
+function gameDayKey(nowSec) {
+  var day = gameDayStart(nowSec);
+  if (day > 0) return day;
+  var sec = Number(nowSec) || Number(gameData.serverTime()) || 0;
+  return todayStr(sec || undefined);
+}
+
+/**
+ * 距「日界结算窗」结束还有多少毫秒（0=已出窗）。窗内到手的封顶/次数类结论一律不作数
+ * （core/day-window.js：日界刚过时 UserData 里的 danceRec 可能仍是上一日的满额，据此睡到次日会整天不领）。
+ * 除日界本身，还把「本进程刚做过跨日复位」的时刻一并计入：复位说明权威数据还没跟上。
+ * @returns {number}
+ */
+function settleLeftMs() {
+  var nowSec = Number(gameData.serverTime()) || 0;
+  var dayStart = gameDayStart(nowSec);
+  var left = dayStart ? msUntilSettled(nowSec, dayStart) : 0;
+  if (rolledAtMs) left = Math.max(left, rolledAtMs + DAY_SETTLE_MS - Date.now());
+  return left > 0 ? left : 0;
+}
+
+/**
  * 跨日复位：镜像、拉黑名单、探针记档、限额来源标记、队列一律清空（未读回前不动，防半截态）
  */
 function rollDayIfNeeded() {
   if (!mirrorLoaded) return;
-  var day = todayStr();
+  var day = gameDayKey();
   if (day === mirrorDay) return;
   mirrorDay = day;
+  rolledAtMs = Date.now();
   todayByItem = {};
   mirrorInstIds = [];
   blacklisted.clear();
@@ -368,13 +424,13 @@ function memoHit(sid, cand) {
 }
 
 /**
- * 落盘今日镜像（storage.data 数据 blob，与面板配置分离；日期字段自证跨日失效）
+ * 落盘今日镜像（storage.data 数据 blob，与面板配置分离；`day` 字段自证跨日失效）
  */
 function persistMirror() {
   if (!mirrorLoaded) return;
   Promise.resolve(
     storage.data.set(MIRROR_NAME, {
-      date: mirrorDay,
+      day: mirrorDay,
       byItem: todayByItem,
       insts: mirrorInstIds.slice(-BLACKLIST_MAX),
     }),
@@ -384,7 +440,7 @@ function persistMirror() {
 }
 
 /**
- * 读回今日镜像（run 启动时一次；存档日期不符直接丢弃）
+ * 读回今日镜像（run 启动时一次；存档归属日不符直接丢弃）
  * @returns {Promise<void>}
  */
 async function loadMirror() {
@@ -397,8 +453,8 @@ async function loadMirror() {
   } catch (e) {
     saved = null;
   }
-  mirrorDay = todayStr();
-  if (saved && typeof saved === 'object' && saved.date === mirrorDay) {
+  mirrorDay = gameDayKey();
+  if (saved && typeof saved === 'object' && saved.day === mirrorDay) {
     // 合并而非赋值：读盘窗口里 push 10053 可能已把权威值写进内存，整块赋值会把它冲回旧存档；
     // 而权威态「在场但全空」（可能是未同步）也不足以单独信，故两侧取较大者 / 求并集，幂等判据宁滥勿缺。
     // 旧版存档只有全局 `claims`（无法归到具体道具），逐道具口径下直接丢弃：
@@ -452,15 +508,19 @@ function claimedInstIds() {
 }
 
 /**
- * 某个宝箱道具今日已领次数：权威值与镜像取较大者（两者描述同一件事，相加会翻倍导致误封顶）
+ * 某个宝箱道具今日已领次数：权威值与镜像取较大者（两者描述同一件事，相加会翻倍导致误封顶）。
+ * 日界结算窗内**只认本地镜像**：此刻 UserData 的 danceRec 可能还是上一日的满额（推送没到），
+ * 拿它取 max 会让新的一日一开始就显得封顶（core/day-window.js 的同一条口径）。
  * @param {*} itemId 宝箱道具 id
  * @returns {number}
  */
 function claimedByItem(itemId) {
   var k = String(itemId);
+  var mirrored = Number(todayByItem[k]) || 0;
+  if (settleLeftMs() > 0) return mirrored;
   var st = gameData.maskDanceState();
   var auth = st ? Number(st.byItem[k]) || 0 : 0;
-  return Math.max(auth, Number(todayByItem[k]) || 0);
+  return Math.max(auth, mirrored);
 }
 
 /**
@@ -544,7 +604,7 @@ function announceItemCapped(itemId) {
  * 播报「全部宝箱今日已达上限」：每天只播一行（onUserDataPush 与 cycleRun 共用同一闸门，防刷屏）
  */
 function announceAllCapped() {
-  var day = todayStr();
+  var day = gameDayKey();
   if (allCappedAnnouncedDay === day) return;
   allCappedAnnouncedDay = day;
   log.info('all party items capped today (claims=%d), sleep till day roll.', claimedCount());
@@ -554,6 +614,8 @@ function announceAllCapped() {
  * 家族内**每一个**能读到限额的道具是否都已封顶（cycle 的长睡判据）。
  * 逐道具口径下「总量满了」推不出「这个箱子满了」，故只有全族皆满才允许睡到日切；
  * 一条限额都读不到（表未就绪）时返回 false——宁可继续巡检也不误睡掉整天。
+ * ⚠️ 判据来自 UserData 的 danceRec（10053 增量回写）：日界刚过、推送还没到时它仍是上一日的满额，
+ * 此刻据此睡到日切会把整天睡掉。调用方须先用 settleLeftMs() 挡掉结算窗内的结论（见 cycleRun / itemCapped）。
  * @returns {boolean}
  */
 function allItemsCapped() {
@@ -568,13 +630,22 @@ function allItemsCapped() {
 }
 
 /**
- * 睡到下一个本地日界 + 缓冲（封顶档）；封顶 26h 防时钟异常导致超睡
+ * 睡到下一个**游戏日界** + 缓冲（封顶档）；封顶 26h 防时钟异常导致超睡。
+ * 日界取 gameData.nextDailyResetTs（带 UTC 偏移），不用本机日历日的 00:00——跨时区会在错误时刻醒。
+ * 日界不可用时回退本机日历日 00:00（保住长睡本身，宁可睡错也不每秒空转）。
  * @returns {number} 毫秒
  */
 function dayRollDelay() {
-  var now = new Date();
-  var next = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 0, 0);
-  var ms = next.getTime() - now.getTime() + DAY_ROLL_BUFFER_MS;
+  var nowSec = Number(gameData.serverTime()) || 0;
+  var next = nowSec ? Number(gameData.nextDailyResetTs(nowSec)) : 0;
+  var ms;
+  if (next > nowSec) {
+    ms = (next - nowSec) * 1000 + DAY_ROLL_BUFFER_MS;
+  } else {
+    var now = new Date();
+    var midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 0, 0);
+    ms = midnight.getTime() - now.getTime() + DAY_ROLL_BUFFER_MS;
+  }
   return Math.min(Math.max(ms, DRAIN_TICK_MS), 1000 * 60 * 60 * 26);
 }
 
@@ -988,6 +1059,8 @@ async function claimOne(cand) {
     return;
   }
 
+  // 发起时刻的归属日：应答跨 0 点回来时，这次领取算的是**上一日的额度**，不能记进新的一日（见下方记账段）
+  var reqDay = mirrorDay;
   var threw = false;
   var ret = await net.sendGuarded(
     CMD_DANCE_GET_REWARD,
@@ -1021,6 +1094,20 @@ async function claimOne(cand) {
   // 在前、应答在后），推送已把本实例计进镜像时再 +1 会翻倍，且 max 合并只升不降、当日无法自愈。
   // 实例不在册才 +1（镜像先行，推送随后 max 覆盖）；已在册说明推送先记过账，不补计数。
   var boxKey = String(cr.itemId);
+  if (reqDay !== mirrorDay) {
+    // 应答跨 0 点：这次领取消耗的是**发起日**的额度，记进新的一日会白占新一日一次（镜像只升不降，当天无从自愈）。
+    // 只当日拉黑：同一实例的奖励一个号只能领一次，新的一日再撞只会白吃一条拒绝；计数交 10053 权威重建。
+    markBlacklist(instId);
+    log.info(
+      'box claimed across day boundary, not booked into new day. pid=%s;inst=%s;itemId=%s;reqDay=%s;now=%s',
+      pid,
+      instId,
+      boxKey,
+      reqDay,
+      mirrorDay,
+    );
+    return;
+  }
   if (mirrorInstIds.indexOf(instId) < 0) {
     mirrorInstIds.push(instId);
     todayByItem[boxKey] = (todayByItem[boxKey] || 0) + 1;

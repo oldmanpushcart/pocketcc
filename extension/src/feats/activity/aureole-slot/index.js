@@ -73,7 +73,9 @@
  *   无分母形态经 dailyText 产出（同假面舞会/每日补给口径）。
  *
  * 生命周期由 reactor 托管：install/run/pause 三个钩子，places 门控限定 base/world，战斗模式强制下线。
- *   drawn/rejected 不随 run 清空（「每台只能抽 cap 次」是当日硬约束，清空会让 resume 后重复撞同一台被拒刷屏）。
+ *   drawn/rejected 不随 run 清空（「每台只能抽 cap 次」是当日硬约束，清空会让 resume 后重复撞同一台被拒刷屏），
+ *   但**必须随游戏日界清空**（rollShadowDay）：复合键里的 expireSec 让跨日机器多数自然换键，
+ *   而活过 0 点的那一台键不变，不清就会把上一日的拉黑带进新的一日、白丢可抽次数。
  */
 import { CODE_NOT_SENT, sleep, rejectText } from '../../../core/util.js';
 import { createLog } from '../../../core/log.js';
@@ -82,6 +84,7 @@ import { reactor } from '../../../core/reactor.js';
 import { createCycle } from '../../../core/cycle.js';
 import { createDailyLedger, dailyText } from '../../../core/daily-stats.js';
 import { activityHub } from '../../../core/activity-hub.js';
+import { dayStartOf } from '../../../core/day-window.js';
 
 import { SLOT_FAMILIES } from './constants.js';
 
@@ -143,6 +146,8 @@ var emptyStreak = 0;
 var drawn = new Set();
 /** @type {Set<string>} 被服务器拒过的复合键：当日不再重抽（同一目标重发只会逐拍刷屏，且原因不会自己变好） */
 var rejected = new Set();
+/** @type {number} drawn/rejected 所属的游戏日界（服务器秒）：跨日必须换新集合，见 rollShadowDay */
+var shadowDay = 0;
 
 /** @type {boolean} install 幂等守卫 */
 var installed = false;
@@ -212,6 +217,42 @@ export function slotCap(activity, fam) {
  */
 export function drawKey(fam, instanceIdStr, expireAtMs) {
   return fam.showUiType + '#' + String(instanceIdStr) + '@' + Math.floor(expireAtMs / 1000);
+}
+
+/**
+ * 跨日换新影子集：drawn/rejected 表达的是「当日每台上限」这条硬约束，日界一过全部失效。
+ * 复合键带 expireSec，多数情况跨日会自然换成新键；但一台机器能活 6 小时（type_para1[0]=21600），
+ *   同一台跨过 0 点后键不变，若不换新集合就会被上一日的「已抽中 / 已被拒」永久屏蔽——
+ *   而服务端的每台上限与每日上限都已在新的一日重置，本可以继续抽。
+ * 日界取 gameData.nextDailyResetTs（游戏日界带 UTC 偏移，不在这里自行推算）。
+ * 首次调用只登记日界不清空：run() 期间刚建立的状态就是当日的。
+ * @returns {void}
+ */
+function rollShadowDay() {
+  var nowSec = gameData.serverTime();
+  var day = dayStartOf(gameData.nextDailyResetTs(nowSec));
+  if (!day || shadowDay === day) return;
+  var first = shadowDay === 0;
+  shadowDay = day;
+  if (first) return;
+  log.debug('shadow sets rolled. day=%d;drawn=%d;rejected=%d', day, drawn.size, rejected.size);
+  drawn.clear();
+  rejected.clear();
+}
+
+/**
+ * 测试口：影子集与跨日换新的可观测面（生产代码不调用）。
+ * @returns {{drawn: Set<string>, rejected: Set<string>, day: function(): number, roll: function(): void}}
+ */
+export function shadowForTest() {
+  return {
+    drawn: drawn,
+    rejected: rejected,
+    day: function () {
+      return shadowDay;
+    },
+    roll: rollShadowDay,
+  };
 }
 
 /**
@@ -362,6 +403,7 @@ const cycle = createCycle({
  */
 async function doScan() {
   try {
+    rollShadowDay();
     var targets = findSlotActivities();
     if (!targets.length) {
       log.debug('no slot activity open.');

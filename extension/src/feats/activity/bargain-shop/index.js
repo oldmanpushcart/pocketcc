@@ -59,6 +59,7 @@ import { storage } from '../../../core/storage.js';
 import { activityHub } from '../../../core/activity-hub.js';
 import { createCycle } from '../../../core/cycle.js';
 import { createDailyLedger } from '../../../core/daily-stats.js';
+import { dayStartOf, msUntilSettled, DAY_SETTLE_SEC } from '../../../core/day-window.js';
 
 import { bargain } from './api.js';
 import {
@@ -442,8 +443,11 @@ const EXCHANGE_REJECT_DONE_COUNT = 2;
 /** @type {number} 分批兑换间隔（毫秒；每批成功后重读快照继续） */
 const EXCHANGE_BATCH_GAP_MS = 2000;
 
-/** @type {number} 睡过服务器日界的缓冲（毫秒）：次日 0 点 + 30 秒 */
-const EXCHANGE_DAY_BUFFER_MS = 30 * 1000;
+/**
+ * @type {number} 睡过服务器日界的缓冲（毫秒）：结算窗 90s + 5s。
+ * 必须盖住结算窗（core/day-window.js），否则 0 点刚过读到的是昨日 atarget 的 num
+ */
+const EXCHANGE_DAY_BUFFER_MS = DAY_SETTLE_SEC * 1000 + 5000;
 
 /** @type {string} 兑换日戳存储键（已兑满/被拒的服务器日；跨刷新防重兑） */
 const EXCHANGE_STAMP_NAME = 'bargainShop.exchangeDay';
@@ -597,6 +601,15 @@ async function exchangeCycleRun() {
   // 挑错了会打 860 到无效活动上，被拒后还要等次日。
   var candidates = activityHub.list();
   var nowSec = bargain.serverTime();
+  // 日界结算窗（core/day-window.js）：窗内 atarget 快照的 num 可能还是昨日的「已兑满」，
+  // 据此落戳/睡到次日会白丢一整天——先睡出窗，再按新快照判。
+  var settleLeft = nowSec
+    ? msUntilSettled(nowSec, dayStartOf(gameData.nextDailyResetTs(nowSec)))
+    : 0;
+  if (settleLeft > 0) {
+    log.info('exchange inside day settle window, defer. waitMs=%d', settleLeft);
+    return settleLeft;
+  }
   var act = null;
   var target = null;
   for (var c = 0; c < candidates.length; c++) {
