@@ -120,6 +120,9 @@ import {
   CMD_ORDER_QUEUE_SPEED_UP,
   CMD_SPEEDUP_CROSS_GOLD,
   CMD_ITEM_USE,
+  CMD_AUTO_DOWN_ALL_ARMY,
+  CMD_ARMY_BATCH_MERGE,
+  CMD_ARMY_WAREHOUSE_MERGE,
   CMD_AVA_ASK,
   CMD_AVA_CURE,
   CMD_AVA_SPEED,
@@ -175,6 +178,7 @@ import { makeBudget } from './venues/shared.js';
 import { planBase } from './venues/base.js';
 import { planCsb } from './venues/csb.js';
 import { planAva } from './venues/ava.js';
+import { stepAutoHeal } from './auto-heal.js';
 
 /** @type {ReturnType<createLog>} 模块日志器（tag=QUICK-REPAIR） */
 const log = createLog('QUICK-REPAIR');
@@ -303,6 +307,11 @@ var currentReport = null;
  * 同拍补读失败时按这里的预估时长兜底合成在修条目，否则新队列在加速段不可见 = 白等一个长条。
  */
 var currentOpenedCsb = null;
+/**
+ * @type {Object<string,number>|null} 当前拍（非战备坞 intent）修复队列集合（开修 ∪ 加速队列，去重）。
+ * 拍末把去重台数记入日账 'repaired'（面板「今日修复数量」），与战备坞消耗报告口径一致但不混用容器。
+ */
+var currentAutoQueues = null;
 
 /**
  * 当前是否存活：拍内用调用方谓词（feat 暂停即中止在飞流程），拍外（只读挂靠）恒真。
@@ -1290,26 +1299,63 @@ function noteRepairSent(act, ids) {
       if (sent.indexOf(act.opened[oi].id) >= 0) currentOpenedCsb.push(act.opened[oi]);
     }
   }
+  if (!act) return;
+  var isHeal = kind.indexOf('heal-') === 0;
+  var speedIds = speedQueueIds(act);
+  // 非战备坞 intent 的自动/按需拍：累计本拍修复队列（开修∪加速完成）与道具消耗进日账
+  if (currentAutoQueues) {
+    if (isHeal && sent.length) markAutoQueues(sent);
+    if (speedIds.length) markAutoQueues(speedIds);
+  }
+  var gc = Number(act.goldCost) || 0;
+  var iid = 0;
+  var itemAmt = 0;
+  if (ITEM_SPEED_KINDS.has(kind)) {
+    var body = act.body || {};
+    iid = Number(body.itemid || body.itemId) || 0;
+    var amt = Math.max(0, Number(body.amount != null ? body.amount : body.num) || 0);
+    if (iid > 0 && amt > 0) itemAmt = amt;
+  }
+  if (itemAmt > 0 && !currentIntent) goldLedger.bump('items', itemAmt);
   var rep = currentReport;
-  if (!rep || !act) return;
-  if (kind.indexOf('heal-') === 0 && sent.length) {
+  if (!rep) return;
+  if (isHeal && sent.length) {
     rep.heal += sent.length;
     addReportQueues(rep, sent);
   }
-  var gc = Number(act.goldCost) || 0;
   if (gc > 0) rep.gold += Math.ceil(gc);
-  if (ITEM_SPEED_KINDS.has(kind)) {
-    var body = act.body || {};
-    var iid = Number(body.itemid || body.itemId) || 0;
-    var amt = Math.max(0, Number(body.amount != null ? body.amount : body.num) || 0);
-    if (iid > 0 && amt > 0) {
-      var k = String(iid);
-      rep.items[k] = (rep.items[k] || 0) + amt;
-      var nm = itemSpeedRow(iid).name;
-      if (nm && !rep.itemNames[k]) rep.itemNames[k] = nm;
-    }
+  if (itemAmt > 0) {
+    var k = String(iid);
+    rep.items[k] = (rep.items[k] || 0) + itemAmt;
+    var nm = itemSpeedRow(iid).name;
+    if (nm && !rep.itemNames[k]) rep.itemNames[k] = nm;
   }
-  addReportQueues(rep, speedQueueIds(act));
+  addReportQueues(rep, speedIds);
+}
+
+/**
+ * 本拍修复队列合并进去重集合（仅非 intent 拍使用；供拍末结算「今日修复数量」）。
+ * @param {string[]} ids 队列 id 集
+ */
+function markAutoQueues(ids) {
+  if (!currentAutoQueues || !Array.isArray(ids)) return;
+  for (var i = 0; i < ids.length; i++) {
+    var id = ids[i];
+    if (id != null && id !== '') currentAutoQueues[String(id)] = 1;
+  }
+}
+
+/**
+ * 拍末结算：本拍修复台数记入日账 'repaired'（与战备坞 report.repaired 同口径）。
+ * @returns {number}
+ */
+function settleAutoQueues() {
+  var q = currentAutoQueues;
+  if (!q) return 0;
+  var n = 0;
+  for (var k in q) if (Object.prototype.hasOwnProperty.call(q, k)) n++;
+  if (n > 0) goldLedger.bump('repaired', n);
+  return n;
 }
 
 /** 回执后等资源推送(10001)落进 UserData 再读余额的窗口（实测该推送通常先于业务回执到达） */
@@ -1727,8 +1773,8 @@ function read() {
 /**
  * 串行跑一拍（快照 → 决策 → 发包）。自动循环与战备坞按需执行排队共用，任一时刻只有一拍在跑，
  * 在途令牌表跨拍共享，重复触发不会第二枪。
- * @param {{alive?:function():boolean, signal?:function():(AbortSignal|null), report?:object}} [opts] 存活谓词/取消信号（循环传 reactor ctx）；
- *   report 为战备坞可选的消耗报告容器（本拍成功发送的动作累加进去）
+ * @param {{alive?:function():boolean, signal?:function():(AbortSignal|null), report?:object, autoHeal?:boolean}} [opts] 存活谓词/取消信号（循环传 reactor ctx）；
+ *   report 为战备坞可选的消耗报告容器（本拍成功发送的动作累加进去）；autoHeal=true 时先跑自动治疗（仅 quickRepair 自动循环传）
  * @param {{armyId:number, speed:string|null, speedMax?:number}} [intent] 战备坞按军种执行意图（null=按维修矩阵全量自动执行）
  * @returns {Promise<boolean>} 本拍是否有写动作落地
  */
@@ -1736,6 +1782,7 @@ function pass(opts, intent) {
   var alive = (opts && opts.alive) || null;
   var signalOf = (opts && opts.signal) || null;
   var report = (opts && opts.report) || null;
+  var autoHeal = !!(opts && opts.autoHeal);
   var scope = intent || null;
   var run = passChain.then(function () {
     if (!ensureDeps()) return false;
@@ -1743,20 +1790,27 @@ function pass(opts, intent) {
     currentIntent = scope;
     currentReport = report;
     currentOpenedCsb = [];
+    currentAutoQueues = scope ? null : Object.create(null);
     currentSignal =
       signalOf ||
       function () {
         return null;
       };
-    return planOnce(scope).finally(function () {
-      currentAlive = null;
-      currentIntent = null;
-      currentReport = null;
-      currentOpenedCsb = null;
-      currentSignal = function () {
-        return null;
-      };
-    });
+    return planOnce(scope, autoHeal)
+      .then(function (wrote) {
+        if (!scope) settleAutoQueues();
+        return wrote;
+      })
+      .finally(function () {
+        currentAlive = null;
+        currentIntent = null;
+        currentReport = null;
+        currentOpenedCsb = null;
+        currentAutoQueues = null;
+        currentSignal = function () {
+          return null;
+        };
+      });
   });
   passChain = run.then(
     function () {},
@@ -1929,37 +1983,56 @@ async function crossRepairAfterHeal() {
  * @param {{armyId:number, speed:string|null, speedMax?:number}} [intent] 战备坞按军种执行意图
  * @returns {Promise<boolean>} 有写动作落地返回 true
  */
-async function planOnce(intent) {
+async function planOnce(intent, autoHeal) {
+  var autoWrote = false;
+  if (autoHeal && !intent) {
+    var auto = await stepAutoHeal({
+      cfg: serviceCfg,
+      alive: aliveFn,
+      signal: currentSignal,
+      log: log,
+      onHealed: function (total) {
+        if (!currentIntent) goldLedger.bump('healed', total);
+      },
+    });
+    if (auto.wrote) {
+      autoWrote = true;
+      rejectStreak = 0;
+    } else if (auto.rejected) {
+      rejectStreak++;
+    }
+    if (!aliveFn()) return autoWrote;
+  }
   var snap = await snapshot();
   if (!snap) {
     log.debug('game state not ready (OrderQueues unavailable), idle.');
-    return false;
+    return autoWrote;
   }
   var plan = planActions(snap, intent);
   for (var i = 0; i < plan.reasons.length; i++) log.debug('silent: %s', plan.reasons[i]);
   var first = await execActions(plan.actions);
   // 同拍串联修理→加速：加速层原本只能看「heal 之前」的在修态（实测因此白等 5.1s）
-  if (!first.healLanded || first.aborted) return first.sent;
+  if (!first.healLanded || first.aborted) return autoWrote || first.sent;
   // 跨服 1427 新开修的队列不在治疗前快照里、应答也不带队列：有真正发出的跨服开修才补读一次 1426。
   var opened = currentOpenedCsb || [];
   var crossRead = null;
   if (opened.length) {
     crossRead = await crossRepairAfterHeal();
-    if (!aliveFn()) return first.sent;
+    if (!aliveFn()) return autoWrote || first.sent;
   }
   var snap2 = speedSnapshotAfterHeal(snap, crossRead, opened);
-  if (!snap2) return first.sent;
+  if (!snap2) return autoWrote || first.sent;
   var speedActions = planActions(snap2, intent).actions.filter(function (a) {
     return a.kind.indexOf('heal-') !== 0;
   });
-  if (!speedActions.length) return first.sent;
+  if (!speedActions.length) return autoWrote || first.sent;
   log.debug(
     'post-heal speed pass: %d action(s), repairing %ds.',
     speedActions.length,
     snap2.repairing,
   );
   var second = await execActions(speedActions);
-  return first.sent || second.sent;
+  return autoWrote || first.sent || second.sent;
 }
 
 // ─────────────────────────── 导出（服务 API + 引擎纯判据，供 feat/战备坞/单测消费） ───────────────────────────
@@ -2007,6 +2080,9 @@ export {
   CMD_ORDER_QUEUE_SPEED_UP,
   CMD_SPEEDUP_CROSS_GOLD,
   CMD_ITEM_USE,
+  CMD_AUTO_DOWN_ALL_ARMY,
+  CMD_ARMY_BATCH_MERGE,
+  CMD_ARMY_WAREHOUSE_MERGE,
   CMD_AVA_ASK,
   CMD_AVA_CURE,
   CMD_AVA_SPEED,
@@ -2041,7 +2117,28 @@ export {
   repairIncludes,
   cellMode,
   cellSpeedMode,
+  AUTO_HEAL_KEY,
+  AUTO_HEAL_CODES,
+  AUTO_HEAL_MODE_TEXT,
+  defaultAutoHealMap,
+  normalizeAutoHealMap,
+  applyAutoHealCell,
+  autoHealMode,
+  autoHealArms,
+  autoHealSummary,
 } from './model/schema.js';
+export {
+  autoHealStatus,
+  autoHealRuntime,
+  autoHealBlockedLabel,
+  parseDownInfos,
+  selectMergeSpecIds,
+  runMergeForArm,
+  stepAutoHeal,
+  AUTO_HEAL_WAIT_MS,
+  AUTO_HEAL_POLL_MS,
+  AUTO_HEAL_SUPPRESS_MS,
+} from './auto-heal.js';
 export { classifyUnit, tierOf, unitClassKey } from './model/classify.js';
 export {
   baseWaitEntries,

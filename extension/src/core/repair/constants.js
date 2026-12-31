@@ -21,6 +21,17 @@ export const CMD_SPEEDUP_CROSS_GOLD = 1428;
 /** @type {number} RequestId.ITEM_USE，使用道具（医院加速道具走这一条） */
 export const CMD_ITEM_USE = 815;
 /**
+ * 一键治疗重伤（244 AUTO_DOWN_ALL_ARMY）：按军种全量治疗，请求仅 `{armyType}`（101 陆 / 201 海 / 301 空 / 0 全部）。
+ * 报文实证 dashcam store/rec/11981629951662 20261216/20261218 录制：必须走 sendPBV2，V1 send 会被当坏包断链；
+ * 应答 `downInfos:[{armyId:{_low,_high,_unsigned},down:1|0}]`（down=1 降一级 / down=0 原级恢复）。
+ * @type {number}
+ */
+export const CMD_AUTO_DOWN_ALL_ARMY = 244;
+/** @type {number} RequestId.ARMY_BATCH_MERGE，图上部队批量合兵（{armyIds} 单批 ≤50 偶数切片） */
+export const CMD_ARMY_BATCH_MERGE = 205;
+/** @type {number} RequestId.ARMY_WAREHOUSE_MERGE，驻兵仓同仓逐对合兵（{buildId,delId,targetId}） */
+export const CMD_ARMY_WAREHOUSE_MERGE = 218;
+/**
  * 无双（AVA 族）三件套协议号（RequestId 实证；按模式整表切换，源码 StartAllQueue/_realUseCure 同款映射）。
  * @type {number} RequestId.AVA_ASK_HOSPITAL_DATA（普通无双·NewCAB 权威读，请求体恒 null）
  */

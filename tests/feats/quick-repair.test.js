@@ -142,11 +142,12 @@ test('classifyUnit：军种按 Data.type 101/201/301；类型按 thor_group/glor
 });
 
 // ─────────────────────────── 配置 schema（v5）───────────────────────────
-test('defaultConfig：基地/无双默认修三军种普通兵 mode=1、抢修车间全 0、日上限 0（不限）', () => {
+test('defaultConfig：基地/无双默认修三军种普通兵 mode=1、抢修车间全 0、自动治疗全 0、日上限 0（不限）', () => {
   assert.deepEqual(defaultConfig(), {
     repairBase: { 1: 1, 2: 0, 3: 1, 4: 0, 5: 1, 6: 0 },
     repairCsb: { 2: 0, 4: 0, 6: 0 },
     repairAva: { 1: 1, 2: 0, 3: 1, 4: 0, 5: 1, 6: 0 },
+    autoHealMatrix: { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0 },
     goldDailyCap: 0,
     pollIntervalSec: 60,
   });

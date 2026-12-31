@@ -31,6 +31,44 @@ export default [
     ],
   },
   {
+    cmd: 205,
+    dir: null,
+    note: '同规格批量合兵 {armyIds}（单批 ≤50，服务器两两配对，无目标字段）',
+    src: '',
+    fields: '',
+    usages: [
+      {
+        name: 'CMD_ARMY_BATCH_MERGE',
+        feat: 'repair/constants',
+        file: 'core/repair/constants.js',
+      },
+      {
+        name: 'CMD_ARMY_BATCH_MERGE',
+        feat: 'war-dock',
+        file: 'feats/battle/war-dock/constants.js',
+      },
+    ],
+  },
+  {
+    cmd: 218,
+    dir: 'C2S',
+    note: '仓库内同规格逐对合兵（WarehouseId 下 delId 被消耗、targetId 升阶保留；资格 CanBattle=State0 且 March0，与仓库内外无关）。批量版另有 219 按仓库 / 224 按兵种全合',
+    src: '逆向源码 WareHouseNPanelCell.onFMessage_MVC_WareHouseCell_Move → SUBPACK_WARE_HOUSE{name:"ARMY_WAREHOUSE_MERGE",args:[WarehouseId,Id,targetId]}；WareHouseController.ARMY_WAREHOUSE_MERGE',
+    fields: 'req {buildId,delId,targetId} → resp {res:"suc",armyId,targetId}',
+    usages: [
+      {
+        name: 'CMD_ARMY_WAREHOUSE_MERGE',
+        feat: 'repair/constants',
+        file: 'core/repair/constants.js',
+      },
+      {
+        name: 'CMD_ARMY_WAREHOUSE_MERGE',
+        feat: 'war-dock',
+        file: 'feats/battle/war-dock/constants.js',
+      },
+    ],
+  },
+  {
     cmd: 220,
     dir: 'C2S',
     note: '本地批量修理（服务器自动优先扣免费额度）',
@@ -41,6 +79,26 @@ export default [
         name: 'CMD_ARMY_HEAL_LIST',
         feat: 'repair/constants',
         file: 'core/repair/constants.js',
+      },
+    ],
+  },
+  {
+    cmd: 244,
+    dir: 'C2S',
+    note: '一键治疗重伤（降级合成）：按军种全量，把该军种全部 State=1 重伤各降 1 级；无 ids/数量参数，客户端弹窗计数也只用于提示。必须走 sendPBV2，V1 send 会被服务器当坏包断链（dashcam 20261213）',
+    src: '逆向源码 HospitalComponentNew.onClickDownBtn → NET.sendPBV2(NRequestIdV2.AUTO_DOWN_ALL_ARMY,{armyType})；可用闸 updateOneClickDownActive（DataConfig 45001004/45001005 等级与区服白名单 + FunctionOn(quick_downgrade_synthesis)）；回执字段对照 dashcam 20261207',
+    fields:
+      'req {armyType}（101/201/301，0=全部）→ resp {downInfos:[…]}（降级明细；HospitalComponentNew 忽略，世界地图回调只判 header.s）',
+    usages: [
+      {
+        name: 'CMD_AUTO_DOWN_ALL_ARMY',
+        feat: 'repair/constants',
+        file: 'core/repair/constants.js',
+      },
+      {
+        name: 'CMD_AUTO_DOWN_ALL_ARMY',
+        feat: 'war-dock',
+        file: 'feats/battle/war-dock/constants.js',
       },
     ],
   },

@@ -1,7 +1,7 @@
 # feat · 快速修理（`quickRepair`）
 
-> 代码：引擎 [`src/core/repair/`](../src/core/repair/)（index.js 快照/决策/发包/去重；`model/` 纯判据 classify·schema·entries·gates·kinds；`venues/` 三场地适配器 base·csb·ava·shared）· feat [`src/feats/battle/quick-repair/index.js`](../src/feats/battle/quick-repair/index.js)（面板 descriptor + 自动循环；引擎与 feat 启用态解耦，战备坞经 `core/repair-capability` 按需读取/执行）· 面板：战斗设置 → **快速修理** · 形态：`createCycle` 电平调和 + push 即时唤醒（与 `armory-material` / `potion-craft` 同族「只读+发包」日常 feat）。
-> 报文实证：印石日常真人实录·清批场（普通医院·真人一笔 `amount=9` 清空 15 条在修）· 印石日常真人实录·逐枚场（逐笔 1 枚 ×34，10120 队列 endTime 差分坐实时间池）· 印石日常真人实录·跨服场（`510000 amount=43 param:"1|0"`）· 普通无双真人实录（无双战场）。
+> 代码：引擎 [`src/core/repair/`](../src/core/repair/)（index.js 快照/决策/发包/去重；`auto-heal.js` 自动治疗 244→205/218 执行；`model/` 纯判据 classify·schema·entries·gates·kinds；`venues/` 三场地适配器 base·csb·ava·shared）· feat [`src/feats/battle/quick-repair/index.js`](../src/feats/battle/quick-repair/index.js)（面板 descriptor + 自动循环；引擎与 feat 启用态解耦，战备坞经 `core/repair-capability` 按需读取/执行）· 面板：战斗设置 → **快速修理** · 形态：`createCycle` 电平调和 + push 即时唤醒（与 `armory-material` / `potion-craft` 同族「只读+发包」日常 feat）。
+> 报文实证：印石日常真人实录·清批场（普通医院·真人一笔 `amount=9` 清空 15 条在修）· 一键治疗真人实录（UID `11981629951662`：244 `{armyType}` 降级 / 205 图上合兵 / 218 仓库合兵）· 印石日常真人实录·逐枚场（逐笔 1 枚 ×34，10120 队列 endTime 差分坐实时间池）· 印石日常真人实录·跨服场（`510000 amount=43 param:"1|0"`）· 普通无双真人实录（无双战场）。
 
 ---
 
@@ -13,13 +13,15 @@
 - **战场抢修车间**（跨服天梯赛战场医院）：只收雷神；赛事项圈内才可读，关闸前 10 分钟优先加速本场地，避免未修完随关闸损毁。
 - **无双修理厂**（NewCAB/AVA、TM、大师赛、传奇小队）：**修理免费**（不耗材料），只按勾选集合排队；加速按模式倍率估价。
 
+**自动治疗（先降级再合兵）**：把打不起的伤兵降一级直接治好（244），可选再按规格合兵（205 图上 / 218 仓库）。面板顶部「自动治疗」矩阵按 军种 × 普通/雷神 选策略：普通行 **不治疗 / 只降级 / 降级合成**，雷神行只有 **不治疗 / 只降级**（雷神不可合兵）。244 请求只带 `armyType`，服务端把该军种全部 State=1 伤兵一起降级，故同军种两行降级联动（见 §2）。默认全「不治疗」。
+
 每个场地一组配置：**修理矩阵**——军种 × 类型每格一个下拉，选项 **不维修 / 普通维修 / 道具维修 / 钻石维修**（维修与加速合一，不再分设独立加速下拉）。档位语义：`0` 不维修、`1` 普通维修（不加速）、`2` 道具维修、`3` 钻石维修。默认普通兵三格「普通维修」、其余「不维修」。基地与无双为 6 格（陆/海/空 × 普通/雷神），抢修车间只收雷神（3 格）。所有场地钻石维修共享一个 **钻石日上限**（跨场地累计，服务器日界归零；0/空 = 不限）。
 
 **怎么开**：
 
 1. 打开扩展面板 → 左 TAB「**战斗设置**」→ 右卡片「**快速修理**」。
 2. 先拨卡片顶部的**总启用开关**（`enabled`，默认关）。
-3. 在「基地修理厂 / 战场抢修车间 / 无双修理厂」三段里逐格选维修档位；在「加速预算」段可选填钻石日上限。
+3. 展开「自动治疗」段按军种选降级策略（可留全「不治疗」）；在「基地修理厂 / 战场抢修车间 / 无双修理厂」三段里逐格选维修档位；在「加速预算」段可选填钻石日上限。
 4. 保存即生效；feat 靠 push 即时唤醒 + 兜底轮询自愈，无需手动触发。
 
 **建议灰度路径**：先只开基地+无双的普通兵「普通维修」（默认已是此形态、不加速），确认日志 `sent` 正常；要修雷神/战场再逐格升到对应档；加速先试「道具维修」（时间池折算、按需烧），最后再开「钻石维修」并设日上限。
@@ -31,7 +33,13 @@
 | `repairBase` 修理矩阵     | 每格下拉（陆/海/空 × 普通/雷神 6 格） | 普通兵三格「普通维修」 | 基地：每格 不维修/普通维修/道具维修/钻石维修；选中档一笔 220 全发，普通兵先吃免费额度、超出扣料 |
 | `repairCsb` 修理矩阵      | 每格下拉（仅雷神 3 格）               | 全「不维修」           | 抢修车间：只收雷神，赛事窗口内一笔 1427；加速为全量协议（1428/815），取各格最高档               |
 | `repairAva` 修理矩阵      | 每格下拉（6 格）                      | 普通兵三格「普通维修」 | 无双：修理免费，逐格档位决定排队 + 加速（6311/6312 族，钻石按模式倍率）                         |
+| `autoHealMatrix` 自动治疗 | 每格下拉（6 格，行选项不同）          | 全「不治疗」           | 普通行 不治疗/只降级/降级合成，雷神行 不治疗/只降级；同军种两行联动，选中即生效                 |
 | `goldDailyCap` 钻石日上限 | 数字（0=不限）                        | 0                      | 全场地钻石维修共享的当日花销上限，按服务器日界归零                                              |
+| `autoHealStatus` 状态栏   | 只读文本（`status` 行）               | —                      | 自动治疗运行态：已停用/未开启/未开放：原因/降级中/合成中/空闲·上次降级 N                        |
+| `todayRepair` 状态栏      | 只读文本                              | —                      | 今日修复数量（开修队列 ∪ 加速完成队列去重，服务器日界归零；未读回显 `—`）                       |
+| `todayHealed` 状态栏      | 只读文本                              | —                      | 今日治疗数量（244 `downInfos` 总数 = 降级 + 原级恢复）                                          |
+| `todayItems` 状态栏       | 只读文本                              | —                      | 今日道具消耗（医院加速道具 815 枚数累计）                                                       |
+| `goldUsedToday` 状态栏    | 只读文本                              | —                      | 今日钻石消耗（`已用 x/y`，未设上限 `已用 x`）                                                   |
 
 > 类型码：1 陆普通 · 2 陆雷神 · 3 海普通 · 4 海雷神 · 5 空普通 · 6 空雷神（`army.Data.type` 101/201/301 × `thor_group`/`glorious_science_group` 判定；雷神与超级雷神不会同时存在，已合并为单一「雷神」类型）。
 > 节奏：治疗与加速在**同一拍内串联**——治疗落地后就地重读在修态补跑加速决策，不再等下一拍（见 §4）。
@@ -75,6 +83,19 @@
 - **钻石估价**（源码 `SpeedCDPanel.getAvaCureGoldByTime`，game-script.js）：`t=GetCDGold(剩余秒, o=true, a=false, i=true)`（医院价目线性口径、不封顶）⇒ `max(floor(t×cfg(模式倍率)),1)`，倍率键 NewCAB `1663543` / TM `1663622` / Master `168036` / Legend `1670027`。`GetCDGold` 本体在 `SpeedCDPanel` 所在 bundle 是空桩，**真身在 game-subpack2.js**（`e.default.GetCDGold = e.getCDGold` 别名 → `getCDGold(t,o,a,i)`）：取 DATACONFIG **5031** 医院三系数 `A|B|C`（`o=true`），无双 `i=true` 走线性 `ceil(剩余分钟 × C)`。未建模 Legend buff 折扣项（源码 `t=max(t-floor(t*a),1)`，依赖 `UserData.Buff`），估价偏保守。道具枚数 `num=min(ceil(剩余秒/para1), 持有量, use_max||cfg(18002))`，道具专行 ITEM 表 `15100046`。
   - 对账实证（dashcam `…20261205T131739…` 真人 6 笔 6312 `useGold:1`）：真实扣费 ≈ **0.4 钻/单位**（线性于 Σ剩余秒），旧版以 `getProfessionCDGold(61017)` 代估 ≈ **100×** 偏高，致「钻石日上限 2000」被虚高估价提前熔断、雷神钻石加速静默；现按 5031·C×1663543 同源。
 
+**自动治疗协议族（244 / 205 / 218）**：与修理线不同，三者**必须走 `sendPBV2`**（`netApi.sendGuarded(cmd, body, {protocol:'sendPBV2'})`）——V1 `send` 通道发 244 会被服务器当坏包直接断链（真人实录 `dashcam-rec-20261216T024938-march-info+push-tileinfo.ndjson` / `…20261218T000000-11981629951662-1797451255490.part.ndjson` 取证）。
+
+| cmd | 名称                   | req                                      | resp 关键载荷                                             | 本 feat                                                                   |
+| --- | ---------------------- | ---------------------------------------- | --------------------------------------------------------- | ------------------------------------------------------------------------- |
+| 244 | `AUTO_DOWN_ALL_ARMY`   | `{armyType}`（101 陆 / 201 海 / 301 空） | `{downInfos:[{armyId:{_low,_high,_unsigned},down:1\|0}]}` | **一键治疗**：`down=1` 降一级、`down=0` 原级恢复；同军种全量 State=1 伤兵 |
+| 205 | `ARMY_BATCH_MERGE`     | `{armyIds:[图上实例 id…]}`               | `{res:'suc',armyId,targetIds,src_size}`                   | **图上合兵**：偶数切片单批 ≤50，`res!=='suc'` 视为未落地                  |
+| 218 | `ARMY_WAREHOUSE_MERGE` | `{buildId,delId,targetId}`（均 String）  | `{res:'suc',targetId,armyId}`                             | **仓库合兵**：逐对发、必须同仓（跨仓拒 `army_123568`）                    |
+
+- 244 的 `downInfos` **不区分普通/雷神**，只按军种回执；`parseDownInfos` 统计 `{total,down,restored}`，`total` 即状态栏「今日治疗数量」的累加源。
+- 205 回执 `targetIds` 是本次真正合成目标；对数 = `targetIds.length>0 ? min(pairsSent,targetIds.length) : pairsSent`（缺字段时按 sent 回退）。
+- 218 成功后调 `army.applyMergeUpgrade(targetId,armyId)` 把仓库实例规格就地升一级（唯一写回口）；缺 `armyId` 只 warn 短回执、不写回。
+- 合兵资格：源规格**未满级**（`level>0 && level<maxLevel`）、**非雷神**（`tier!=='thor'`）、`CanBattle`（`state===0 && march===0`）；`army.mergePools(ids)` 按账本键 `armyId#实例id` 分池，图上实例优先 205、仓库实例 218。「只降级」档不发 205/218。
+
 源码锚点：`RequestId`（协议号）、`WareHouseControllerNew.getQuickRepairTipsType`（择时判据）、`HospitalComponentNew.StartAllQueue·EndAllQueue`（写动作形态）、`UserData.getOrderQueuesByType·getArmyByArmyUuid`（现场态读）、`SpeedCDPanel.hospitalUseItemSpeed`（815 param 编码）、`SpeedCDPanel.getAvaCureGoldByTime`（game-script.js）+ `GameTimeTools.getCDGold`（game-subpack2.js，别名 `GetCDGold`，价目 DATACONFIG 5031/5030）（钻石估价真身）、`AVAHospitalComponent`（无双三件套）、`WareHouseControllerNew.isBattleFieldHospitalValid`（1426 门控）、`GameDefine.ArmyType`/`ItemType.HospitalSpeedItem`。
 
 ---
@@ -86,6 +107,8 @@
 - **本地待修队列**：直读 `UserData.OrderQueues`，过滤 `type===1(ORDER_TYPE_HEAL) && orderId!=="0"`：`state===0` 待修、`state===1` 修理中；`id` 即发包用的队列（槽）id。**去重令牌 = `id#orderId#endTime`**：① 槽 id 会被复用到不同伤兵（orderId 变），故含 orderId；② 同一部队（orderId 不变）会被反复打伤，每次受伤事件 `endTime` 变、而陈旧幻影（服务器已清、客户端未同步）`endTime` 不变，故含 endTime 以区分「需立修的再次受伤」与「须抑制的陈旧幻影」。
 - **单位分类（军种 × 类型）**：军种 = `army.Data.type`（`GameDefine.ArmyType` 101 陆 / 201 海 / 301 空）；类型 = 普通（`thor_group===0 && glorious_science_group<=0`）/ 雷神（`thor_group>0` 或 `glorious_science_group>0`，包含原普通雷神与超级雷神，两者不会同时存在）。分类纯函数在 `model/classify.js`（`classifyUnit`/`tierOf`），不依赖 `FlameController` 单例；部队对象取不到时按 fallback 归并——本地/无双缺省「陆·普通」（不漏修普通兵），抢修车间缺省「雷神」（该场地只收雷神）。配置表对拍（解码 `config_optim2` 1.5.11775 / 1.5.12631）：`army_type_hospital===2 ⇔ thor_group>0`，177 行零违例（84xxxx 雷神 45 行 / 90xxxx 超雷神 132 行）；该列只是「雷神系」二值标签，医院代码不区分普通/超雷神（`FlameController.isFlameArmyById` 即 `thor_group>0`），故 `thor_group` 判据与游戏同源。
 - **面板修理矩阵 → 每格 mode**：`code = 1..6`，按 军种×类型 顺序（见 §0）；配置值 `{code: mode}`（mode 0~3）。`normalize` 把每格 mode 过滤到场地可选集（抢修车间仅 2/4/6）、钳制 0~3。决策侧 `repairIncludes(cfg, venue, arm, tier)` 判 mode>0、`cellSpeedMode(cfg, venue, arm, tier)` 从 mode 派生加速档（2→item、3→gold、余→none）。
+- **自动治疗开放闸**（`gameData.quickDowngradeGate()`，core/acl/game-data.js）：① 账号 `Level >= DATACONFIG 45001004`（默认 80）；② `serverTransferRange` 命中 `45001005` 白名单；③ `FunctionOn('quick_downgrade_synthesis')`。任一不满足即整层静默，状态栏给原因（账号数据未就绪 / 等级未达一键治疗门槛 / 当前区服未开放一键治疗 / 一键治疗开关未开启）。**205/218 合兵不受此闸限制**（只由策略档决定）。
+- **自动治疗矩阵合法态**：244 只带军种，故同军种两行只能取 `(0,0)` / `(1,1)` / `(2,1)`（普通格 mode 即该军种策略，雷神格恒随普通格 >0 而 1）。`applyAutoHealCell` 的联动规则：普通行选 0/1/2 → 雷神同步 0/1；雷神行选 1 → 普通为 0 时同步 1（普通已 2 保持降级合成）；雷神行选 0 且普通 >0 属非法，恢复原值（矩阵刷新回合法档）。`normalizeAutoHealMap` 对存档做同一合法化（普通 0 + 雷神 >0 → 合法化为 (1,1)）。
 - **钻石估价（本地/跨服）**：源码 `GetCDGold(剩余秒, o=true)` ⇒ DATACONFIG **5031** 医院三系数 `A|B|C` 阶梯价（`<60min→p·A`、`<24h→60A+(p−60)B`、超出 `60A+1380B+(p−1440)C`）、封顶 1000、`max(1,·)`（实现在 `core/repair-math.js` 的 `hospitalGoldCost`）。旧版误用职业口径 `getProfessionCDGold(61017)` 线性代估，已改为医院 5031 同源。
 - **815 param 编码**（源码 `SpeedCDPanel.hospitalUseItemSpeed` + 真人成功样本 `{itemid:510002,amount:9,param:null} s=0` 实证）：**本地全量 `param=null`**（`"0|0"` 会被服务器拒 `s=3/item_124017`）、本地单条=队列 `id`；跨服全量 `"1|0"`（或 `"1,"+armyType`）、跨服单条 `"1|"+queueId`。
 - **战场抢修车间（1426）门控**（源码权威判据 `WareHouseControllerNew.isBattleFieldHospitalValid`）：`FunctionOn(cross_server_battle_hospital)` 且任一来源（`currentWorldMapCrossServerModel`/CQ25/CQ26 stormData）的 `HospitalEndTime - ServerTime > 0`；feat 优先 `game.get('WareHouseControllerNew')` 直调该方法，降级 `gameData.functionOnValue` 三态；两者都取不到 ⇒ 照旧轮询（宁多读不漏修）。无双模式在场时 1426 整体让位 6310 族。
@@ -99,7 +122,7 @@
 
 ## 3. 决策分层（`planOnce`）
 
-按场地逐层，条件不过即静默（日志带 `reason` 字段定位静默期）。决策拆为纯函数：`model/entries.js` 把三个场地的原始队列投影成「带军种/类型的条目」（`baseWait/baseRepair/csbWait/csbRepair/avaWait/avaRepair`），`venues/base.js·csb.js·ava.js` 各自产动作，`planActions` 只做编排 + 共享预算（`venues/shared.js` 的 `makeBudget`：钻石余额、普通医院道具池、无双道具池）。
+**首层恒为自动治疗**：`planOnce` 先调 `stepAutoHeal`（校验闸门 → 逐军种 244 → 等伤兵离队 → 可选 205/218 合兵），其写动作计入本拍 `wrote`（写成功即补一拍取确认读）；降级后的伤兵规格已变，不再进入维修矩阵分流的「普通/雷神」判定。随后才按场地逐层，条件不过即静默（日志带 `reason` 字段定位静默期）。决策拆为纯函数：`model/entries.js` 把三个场地的原始队列投影成「带军种/类型的条目」（`baseWait/baseRepair/csbWait/csbRepair/avaWait/avaRepair`），`venues/base.js·csb.js·ava.js` 各自产动作，`planActions` 只做编排 + 共享预算（`venues/shared.js` 的 `makeBudget`：钻石余额、普通医院道具池、无双道具池）。
 
 1. **基地修理厂（`planBase`）**：修理 = `baseWait` 条目按 `repairBase` 过滤后**一笔 220 全发**（服务器内部先扣免费额度、超出扣材料；不再按材料持有量预算、也不拆免费/资源两批——两批拆分存在「第一批修好 → 回灌遗忘 → 陈旧 push 推回 → 第二批重开修理」的幻影重烧窗口）。整批被服务器以「资源不足」拒绝时，按自报 Have/Need（批内成本均一）或 `repair_cost` 保守预算裁剪可负担前缀补发一笔（修正二十一）；只在被拒后触发，首包仍全发。
    加速 = `baseRepair`（state1）所有在修队列；方式按每格 mode 取 `cellSpeedMode(cfg, 'base', arm, tier)`（普通/雷神 × 三军种共 6 档合一）：
@@ -118,6 +141,7 @@
 
 - **节拍（去勤扫）**：`snapshot → planOnce` 每拍跑一次。`nextDelayMs` 无论忙闲一律返回慢心跳 `max(IDLE_TICK_MS, pollIntervalSec*1000)`（内置下限 60s），连续被拒达 `REJECT_STREAK_LIMIT`（3）次时×2 退避；快照形参保留但不参与判定（免为「有没有活」多花一发读）。即时性完全交给 push 边沿，丢推最坏等一个慢心跳兜底。
 - **push 边沿唤醒**：`ctx.on.push(10120/13006, kick)` 即时 `cycle.kick()`；无双四模式队列变化 push 全订（21203 NewCAB / 21211 TM / 21465 Master / 21562 Legend，均 ResponseId 实证；只当唤醒提示、非本场模式的号不会到达，多订无副作用）；退订由 reactor 统一登记。**任一写动作成功后同样 `kick()`**，尽早拿到「确认读」缩小在途窗（与竞品 B 事件驱动同构）。因 `createCycle` 单飞：在飞期间的 `kick` 只置 `pending`，故 `cycleRun` 尾部必须读 `cycle.pending` 进「立即补一拍」（与全仓 22 个 feat 同模），否则写后 kick / 战场高频 push 会被吞、退化为只能等慢心跳。
+- **自动治疗（244 → 205/218）**：`stepAutoHeal` 串行执行——① `quickDowngradeGate()` 失败即整层 `blocked`（状态栏原因、不发包）；② 逐启用军种检查 `army.injuredByType(type)>0` 且距上次成功发 244 超过 `AUTO_HEAL_SUPPRESS_MS`（15s）→ `setPhase('down')` 发 244（PBV2）；③ 逐 400ms 轮询 `injuredByType` 下降，最多等 `AUTO_HEAL_WAIT_MS`（8s）确认伤兵已离队（检查 `alive`/`signal` 随时中辍）；④ 策略为「降级合成」时 `setPhase('merge')` 对该军种普通可合兵规格跑 205/218（批间隔 `AUTO_HEAL_MERGE_GAP_MS`=150ms、单批 ≤50 偶数切、`AUTO_HEAL_BATCH_MAX`）。同军种 15s 抑制是**本地时钟**（244 无 per-queue 令牌可对齐，服务端会重发同一批降级）；它不参与维修线的 pending 令牌表。244 被业务拒绝时记 `rejected` 但继续尝试其余军种；`alive=false` 立即 `aborted`。
 - **修理与加速同拍串联**（`planOnce` 二次决策，真机灰度修正十四②）：本拍快照在治前读，`snap.repairing` 不含刚开修的队列 → 旧实现会整拍静默等 `nothing under repair`。现改为：`execActions` 逐条发本拍动作并回报是否「治疗层落地」（`HEAL_LANES`：`heal-local`/`heal-cross`，不含无双 cure）；落地后用 `speedSnapshotAfterHeal(snap)` **纯本地**重读 `healQueues()` + 在修秒和（零网络；本地 220 成功已 `syncLocalQueues` 回灌 `OrderQueues`，故即时可见在修态），再跑一次 `planActions` 但只保留加速类动作（kind 非 `heal-*`）。拍内逐条发包仍隔 `INTER_SEND_MS`（1s）、`ctx.alive()=false` 即时中辍。跨服在修秒和沿用本拍 1426 读数（战场队列只能等下拍权威读）。
 - **在途令牌去重（无 TTL，`markPending`/`isPending`）**：所有抑制墙钟全废，改为「在途令牌 pending，仅由权威读确认清除」。去重键 = `动作名|去重令牌`（`sentFp` 表，值恒 `Infinity` 永不到期）：
   - **逐令牌动作**（heal-local/heal-cross/heal-ava/heal-ava-thor/speed-gold-ava/speed-gold-ava-thor/speed-item-ava/speed-item-ava-thor）：`execAction` 成功后 `markPending(fp, 实发令牌)`；入口对 `dedup` 逐令牌 `isPending` 过滤，只发未在途子集，全部在途则整动作 `skipped`。本地治疗令牌沿用 `id#orderId#endTime`、跨服沿用 `id#army#et`、无双沿用 plain `id`。**例外：`speed-item-ava` 标 `atomic`**（道具 `num` 按全集 Σleft 池级折算、不可拆子集）——任一令牌在途即整域 skip，避免按全集 num 只加速部分队列而超烧非幂等道具（钻石 `useGold` 逐队列计费、仍可拆子集）。
@@ -135,6 +159,7 @@
 
 - reactor 托管：`places:['base','world']`、`kinds:['homeland','wushuang','kvk','sphere','adp_war']`、`offInCombat:false`（战斗设置类，战斗模式下照常修）；秘境（pab）由 world 门控隔离不放行。`pause` 后 `ctx.alive()=false`，cycle 与在飞 await 自然停摆。
 - `symbols:['dataCenter','gameTools','tableManager']`；install 期取符号，缺任一即 `warn` 返回 false 并降级。UserData **现读不缓存**（切图/进战场会整体替换）。
+- **自动治疗只在自动循环拍内触发**：`stepAutoHeal` 由 `planOnce` 调用，`pause` 后 `ctx.alive()=false`，8s 等待轮询与后续合兵均即时中辍；停用快速修理（`enabled=false`）后状态栏首行显「已停用」，矩阵配置仍保留、但不再执行。战备坞经 `core/repair-capability` 按需补员只跑维修/加速，不触发 244/205/218。
 - **红线**：全程只读游戏数据 + 直发协议，绝不调用 `StartAllQueue`/`UpdateOrderQueue`/`OpenUI`/`Delete` 等改写本地态或弹 UI 的原生方法。**quickRepair 的唯一例外**（经用户批准）：治疗/加速成功后借用游戏自带 `UserData.UpdateOrderQueues(respQueues)`（与源码/竞品 B 应答回调完全同款）把服务器已下发的权威队列就地回灌——只覆盖、不自造增删、不弹 UI，专用于消除 direct-send 不回写产生的陈旧幻影（见 §4 修正六）。
 
 ---
@@ -146,6 +171,7 @@
 - `info` = 生命周期 + 可预期业务拒绝（无伤兵/额度耗尽/材料不足/在途），带 `code` + `rejectText(ret)` + `l10n.getNetMsgText` 译文（如 `resource_123001,…` → `译: ResourceNotEnough Have 3551280.0 ,Need 9297946.0`）；
 - `warn` = 真异常（`CODE_NOT_SENT` / 应答畸形 / install 缺符号）；
 - `debug` = 每拍决策细节与 `reason`。
+- 自动治疗固定带 `auto-heal ` 前缀：`auto-heal blocked. reason=%s`（闸门未开放，info）、`auto-heal down sent` / `auto-heal down landed` / `auto-heal down rejected`（244 发包/落地/被拒）、`auto-heal merge done`（205/218 完成）；218 缺 `armyId`、205 `res!=='suc'`、`applyMergeUpgrade` 失败走 warn。
 
 ---
 
@@ -154,13 +180,23 @@
 - **单测**：
   - [`tests/feats/quick-repair-model.test.js`](../../tests/feats/quick-repair-model.test.js)：纯模型（`classify`/`cost`/`quota`/`gates`）——单位三档分类、钻石/道具估价、1785 额度投影、抢修车间窗口判定与关闸前阈值。
   - [`tests/feats/quick-repair.test.js`](../../tests/feats/quick-repair.test.js)：桩化浏览器全局后动态 import，断言 `normalize/defaultConfig/migrateConfig`（v1→v3、v2→v3、v3 不动）、类型码/场地选集、`entries` 队列投影、`planBase/planCsb/planAva` 三场地决策（220/1427/6311 不串道、全量与逐队列、预算共享、`atomic`）、`planActions` 编排（关闸前优先、同拍预算共享）、在途令牌/confirm 放行、`itemSpeedParam`/`takeItem`/`speedItemNum`/`nextDelayMs`。
-  - 命令：`node --test tests/feats/quick-repair.test.js tests/feats/quick-repair-model.test.js`（仓内 `npm test` 全量覆盖）。
+  - [`tests/feats/quick-repair-auto-heal.test.js`](../../tests/feats/quick-repair-auto-heal.test.js)：自动治疗全链路桩测——schema v6 默认/归一/联动/摘要/迁移、descriptor 状态栏五项名称与顺序、四段折叠摘要、`applyAutoHealCell` 联动、状态栏 getter（已停用/未开启/空闲/未读回 `—`/`已用 x/y` 与 clamp）、`parseDownInfos`、`selectMergeSpecIds`、`runMergeForArm`（205 偶数 ≤50 分批与回执对数、218 同仓逐对与 `applyMergeUpgrade` 回写、`res!=='suc'` 停发）、`stepAutoHeal`（闸门拒绝不发包、无伤兵不发、alive=false 中止、只降级 244 PBV2 形态与统计、降级合成 244→205 与 15s 抑制、244 被拒 `rejected` 标记）。
+  - [`tests/core/ui/field-types.test.js`](../../tests/core/ui/field-types.test.js)：`matrixselect` 按行选项（`rowOptions` 缺行回退 `cellOptions`）、change 先写值再调 `onCellChange`→`refresh`→`commit`、全选/清空写全码且不触发钩子。
+  - 命令：`node --test tests/feats/quick-repair.test.js tests/feats/quick-repair-auto-heal.test.js tests/feats/quick-repair-model.test.js`（仓内 `npm test` 全量覆盖）。
 - **对拍**：[`scripts/verify-manifests/quick-repair.mjs`](../../scripts/verify-manifests/quick-repair.mjs)（CMD_/PUSH_ 协议字典直 import feat 的 `constants.js` 共用同一份——B6 就近收编后纯常量模块可直 import，cs-hunt 同款；调参 `ORDER_TYPE_HEAL`/`INTER_SEND_MS`/`IDLE_TICK_MS` 留 index.js，仍从源码文本正则抽取（`featNum`/`featNumExpr`），抽不到即抛）→ `npm run verify:quick-repair`。HARD 维度：D1 载荷键集形态、D2 通道恒 `req:send`、D3 修理目标来源闸（反向防误发）、D7 无双载荷形态、D8 无双 ids 来源闸、**D10 815 医院加速道具形态**（键集 `{amount,itemid,param}`、`amount` 为正整数枚数、param 不得取 feat 源码记载的必拒形态 `"0|0"`）；SOFT/观察：D4 免费额度守恒、D5 前向完备、D6 应答配对、D9 无双队列态、**D11 815 枚数-持有守恒与批量度**（同 itemid 相邻笔用应答回读的剩余持有算降幅，并报 amount 区间/多枚同发笔数/最长「单枚连发」簇）、**D12 治疗→加速同周期节奏**（治疗后首笔同域加速间隔分布，≤`INTER_SEND_MS` 计拍内、≤`IDLE_TICK_MS` 计 push 边沿/心跳内（修正十八去勤扫后无 `ACTIVE_TICK_MS` 档））。医院加速道具样本靠「param 形态 + 应答 `{amount,itemId}` 回读签名（子集判定）」鉴定，不钉 itemid/para1 字面（避免与 feat 分叉）；已知局限：无 `param` 键的 815（全库 21 笔，如 `1700039/600001/5101101`）应答键集也是 `{amount,itemId}`，与「医院侧 param 漏发」不可区分，故该回归由单测而非对拍拦截。已实跑：清批场（真人 amount=9）/ 逐枚场（逐笔 1 枚 ×34）/ 跨服场（amount=43）/ 旧引擎逐枚场均 EXIT=0；负样本场（旧版 `param:"0|0"` ×5）能把 D10 扫红。
 
 ---
 
 ## 8. 变更记录
 
+- **2026-12-31 v6 自动治疗（降级 / 降级合成）+ 状态栏汇总 + 四段折叠**（用户需求：参考 UID `11981629951662` 多次降级实录，把「打不起的伤兵降级治好再合兵」做成面板选项）：
+  - 面板：顶部状态栏 5 行（自动治疗运行态 / 今日修复数量 / 今日治疗数量 / 今日道具消耗 / 今日钻石消耗），其后「自动治疗」「基地修理厂」「战场抢修车间」「无双修理厂」四段改成标题栏折叠（`secCollapsible`，默认收起，右侧摘要「陆=只降级 / 海=降级合成」「启用 n/m」），「加速预算」段保持常显。自动治疗矩阵 = 6 格 `matrixselect`：普通行「不治疗 / 只降级 / 降级合成」、雷神行「不治疗 / 只降级」，选中即保存生效、不弹二次确认。
+  - 校验/联动：新增 `autoHealMatrix` 配置（`AUTO_HEAL_KEY`），`normalizeAutoHealMap` 把任意输入收敛到合法态 `(0,0)/(1,1)/(2,1)`，`applyAutoHealCell` 实现同军种两行联动（244 只带军种，无法只挑普通或雷神）。
+  - 引擎：新增 `core/repair/auto-heal.js`——`stepAutoHeal`（闸门 → 逐军种 244（PBV2）→ 8s/400ms 轮询等伤兵离队 → 策略 2 时跑 205/218 合兵 → runtime 相位与上次结果供状态栏）、`parseDownInfos`、`selectMergeSpecIds`、`runMergeForArm`。244 成功后 15s 抑制同军种重发；205 图上实例偶数切片单批 ≤50、`res==='suc'` 才算落地；218 仓库实例同仓逐对、成功 `army.applyMergeUpgrade` 回写。自动治疗由 `planOnce` 首层调用，写成功计入本拍 `wrote`。
+  - 日账：`goldLedger`（`core/daily-stats.js`，服务器日界归零）新增 `repaired` / `healed` / `items` 三个计数键——修复数量按拍清点开修队列 ∪ 加速完成队列（去重）、治疗数量取 244 `downInfos` 总数（降级 + 原级恢复）、道具消耗按 815 `amount/num` 累计且只计非意图拍；`goldSpent` 沿用 `execAction` 成功时累加。三个数量键未读回前状态栏显 `—`（不谎报 0）。
+  - 字段类型：`matrixselect` 支持 `rowOptions`（按行覆盖选项、缺行回退 `cellOptions`）与 `onCellChange(map, code, mode)` 联动钩子（写值 → 钩子 → `refresh()` → `commit()`）；无 `rowOptions` 时输出与旧版逐字节一致（维修矩阵快照零 diff）。
+  - 存档：`version: 6`；`migrateConfig` 新增 v5→v6（仅归一 `autoHealMatrix`，旧存档默认全 0、维修行为不变）。
+  - 验证：`node --test tests/feats/quick-repair.test.js tests/feats/quick-repair-auto-heal.test.js` 91/91、`tests/core/ui/field-types.test.js` 202/202；全量 build / lint / arch / test / ui-snapshot / ui-audit（320/360 0 FAIL）见提交说明；预览 mockup 同步为正式五项状态栏与 `rowOptions` 渲染。
 - **2026-12-05 无双钻石估价对齐真实费率（修正二十二，钻石日上限提前熔断根治）**（bundle 逆向 + dashcam 真机对账，用户指令「改吧，把估价公式对齐真实费率」）：
   - 证据：dashcam 场 `…20261205T131739…`——feat 仅发约 6 笔 navy-thor 6312 `useGold:1`，面板「钻石日上限 2000」即被估满、雷神钻石加速静默停摆。逐笔核对应答真实扣费：这 6 笔合计实扣 ≈19 钻（≈0.4 钻/单位），其余 ≈921 由约 19 笔游戏原生「全部钻石加速」6312（169 单位/笔，约 69/笔，非本 feat 所发）消耗。即上限被**虚高估价**吃穿，而非真实花费。
   - 根因：旧版三场地钻石估价统一借职业口径 `getProfessionCDGold`（DATACONFIG 61017，线性 `ceil(秒/60×价)`），对无双雷神档 ≈**100×** 偏高。逆向坐实真实链路：`SpeedCDPanel.getAvaCureGoldByTime`（game-script.js @~6361000）调 `GetCDGold(t,o=true,a,i=true)`；此前文档所称「GetCDGold 是空桩」只对 game-script.js @3126990 的 SpeedCDPanel 侧桩成立——**本体在 game-subpack2.js @5193559**（`e.default.GetCDGold = e.getCDGold` 别名），读 DATACONFIG **5031**（医院 `A|B|C` 三系数，`|` 分隔）：`i=true` 走线性 `p·C`（`p=秒/60`）、不封顶，`×cfg(1663543)` 后 `floor`、`max(1,·)`；普通/跨服走阶梯 `p<60→p·A` / `<1440→60A+(p−60)B` / 超出 `60A+1380B+(p−1440)C`、`min(1000,·)`。
