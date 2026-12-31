@@ -17,12 +17,15 @@
  * 防重领：9708 成功后用应答 adMonthCardWatchInfos 合并本地态；仅全部 capped 才落服务器日界日戳，
  *   仍有冷却槽时继续按 cd 排程，不能漏领后续档。真正业务拒绝落日戳避免逐拍敲门；
  *   CODE_NOT_SENT 短重试且不落日戳。日戳存 storage.data（UID 隔离），同日刷新后零发包；日界后自动解禁。
+ *   日界结算窗（core/day-window.js）：日界后 90s 内读到的「全 capped」与 9708 拒绝都可能是昨日余账，
+ *   一律不落戳、睡到窗末重判；睡到日界的缓冲也按 90s+5s 抬过结算窗。
  *   合并进「至尊月卡」feat 后日戳改存 monthlyCard.adResolved，同时兼容读取合并前的
  *   adPrivilege.resolved（升级当天不重复查询/全领）；由 index.js 的 run() 统一 kick。
  */
 import { CODE_NOT_SENT, rejectText } from '../../../core/util.js';
 import { createLog } from '../../../core/log.js';
 import { bits, gameData, l10n } from '../../../core/game-api.js';
+import { dayStartOf, msUntilSettled, DAY_SETTLE_SEC } from '../../../core/day-window.js';
 import { createCycle } from '../../../core/cycle.js';
 import { storage } from '../../../core/storage.js';
 import { bus, EVT } from '../../../core/bus.js';
@@ -47,8 +50,11 @@ const READY_BUFFER_MS = 1000 * 3;
 const WAIT_CAP_MS = IDLE_TICK_MS * 8;
 /** @type {number} 择时下界（毫秒），防 cd=0 时空转 */
 const MIN_WAKE_MS = 1000 * 5;
-/** @type {number} 日界缓冲（毫秒） */
-const DAY_ROLL_BUFFER_MS = 1000 * 60;
+/**
+ * @type {number} 日界缓冲（毫秒）：结算窗 90s + 5s 抖动。
+ * 必须盖住结算窗（core/day-window.js），否则日界刚过就醒来读到的是昨日的 viewCount
+ */
+const DAY_ROLL_BUFFER_MS = DAY_SETTLE_SEC * 1000 + 5000;
 /** @type {string} UID 隔离运行数据中的当日已解决日戳键 */
 const STAMP_KEY = 'monthlyCard.adResolved';
 /** @type {string} 合并前 adPrivilege feat 的日戳键（只读兼容，新写入不再使用） */
@@ -186,6 +192,22 @@ function progress(list) {
     if (s.state === 'wait' && (!waitSec || s.waitSec < waitSec)) waitSec = s.waitSec;
   }
   return { done: done, total: total, ready: ready, waitSec: waitSec };
+}
+
+/**
+ * 日界结算窗剩余毫秒（0=已出窗）。
+ * 日界刚过时 9706 仍可能返回**昨日**的 viewCount（全部 capped）或 9708 仍按昨日额度拒绝，
+ * 据此落日戳会把今天整日锁死——与 2027-01-01 英雄大满贯漏领同一类事故，
+ * 口径见 core/day-window.js。
+ * @param {number} nowSec 服务器秒
+ * @returns {number}
+ */
+function daySettleLeftMs(nowSec) {
+  var sec = Number(nowSec) || 0;
+  if (!sec) return 0;
+  var dayStart = dayStartOf(gameData.nextDailyResetTs(sec));
+  if (!(dayStart > 0)) return 0;
+  return msUntilSettled(sec, dayStart);
 }
 
 /**
@@ -357,6 +379,17 @@ async function cycleRun() {
   var p = progress(list);
   if (!p.ready) {
     if (p.done >= p.total) {
+      var capSettle = daySettleLeftMs(gameData.serverTime());
+      if (capSettle > 0) {
+        // 窗内全 capped：可能是昨日余账，不落戳，睡到窗末重读
+        log.info(
+          'cmd 9706 all slots capped inside day settle window, not stamped. done=%d/%d waitMs=%d',
+          p.done,
+          p.total,
+          capSettle,
+        );
+        return capSettle;
+      }
       resolvedResetTs = roundResetTs;
       saveStamp(false);
     }
@@ -376,6 +409,16 @@ async function cycleRun() {
       log.debug('cmd 9708 rejection crossed midnight; discard stale day-stamp.');
       return paused ? 0 : 1000;
     }
+    var rejSettle = daySettleLeftMs(gameData.serverTime());
+    if (rejSettle > 0) {
+      // 窗内的拒绝按昨日额度判的，不作数：不落戳，睡到窗末重判
+      log.info(
+        'cmd 9708 ad x2 claim rejected inside day settle window, not stamped. code=%s;waitMs=%d',
+        ret.code,
+        rejSettle,
+      );
+      return paused ? 0 : rejSettle;
+    }
     resolvedResetTs = roundResetTs;
     saveStamp(false);
     if (paused) return 0;
@@ -394,6 +437,15 @@ async function cycleRun() {
   }
   var after = progress(list);
   if (after.done >= after.total) {
+    var afterSettle = daySettleLeftMs(gameData.serverTime());
+    if (afterSettle > 0) {
+      // 窗内这一领可能吃的是昨日余账：此刻记「今日已领」会吞掉今天的额度，睡到窗末再确认
+      log.info(
+        'cmd 9708 all slots capped inside day settle window, day-stamp deferred. waitMs=%d',
+        afterSettle,
+      );
+      return paused ? 0 : afterSettle;
+    }
     resolvedResetTs = roundResetTs;
     saveStamp(true);
   }

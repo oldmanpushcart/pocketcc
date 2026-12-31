@@ -312,6 +312,32 @@ test('至尊月卡：成功回执跨午夜时旧日戳不压制次日领取', as
   assert.equal(sent.length, 2);
 });
 
+test('至尊月卡：日界结算窗内不发 750，睡到窗末再判', async () => {
+  now = DAY_START + 5; // 服务器钟已日切，nextRewardTime 还是昨日的值
+  cards['5003'].nextRewardTime = DAY_START - 43200;
+  assert.equal(await monthly.giftCycleRun(), (DAY_START + 90 - now) * 1000, '睡到结算窗末');
+  assert.deepEqual(sent, [], '窗内不发 750');
+  assert.equal(stampMap.size, 0, '窗内不落日戳');
+
+  now = DAY_START + 100; // 出窗后才真正领取
+  const next = nextReset(now);
+  assert.equal(await monthly.giftCycleRun(), (next + 95 - now) * 1000);
+  assert.deepEqual(
+    sent.map((s) => s.cmd),
+    [750],
+  );
+  assert.equal(stampMap.get('monthlyCard.resolved').claimed, true);
+});
+
+test('至尊月卡：nextRewardTime 跨日时睡醒点抬过结算窗', async () => {
+  now = NOW;
+  const next = nextReset(now);
+  cards['5003'].nextRewardTime = next + 60; // 明日的时刻：只睡到日界，但必须抬过结算窗
+  assert.equal(await monthly.giftCycleRun(), (next + 95 - now) * 1000);
+  assert.deepEqual(sent, []);
+  assert.equal(stampMap.size, 0);
+});
+
 test('广告特权：广告月卡过期时不发 9706/9708', async () => {
   cards['5003'].endTime = now;
   await monthly.adCycleRun();
@@ -630,6 +656,66 @@ test('广告特权：9708 业务拒绝跨午夜时不把旧日拒领取记成次
     sent.map((s) => s.cmd),
     [9706, 9708, 9706, 9708],
   );
+});
+
+test('广告特权：日界结算窗内读到全 capped 不落日戳，睡到窗末重判', async () => {
+  now = DAY_START + 5; // 服务器钟已日切，但 viewCount 可能还是昨日的余账
+  respond = () => ({ ok: true, code: 0, data: { adMonthCardWatchInfos: cappedInfo() } });
+  assert.equal(await monthly.adCycleRun(), (DAY_START + 90 - now) * 1000, '睡到结算窗末');
+  assert.equal(stampMap.size, 0, '绝不在结算窗内落日戳');
+  assert.deepEqual(
+    sent.map((s) => s.cmd),
+    [9706],
+    '窗内不把昨日 capped 当今日已完成',
+  );
+
+  now = DAY_START + 100; // 窗后仍是全 capped：这才是今日权威
+  const delay = await monthly.adCycleRun();
+  assert.equal(stampMap.get('monthlyCard.adResolved').claimed, false);
+  assert.ok(delay > (nextReset(now) - now) * 1000, '落戳后睡过下一日界（含结算窗缓冲）');
+});
+
+test('广告特权：日界结算窗内 9708 被拒不落日戳（按昨日额度判的），窗后重判', async () => {
+  now = DAY_START + 5;
+  respond = (cmd) =>
+    cmd === 9708
+      ? { ok: false, code: 2001, reason: 'not ready' }
+      : {
+          ok: true,
+          code: 0,
+          data: { adMonthCardWatchInfos: [{ adNewId: 1, viewCount: 0, lastViewTime: 0 }] },
+        };
+  assert.equal(await monthly.adCycleRun(), (DAY_START + 90 - now) * 1000);
+  assert.deepEqual(
+    sent.map((s) => s.cmd),
+    [9706, 9708],
+  );
+  assert.equal(stampMap.size, 0, '窗内拒绝不落戳，今日还有机会');
+});
+
+test('广告特权：日界结算窗内领完全部 capped 也不记今日已领（可能吃的是昨日余账）', async () => {
+  now = DAY_START + 5;
+  respond = (cmd) =>
+    cmd === 9708
+      ? { ok: true, code: 0, data: { adMonthCardWatchInfos: cappedInfo(), reward: {} } }
+      : {
+          ok: true,
+          code: 0,
+          data: {
+            adMonthCardWatchInfos: [
+              { adNewId: 1, viewCount: 0, lastViewTime: 0 },
+              { adNewId: 2, viewCount: 0, lastViewTime: 0 },
+            ],
+          },
+        };
+  const delay = await monthly.adCycleRun();
+  assert.deepEqual(
+    sent.map((s) => s.cmd),
+    [9706, 9708],
+    '窗内仍照常领取（服务器确实给了额度）',
+  );
+  assert.equal(stampMap.size, 0, '不把这次领取记成「今日已领」');
+  assert.equal(delay, (DAY_START + 90 - now) * 1000, '睡到结算窗末再走一轮');
 });
 
 test('定时刷新：未到服务器零点只排程，不刷新', () => {

@@ -11,6 +11,8 @@
  * 防重领：750 直发不经游戏 UI 回调，不能依赖 nextRewardTime 立即回写；发包前锚定服务器日界，
  *   领取成功/真正业务拒绝后在 storage.data 落 resolvedResetTs 日戳，同日刷新后零发包。
  *   应答跨午夜时旧日戳立即过期，下一拍可按新日再判；CODE_NOT_SENT 必须短重试且不落日戳。
+ *   日界结算窗（core/day-window.js）：日界后 90s 内不发 750（nextRewardTime 与领取态可能都是昨日的），
+ *   睡到窗末再判；睡到日界一律抬 90s+5s。
  *
  * 调度：createCycle 单飞；active+ready 领一拍，wait 睡到 nextRewardTime+1 秒与日界中较早者，
  *   当日已解决睡到日界，月卡未生效/数据未就绪退 15 分钟巡检（续费状态可能变化）。
@@ -19,6 +21,7 @@
 import { CODE_NOT_SENT, parseData, rejectText } from '../../../core/util.js';
 import { createLog } from '../../../core/log.js';
 import { gameData } from '../../../core/game-api.js';
+import { dayStartOf, msUntilSettled, DAY_SETTLE_SEC } from '../../../core/day-window.js';
 import { createCycle } from '../../../core/cycle.js';
 import { storage } from '../../../core/storage.js';
 import { bus, EVT } from '../../../core/bus.js';
@@ -34,6 +37,11 @@ const IDLE_TICK_MS = 1000 * 60 * 15;
 const TRANSIENT_RETRY_MS = 1000 * 20;
 /** @type {string} UID 隔离运行数据中的当日已解决日戳键 */
 const STAMP_KEY = 'monthlyCard.resolved';
+/**
+ * @type {number} 日界睡醒缓冲（秒）：结算窗 90s + 5s 抖动。
+ * 日界刚过 nextRewardTime 仍是昨日的值，此刻发 750 会拿昨日的额度裁决
+ */
+const DAY_SETTLE_PAD_SEC = DAY_SETTLE_SEC + 5;
 
 /** @type {object|null} pocketcc.net 网络底座 */
 var net = null;
@@ -71,6 +79,20 @@ function sleepToTs(untilTs) {
   var now = gameData.serverTime();
   if (!now || !untilTs) return IDLE_TICK_MS;
   return Math.max((untilTs - now) * 1000, 1000);
+}
+
+/**
+ * 日界结算窗剩余毫秒（0=已出窗）。口径见 core/day-window.js：
+ * 日界后 90s 内 750 的裁决可能仍按昨日的领取态，据此落日戳会把今天整日锁死。
+ * @param {number} nowSec 服务器秒
+ * @returns {number}
+ */
+function daySettleLeftMs(nowSec) {
+  var sec = Number(nowSec) || 0;
+  if (!sec) return 0;
+  var dayStart = dayStartOf(gameData.nextDailyResetTs(sec));
+  if (!(dayStart > 0)) return 0;
+  return msUntilSettled(sec, dayStart);
 }
 
 /**
@@ -128,7 +150,7 @@ async function cycleRun() {
   }
   if (resolvedResetTs > now) {
     log.debug('cmd 750 skipped: today resolved until resetTs=%d.', resolvedResetTs);
-    return sleepToTs(resolvedResetTs);
+    return sleepToTs(resolvedResetTs + DAY_SETTLE_PAD_SEC);
   }
   claimedToday = false;
   var card = gameData.monthlyCard(CARD_ID_MONTHLY);
@@ -137,8 +159,17 @@ async function cycleRun() {
     return IDLE_TICK_MS;
   }
   if (now <= card.nextRewardTime) {
-    log.debug('cmd 750 waiting: nextRewardTime=%d.', card.nextRewardTime);
-    return sleepToTs(Math.min(card.nextRewardTime + 1, gameData.nextDailyResetTs(now)));
+    var nextReset = gameData.nextDailyResetTs(now);
+    var wakeTs = card.nextRewardTime + 1;
+    // 睡到日界时必须抬过结算窗：日界刚过 nextRewardTime 仍是昨日的值
+    if (nextReset && wakeTs >= nextReset) wakeTs = nextReset + DAY_SETTLE_PAD_SEC;
+    log.debug('cmd 750 waiting: nextRewardTime=%d;wakeTs=%d.', card.nextRewardTime, wakeTs);
+    return sleepToTs(wakeTs);
+  }
+  var settleLeft = daySettleLeftMs(now);
+  if (settleLeft > 0) {
+    log.info('cmd 750 inside day settle window, claim deferred. waitMs=%d', settleLeft);
+    return settleLeft;
   }
 
   // 日界必须在发包前锚定：应答若跨午夜，不能把昨日结果误记成“次日已解决”。
@@ -173,7 +204,7 @@ async function cycleRun() {
       rejectText(ret) || '-',
     );
   }
-  return sleepToTs(resolvedResetTs);
+  return sleepToTs(resolvedResetTs + DAY_SETTLE_PAD_SEC);
 }
 
 const cycle = createCycle({ log: log, alive: aliveFn, run: cycleRun, fallback: IDLE_TICK_MS });
