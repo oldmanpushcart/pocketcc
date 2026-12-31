@@ -315,6 +315,15 @@ const WATCHDOG_POLL_MS = 5 * 1000;
 
 /** @type {boolean} 是否已收到 LOGIN_SUCCESS（收到即永久解除看门狗） */
 let loginConfirmed = false;
+
+/**
+ * 本页是否已确认登录（LOGIN_SUCCESS 已捕获）。
+ * 供页面级登录停滞兜底判「已登录不得刷新」——它不依赖场景名，故不能复用 sceneSemantic。
+ * @returns {boolean}
+ */
+export function isLoginConfirmed() {
+  return loginConfirmed;
+}
 /** @type {number} 进入 boot 场景（未登录）的起始时刻；0=当前不在 boot 卡死态 */
 let bootSince = 0;
 /** @type {number|null} 看门狗轮询定时器 */

@@ -165,6 +165,7 @@ extension/
    │  │  ├─ session.js       会话健康广播 + 自动重连（断线弹窗/流量停滞/启动看门狗）
    │  │  ├─ player.js        UID 侦测与切换（配置按 UID 隔离的源头）
    │  │  ├─ auto-login.js    token 缓存重放（免扫码）+ 补登出能力
+   │  │  ├─ login-stall.js   页面级登录停滞兜底（不依赖场景名与游戏符号，未登录久留即刷新重试）
    │  │  ├─ hotkeys.js       全局快捷键注册表（单监听统一分派：打字让位 / 修饰键放行 / scenes+kinds+places 三层门控）
    │  │  └─ constants.js     实例命名收口：两 world 的 postMessage 命名空间 NS、存储前缀根段、发布通道后缀
    │  ├─ 存储 / 升级 / 日志

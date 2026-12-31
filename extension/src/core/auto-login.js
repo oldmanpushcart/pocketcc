@@ -43,6 +43,41 @@ const LOGIN_MODE =
 /** @type {string} 最近一次 saveServerToken 镜像的 token；登录成功后即本次 serverlist 签发的新值 */
 let lastSavedToken = '';
 
+/** @type {boolean} 是否已安装（幂等：重试期间重复调用只保留一个定时器） */
+let installed = false;
+
+/** @type {number|null} 符号未就绪时的重试定时器；null=不在重试中 */
+let retryTimer = null;
+
+/** @type {number} 已重试次数 */
+let retryCount = 0;
+
+/** @type {number} 重试节奏（毫秒）：覆盖更新后核心业务模块晚注册的窗口 */
+const RETRY_MS = 2000;
+
+/** @type {number} 重试次数上限（约 60s）：仍缺符号说明是真改版，不再空转 */
+const RETRY_MAX = 30;
+
+/**
+ * 单个入口 hook 的独立安装：入口缺失/不可写只降级这一项，不连带其余入口（更新后单个符号改名很常见）。
+ * @param {string} name 入口名（日志定位）
+ * @param {object} owner 宿主对象
+ * @param {string} key 方法名
+ * @param {function(Function):Function} wrap 包装器（拿原方法生成新方法）
+ * @returns {boolean} 是否安装成功
+ */
+function hookEntry(name, owner, key, wrap) {
+  try {
+    const orig = owner[key];
+    if (typeof orig !== 'function') throw new Error(key + ' is not a function');
+    owner[key] = wrap(orig);
+    return true;
+  } catch (e) {
+    log.warn('auto-login: hook %s failed: %s', name, (e && e.message) || e);
+    return false;
+  }
+}
+
 /** @type {string} 最近一次 webgameqq 登录佐证（code，含 access_token+openid）；cred-refresh 时随 token 回写账号库 */
 let lastQQCode = '';
 
@@ -139,95 +174,145 @@ function adoptOrphanToken(localStore) {
 /**
  * 安装免扫码登录：接管 PlatformCore 的 token/登录参数入口，重放上次缓存的 serverToken。
  * 需在进登录流程前调用（一次挂载即覆盖后续所有登录参数）。
+ *
+ * 符号未就绪时**不抛**，改为定时重试：游戏更新后核心业务模块可能晚于首个场景注册，
+ * 此前这里直接取 `.instance` 抛 TypeError，会把 boot.js 启动链整条带走（2026-12-31 实证：
+ * 更新后卡登录页、无面板、无自愈）。单个入口缺失/不可写也只降级该项，其余入口照常安装。
  */
 export function installAutoLogin() {
-  const platformCore = game.get('PlatformCore').instance;
+  if (installed) return;
+  const platformMod = game.get('PlatformCore');
+  const platformCore = platformMod && platformMod.instance;
   const localStore = game.get('LocalStorageUtils');
+  if (!platformCore || !localStore) {
+    if (retryTimer) return;
+    if (retryCount >= RETRY_MAX) {
+      log.error(
+        'auto-login: PlatformCore.instance / LocalStorageUtils missing after %d retries, auto-login disabled for this page',
+        retryCount,
+      );
+      return;
+    }
+    retryCount++;
+    log.warn(
+      'auto-login: PlatformCore.instance / LocalStorageUtils not ready (try %d/%d), retry in %dms',
+      retryCount,
+      RETRY_MAX,
+      RETRY_MS,
+    );
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      installAutoLogin();
+    }, RETRY_MS);
+    return;
+  }
+  installed = true;
 
   /** 游戏存 token 时同步写一份到 LocalStorageUtils，作为下次免扫码的重放源（空值不镜像，免得把重放源抹成 null） */
-  const origSaveServerToken = platformCore.saveServerToken;
-  platformCore.saveServerToken = function (token) {
-    origSaveServerToken.call(this, token);
-    if (token) {
-      // 登录流程里这次调用就是 serverlist 的新签发值；LOGIN_SUCCESS 时回写账号库
-      lastSavedToken = token;
-      localStore.set('app_serverToken', token);
-    }
-  };
+  hookEntry(
+    'saveServerToken',
+    platformCore,
+    'saveServerToken',
+    (orig) =>
+      function (token) {
+        orig.call(this, token);
+        if (token) {
+          // 登录流程里这次调用就是 serverlist 的新签发值；LOGIN_SUCCESS 时回写账号库
+          lastSavedToken = token;
+          localStore.set('app_serverToken', token);
+        }
+      },
+  );
 
   /**
    * 服务器列表参数：本次无新鲜凭证且存有缓存 token 时，直接填 token/platform（必要时补 webgameqq code）；
    * 无缓存且为 webgameqq 首次登录时，把 code 存下来供以后复用
    * @param {object} param 游戏原装的登录参数（就地修改）
    */
-  const origSetServerListParam = platformCore.setServerListParam;
-  platformCore.setServerListParam = function (param) {
-    origSetServerListParam.call(this, param);
-    // 【新鲜凭证优先于缓存回放】游戏只在本次已拿到 code（app_code / 手机验证码 / QQ 弹窗回传的
-    // access_token+openid）时才填 param.code，见 PlatformWebgame.setServerListParam 的 `n && t && a` 分支。
-    // 此时再用缓存 token 覆写 param.token/platform，会发出“新鲜 code + 陈旧 platform”的杂交请求，
-    // 平台侧对不上→ServerList 被拒→登录卡在 99%（onServerListSuccess 才是推进进度与存 token 的地方）。
-    // 不矛盾于免扫码：登录成功时游戏自身的 saveServerToken 会 `del("app_code")`，下次启动 param.code 本就为空，
-    // 回放照旧生效。
-    // 捕获必须早于 LOGIN_MODE 返回：登录模式只跳过「回放缓存 token」，不能跳过「存下新鲜 code」，
-    // 否则登录模式首登的 webgameqq 账号重开时回放拿不到 app_webgameqqCode，ServerList 缺 code 卡 99%。
-    // code 按账号入库另走两条路：本页 LOGIN_SUCCESS 的 syncCredentialToken（随 token 提交 lastQQCode）
-    // 与 popup 探测捕获；页面标签内的读写由 token-shim 按 data-pcc-qqcode 属性隔离到当前 uid。
-    if (param.code) {
-      if (param.platform === 'webgameqq') {
-        localStore.set('app_webgameqqCode', param.code);
-        lastQQCode = param.code;
-      } else {
-        // 新鲜非 QQ 凭证（微信/手机验证码）：清掉上一账号的 QQ code 快照，避免随本次 token 误回写
-        lastQQCode = '';
-      }
-      return;
-    }
-    if (LOGIN_MODE) return; // 登录模式：不回放缓存 token，保持游戏自身扫码登录流程
-    const token = localStore.get('app_serverToken');
-    if (token) {
-      const platform = CryptoJS.enc.Utf8.stringify(CryptoJS.enc.Base64.parse(token)).split(',')[1];
-      param.token = token;
-      param.platform = platform;
-      if (platform === 'webgameqq') {
-        param.code = localStore.get('app_webgameqqCode');
-        // 回放同样记录 code：重连再触发 LOGIN_SUCCESS 时可把旧记录缺失的 code 补齐入库；
-        // 读不到就清空，避免把本页上一账号的 code 快照随当前 token 误回写
-        lastQQCode = param.code || '';
-      }
-    }
-  };
+  hookEntry(
+    'setServerListParam',
+    platformCore,
+    'setServerListParam',
+    (orig) =>
+      function (param) {
+        orig.call(this, param);
+        // 【新鲜凭证优先于缓存回放】游戏只在本次已拿到 code（app_code / 手机验证码 / QQ 弹窗回传的
+        // access_token+openid）时才填 param.code，见 PlatformWebgame.setServerListParam 的 `n && t && a` 分支。
+        // 此时再用缓存 token 覆写 param.token/platform，会发出“新鲜 code + 陈旧 platform”的杂交请求，
+        // 平台侧对不上→ServerList 被拒→登录卡在 99%（onServerListSuccess 才是推进进度与存 token 的地方）。
+        // 不矛盾于免扫码：登录成功时游戏自身的 saveServerToken 会 `del("app_code")`，下次启动 param.code 本就为空，
+        // 回放照旧生效。
+        // 捕获必须早于 LOGIN_MODE 返回：登录模式只跳过「回放缓存 token」，不能跳过「存下新鲜 code」，
+        // 否则登录模式首登的 webgameqq 账号重开时回放拿不到 app_webgameqqCode，ServerList 缺 code 卡 99%。
+        // code 按账号入库另走两条路：本页 LOGIN_SUCCESS 的 syncCredentialToken（随 token 提交 lastQQCode）
+        // 与 popup 探测捕获；页面标签内的读写由 token-shim 按 data-pcc-qqcode 属性隔离到当前 uid。
+        if (param.code) {
+          if (param.platform === 'webgameqq') {
+            localStore.set('app_webgameqqCode', param.code);
+            lastQQCode = param.code;
+          } else {
+            // 新鲜非 QQ 凭证（微信/手机验证码）：清掉上一账号的 QQ code 快照，避免随本次 token 误回写
+            lastQQCode = '';
+          }
+          return;
+        }
+        if (LOGIN_MODE) return; // 登录模式：不回放缓存 token，保持游戏自身扫码登录流程
+        const token = localStore.get('app_serverToken');
+        if (token) {
+          const platform = CryptoJS.enc.Utf8.stringify(CryptoJS.enc.Base64.parse(token)).split(
+            ',',
+          )[1];
+          param.token = token;
+          param.platform = platform;
+          if (platform === 'webgameqq') {
+            param.code = localStore.get('app_webgameqqCode');
+            // 回放同样记录 code：重连再触发 LOGIN_SUCCESS 时可把旧记录缺失的 code 补齐入库；
+            // 读不到就清空，避免把本页上一账号的 code 快照随当前 token 误回写
+            lastQQCode = param.code || '';
+          }
+        }
+      },
+  );
 
   /**
    * 登录参数：从 serverInfoToken 解出平台名覆写 param.platform
    * @param {object} param 游戏原装的登录参数（就地修改）
    */
-  const origSetLoginParam = platformCore.setLoginParam;
-  platformCore.setLoginParam = function (param) {
-    origSetLoginParam.call(this, param);
-    // 游戏只在 U&&platformSID&&channel 齐时才填 serverInfoToken；缺凭证时这里解 undefined 会抛，
-    // 把游戏自身的登录请求带进异常路径（首次登录/未授权档位必踩），故无值直接放行交还原逻辑。
-    if (!param.serverInfoToken) return;
-    try {
-      param.platform = CryptoJS.enc.Utf8.stringify(
-        CryptoJS.enc.Base64.parse(param.serverInfoToken),
-      ).split(',')[1];
-    } catch (e) {
-      // 解不出也不能覆写 param.platform：留游戏原值（getLoginPfId）比猜测值可靠
-      log.warn('setLoginParam: decode serverInfoToken failed, keep game platform', e);
-    }
-  };
+  hookEntry(
+    'setLoginParam',
+    platformCore,
+    'setLoginParam',
+    (orig) =>
+      function (param) {
+        orig.call(this, param);
+        // 游戏只在 U&&platformSID&&channel 齐时才填 serverInfoToken；缺凭证时这里解 undefined 会抛，
+        // 把游戏自身的登录请求带进异常路径（首次登录/未授权档位必踩），故无值直接放行交还原逻辑。
+        if (!param.serverInfoToken) return;
+        try {
+          param.platform = CryptoJS.enc.Utf8.stringify(
+            CryptoJS.enc.Base64.parse(param.serverInfoToken),
+          ).split(',')[1];
+        } catch (e) {
+          // 解不出也不能覆写 param.platform：留游戏原值（getLoginPfId）比猜测值可靠
+          log.warn('setLoginParam: decode serverInfoToken failed, keep game platform', e);
+        }
+      },
+  );
 
   // 自动复用 token 后，游戏默认无法主动换号，这里补登出能力。
-  platformCore.canUserLogout = function () {
-    return true;
-  };
-  /** 清掉自动登录凭证并回到干净 URL（面板「登出 / 换号」调） */
-  platformCore.userLogout = function () {
-    if (!window.confirm('确定登出并清除自动登录凭证？')) return;
-    localStore.set('app_serverToken', null);
-    window.location.href = window.location.href.split('?')[0];
-  };
+  try {
+    platformCore.canUserLogout = function () {
+      return true;
+    };
+    /** 清掉自动登录凭证并回到干净 URL（面板「登出 / 换号」调） */
+    platformCore.userLogout = function () {
+      if (!window.confirm('确定登出并清除自动登录凭证？')) return;
+      localStore.set('app_serverToken', null);
+      window.location.href = window.location.href.split('?')[0];
+    };
+  } catch (e) {
+    log.warn('auto-login: logout hooks failed: %s', (e && e.message) || e);
+  }
 
   // 登录模式：不预热、不回放缓存 token（上方 saveServerToken 镜像仍保留，新登录的 token 照常被记录），
   // 让游戏停在扫码登录界面，供用户扫「新账号」；标记由 LOGIN_SUCCESS 清除，本标签之后恢复正常免密。
@@ -240,21 +325,26 @@ export function installAutoLogin() {
   // 【无凭证时一律不动游戏】saveServerToken 的原始实现里有无条件的 `del("app_code")`，
   // 而 app_code 正是手机/微信登录流程存放凭证的键；cachedToken 为空时预热本身没有意义（不会写 U），
   // 只剩下这个破坏性副作用，故只有拿到缓存 token 才预热 + 清干扰键。
-  let cachedToken =
-    localStore.get(REPLAY_KEY) ?? localStore.get('app_loginFlowArgs')?.serverInfoToken;
-  if (!cachedToken) {
-    const orphan = adoptOrphanToken(localStore);
-    if (orphan) {
-      cachedToken = orphan.token;
-      // 只记键名不记原文：用于定位「导入落到别名键」这类静默失效；预热会把它补写回规范键
-      log.info('auto-login: adopted serverToken from %s (canonical key missing)', orphan.key);
+  // 读盘可能因 LocalStorageUtils API 漂移抛错：只放弃回放（不阻断），游戏自身登录流程照常可用。
+  try {
+    let cachedToken =
+      localStore.get(REPLAY_KEY) ?? localStore.get('app_loginFlowArgs')?.serverInfoToken;
+    if (!cachedToken) {
+      const orphan = adoptOrphanToken(localStore);
+      if (orphan) {
+        cachedToken = orphan.token;
+        // 只记键名不记原文：用于定位「导入落到别名键」这类静默失效；预热会把它补写回规范键
+        log.info('auto-login: adopted serverToken from %s (canonical key missing)', orphan.key);
+      }
     }
-  }
-  if (cachedToken) {
-    platformCore.saveServerToken(cachedToken);
-    localStore.del('app_gameServer');
-    localStore.del('app_loginFlowArgs');
-  } else {
-    log.info('auto-login: no cached serverToken, leave game login flow untouched');
+    if (cachedToken) {
+      platformCore.saveServerToken(cachedToken);
+      localStore.del('app_gameServer');
+      localStore.del('app_loginFlowArgs');
+    } else {
+      log.info('auto-login: no cached serverToken, leave game login flow untouched');
+    }
+  } catch (e) {
+    log.warn('auto-login: token replay failed: %s', (e && e.message) || e);
   }
 }
