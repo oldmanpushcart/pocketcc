@@ -39,7 +39,10 @@ const feat = await import('../../extension/src/feats/activity/aureole-gift/index
 const IDLE_TICK_MS = 1000 * 60 * 15;
 const TRANSIENT_RETRY_MS = 1000 * 20;
 const REJECT_RETRY_MS = 1000 * 60 * 5;
-const RESET_BUFFER_MS = 1000 * 60;
+const SETTLE_RETRY_MS = 1000 * 30;
+const QUOTA_REEVAL_MS = 1000 * 60 * 30;
+/** 睡到下一日界的附加量：结算窗 90s + 抖动 5s（见 core/day-window.js） */
+const RESET_SETTLE_MS = 90 * 1000 + 5 * 1000;
 
 /** [rewardId, limitType, 未知, 钻石价格, 百分比, 标题语言键]：index 0 = 每日 100 钻石特惠礼包 */
 const PARA4 =
@@ -54,6 +57,8 @@ const orig = {
   activityIsOpen: gameData.activityIsOpen,
   diamondTotal: gameData.diamondTotal,
   hubGetByUiType: activityHub.getByUiType,
+  hubExtraFieldAt: activityHub.extraFieldAt,
+  hubRefresh: activityHub.refresh,
   dataGet: storage.data.get,
   dataSet: storage.data.set,
 };
@@ -66,6 +71,9 @@ let sent;
 let stamps;
 let alive;
 let respond;
+/** 判据字段的取数时刻（本机毫秒）：null=默认「刚刚取到」（当日权威证据） */
+let extraFieldAtMs;
+let pulls;
 
 function nextReset(from) {
   const t = from == null ? now : Number(from) || 0;
@@ -114,6 +122,8 @@ beforeEach(async () => {
   sent = [];
   stamps = new Map();
   alive = true;
+  extraFieldAtMs = null;
+  pulls = [];
   respond = () => ({
     ok: true,
     code: 0,
@@ -124,6 +134,11 @@ beforeEach(async () => {
   gameData.activityIsOpen = () => openState;
   gameData.diamondTotal = () => ({ base: balance, bag: 0, total: balance });
   activityHub.getByUiType = (uiType) => (uiType === SHOW_UI_TYPE ? hubActivity : undefined);
+  activityHub.extraFieldAt = () => (extraFieldAtMs == null ? Date.now() : extraFieldAtMs);
+  activityHub.refresh = (aid) => {
+    pulls.push(aid);
+    return Promise.resolve(hubActivity);
+  };
   storage.data.get = async (key) => stamps.get(key);
   storage.data.set = async (key, value) => void stamps.set(key, value);
   feat.resetForTest();
@@ -136,6 +151,8 @@ afterEach(() => {
   gameData.activityIsOpen = orig.activityIsOpen;
   gameData.diamondTotal = orig.diamondTotal;
   activityHub.getByUiType = orig.hubGetByUiType;
+  activityHub.extraFieldAt = orig.hubExtraFieldAt;
+  activityHub.refresh = orig.hubRefresh;
   storage.data.get = orig.dataGet;
   storage.data.set = orig.dataSet;
 });
@@ -171,26 +188,29 @@ test('model：para4 解析与 100 钻石日限项定位', () => {
   assert.equal(model.pickDailyGiftEntry(''), null);
 });
 
-test('model：剩余次数读 extra.diamondBuyCount || diamondBuyCountMap[idx] || 0，并区分未知', () => {
+test('model：剩余次数读 extra.diamondBuyCount || diamondBuyCountMap[idx] || 0，并回填判据字段', () => {
   assert.deepEqual(model.readRemaining({ extra: { diamondBuyCountMap: { 0: 1 } } }, 0), {
     known: true,
     count: 1,
+    field: 'diamondBuyCountMap',
   });
   assert.deepEqual(model.readRemaining({ extra: { diamondBuyCount: 2 } }, 0), {
     known: true,
     count: 2,
+    field: 'diamondBuyCount',
   });
   // 游戏 || 口径：shared=0 为 falsy → 落到 map
   assert.deepEqual(
     model.readRemaining({ extra: { diamondBuyCount: 0, diamondBuyCountMap: { 0: 1 } } }, 0),
-    { known: true, count: 1 },
+    { known: true, count: 1, field: 'diamondBuyCountMap' },
   );
   assert.deepEqual(model.readRemaining({ extra: { diamondBuyCount: 0 } }, 0), {
     known: true,
     count: 0,
+    field: 'diamondBuyCount',
   });
-  assert.deepEqual(model.readRemaining({ extra: {} }, 0), { known: false, count: 0 });
-  assert.deepEqual(model.readRemaining({}, 0), { known: false, count: 0 });
+  assert.deepEqual(model.readRemaining({ extra: {} }, 0), { known: false, count: 0, field: '' });
+  assert.deepEqual(model.readRemaining({}, 0), { known: false, count: 0, field: '' });
 });
 
 // ── 面板集成 ───────────────────────────────────────────────────────────
@@ -230,8 +250,12 @@ test('0 点后自动兑一次：发 9849 PBV2 {activityId,index}、落日戳、�
   ]);
   assert.equal(CMD_ACTIVITY_GOLD_BUY_ITEM, 9849);
   const next = nextReset(now);
-  assert.deepEqual(stamps.get('aureoleGift.resolved'), { resetTs: next, claimed: true });
-  assert.equal(wait, (next - now) * 1000 + RESET_BUFFER_MS);
+  assert.deepEqual(stamps.get('aureoleGift.resolved'), {
+    resetTs: next,
+    claimed: true,
+    dayStart: next - 86400,
+  });
+  assert.equal(wait, (next - now) * 1000 + RESET_SETTLE_MS);
   assert.equal(status(), '已兑');
 
   await feat.cycleRun();
@@ -240,7 +264,7 @@ test('0 点后自动兑一次：发 9849 PBV2 {activityId,index}、落日戳、�
 
 test('刷新后同日恢复日戳：配额外有剩余也不重复发包', async () => {
   const next = nextReset(now);
-  stamps.set('aureoleGift.resolved', { resetTs: next, claimed: true });
+  stamps.set('aureoleGift.resolved', { resetTs: next, claimed: true, dayStart: next - 86400 });
   feat.resetForTest();
   await feat.loadStampForTest();
   assert.equal(status(), '已兑');
@@ -255,8 +279,9 @@ test('配额 0 视为今日已兑：不发包、落日戳、状态已兑', async
   assert.deepEqual(stamps.get('aureoleGift.resolved'), {
     resetTs: nextReset(now),
     claimed: true,
+    dayStart: nextReset(now) - 86400,
   });
-  assert.equal(wait, (nextReset(now) - now) * 1000 + RESET_BUFFER_MS);
+  assert.equal(wait, (nextReset(now) - now) * 1000 + RESET_SETTLE_MS);
   assert.equal(status(), '已兑');
 });
 
@@ -277,7 +302,7 @@ test('跨日自动解禁：新一日界后重新发 9849', async () => {
   await feat.cycleRun();
   assert.equal(sent.length, 1);
   const resetTs = nextReset(now);
-  now = resetTs + 60;
+  now = resetTs + 120; // 越过结算窗（日界 + 90s）才是当日权威
   hubActivity = makeActivity({ diamondBuyCountMap: { 0: 1 } });
   await feat.cycleRun();
   assert.equal(sent.length, 2);
@@ -323,14 +348,113 @@ test('业务拒绝：先 5min 重试一次，连续 2 次才落日戳压制到�
   assert.equal(sent.length, 1);
 
   now += 4 * 60 + 1;
-  assert.equal(await feat.cycleRun(), (nextReset(now) - now) * 1000 + RESET_BUFFER_MS);
+  assert.equal(await feat.cycleRun(), (nextReset(now) - now) * 1000 + RESET_SETTLE_MS);
   assert.equal(sent.length, 2);
   assert.deepEqual(stamps.get('aureoleGift.resolved'), {
     resetTs: nextReset(now),
     claimed: false,
+    dayStart: nextReset(now) - 86400,
   });
   assert.equal(status(), '已兑');
 
+  // 被拒日戳不再「睡死到次日」：低频复核（30min），且复核不会重发
+  assert.equal(await feat.cycleRun(), QUOTA_REEVAL_MS);
+  assert.equal(sent.length, 2, '被拒日戳下不再自发重发');
+});
+
+// ── 0 点日界竞态回归（2027-01-01 英雄大满贯漏领事故）──────────────────────
+test('事故复现：日界刚过读到昨日次数 0，不落「已兑」日戳、不出局', async () => {
+  const resetTs = nextReset(now);
+  now = resetTs + 2; // 服务器钟已跨日（比本机快），但配额还没重置
+  hubActivity = makeActivity({ diamondBuyCountMap: { 0: 0 } });
+  extraFieldAtMs = Date.now() - 5000; // 判据来自日界前那次 841
+
+  const wait = await feat.cycleRun();
+  assert.equal(sent.length, 0);
+  assert.equal(stamps.size, 0, '绝不落「已兑」日戳');
+  assert.ok(wait > 0 && wait <= 90 * 1000 + 5 * 1000, '睡到结算窗末再判');
+  assert.deepEqual(pulls, [260430002], '结算窗内主动拉一次权威重查');
+  assert.equal(status(), '', '旧证据下不显示「已兑」');
+});
+
+test('结算窗后拿到新次数 1：正常兑一次（模拟 10912 重置推送已合并）', async () => {
+  const resetTs = nextReset(now);
+  now = resetTs + 2;
+  hubActivity = makeActivity({ diamondBuyCountMap: { 0: 0 } });
+  extraFieldAtMs = Date.now() - 5000;
   await feat.cycleRun();
-  assert.equal(sent.length, 2, '已压制到次日');
+  assert.equal(sent.length, 0);
+
+  now = resetTs + 100; // 结算窗已过，10912 带回 count=1
+  hubActivity = makeActivity({ diamondBuyCountMap: { 0: 1 } });
+  extraFieldAtMs = Date.now();
+  await feat.cycleRun();
+  assert.equal(sent.length, 1);
+  assert.deepEqual(stamps.get('aureoleGift.resolved'), {
+    resetTs: nextReset(now),
+    claimed: true,
+    dayStart: nextReset(now) - 86400,
+  });
+});
+
+test('证据始终陈旧且 count=0：只在低频巡检里等，绝不锁天', async () => {
+  const resetTs = nextReset(now);
+  now = resetTs + 200;
+  hubActivity = makeActivity({ diamondBuyCountMap: { 0: 0 } });
+  extraFieldAtMs = Date.now() - 3600 * 1000;
+  for (let i = 0; i < 9; i++) await feat.cycleRun();
+  assert.equal(sent.length, 0);
+  assert.equal(stamps.size, 0, '始终不落戳');
+  assert.equal(await feat.cycleRun(), IDLE_TICK_MS, '降级为低频巡检');
+});
+
+test('购买应答跨过日界：日戳锚在发起日，不白锁新的一日', async () => {
+  const resetTs = nextReset(now);
+  now = resetTs - 1; // 日界前 1 秒发起
+  hubActivity = makeActivity({ diamondBuyCountMap: { 0: 1 } });
+  extraFieldAtMs = Date.now();
+  respond = () => {
+    now = resetTs + 5; // 应答回来时已跨日
+    return {
+      ok: true,
+      code: 0,
+      data: { reward: { items: [{ itemId: 260508001, itemCount: 1 }] } },
+    };
+  };
+  const wait = await feat.cycleRun();
+  assert.equal(sent.length, 1);
+  assert.equal(stamps.get('aureoleGift.resolved').dayStart, resetTs - 86400, '锚在发起当日');
+  assert.equal(wait, SETTLE_RETRY_MS, '新一日短拍重判');
+
+  // 新一日：日戳已过期，结算窗内继续拉；窗后拿到 count=1 即领
+  hubActivity = makeActivity({ diamondBuyCountMap: { 0: 1 } });
+  extraFieldAtMs = Date.now();
+  now = resetTs + 120;
+  await feat.cycleRun();
+  assert.equal(sent.length, 2);
+});
+
+test('日戳归属日校验：跨日/旧格式日戳不被恢复', async () => {
+  const resetTs = nextReset(now);
+  // 旧格式（无 dayStart）：一律丢弃，避免历史误戳跨重启续命
+  stamps.set('aureoleGift.resolved', { resetTs, claimed: true });
+  feat.resetForTest();
+  await feat.loadStampForTest();
+  assert.equal(status(), '可兑', '旧格式日戳不生效');
+
+  // 归属日不符：今天写成明天的戳也不恢复
+  stamps.set('aureoleGift.resolved', { resetTs, claimed: true, dayStart: resetTs - 86400 * 2 });
+  feat.resetForTest();
+  await feat.loadStampForTest();
+  assert.equal(status(), '可兑');
+
+  // 同一天：正常恢复
+  stamps.set('aureoleGift.resolved', {
+    resetTs,
+    claimed: true,
+    dayStart: resetTs - 86400,
+  });
+  feat.resetForTest();
+  await feat.loadStampForTest();
+  assert.equal(status(), '已兑');
 });

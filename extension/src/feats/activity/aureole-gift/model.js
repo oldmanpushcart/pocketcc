@@ -78,21 +78,32 @@ export function pickDailyGiftEntry(para4) {
  * 读取某条目的今日剩余兑换次数。
  * 游戏同口径：`extra.diamondBuyCount || extra.diamondBuyCountMap[idx] || 0`；
  * 两个字段都没下发时回 known=false（未知，不盲目发 9849）。
+ * field 回填判据实际取自哪个字段——调用方要拿它去 activity-hub 查该字段的取数时刻，
+ * 判断这条次数是不是日界结算窗（core/day-window.js）之后下发的权威值。
  * @param {object} activity 活动快照
  * @param {number} index 条目下标
- * @returns {{known:boolean, count:number}}
+ * @returns {{known:boolean, count:number, field:string}}
  */
 export function readRemaining(activity, index) {
   var extra = activity && activity.extra;
-  if (!extra || typeof extra !== 'object') return { known: false, count: 0 };
+  if (!extra || typeof extra !== 'object') return { known: false, count: 0, field: '' };
   var sharedRaw = extra.diamondBuyCount;
   var map = extra.diamondBuyCountMap;
   var hasShared = sharedRaw !== undefined && sharedRaw !== null;
   var mapVal = map && typeof map === 'object' ? map[index] : undefined;
   var hasMap = mapVal !== undefined && mapVal !== null;
-  if (!hasShared && !hasMap) return { known: false, count: 0 };
+  if (!hasShared && !hasMap) return { known: false, count: 0, field: '' };
   var shared = Number(sharedRaw);
   var per = Number(mapVal);
-  var n = (Number.isFinite(shared) && shared) || (Number.isFinite(per) && per) || 0;
-  return { known: true, count: Math.max(0, n) };
+  if (Number.isFinite(shared) && shared) {
+    return { known: true, count: Math.max(0, shared), field: 'diamondBuyCount' };
+  }
+  if (Number.isFinite(per) && per) {
+    return { known: true, count: Math.max(0, per), field: 'diamondBuyCountMap' };
+  }
+  return {
+    known: true,
+    count: 0,
+    field: hasShared ? 'diamondBuyCount' : 'diamondBuyCountMap',
+  };
 }
