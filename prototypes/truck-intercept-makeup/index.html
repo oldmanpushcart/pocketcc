@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>卡车争夺 · 补打拦截（挂单池）交互预览</title>
+<title>卡车争夺 · 补打清单（次优先级拦截）交互预览</title>
 <style>
   :root{
     --bg0:#0b0e14; --bg1:#12161e; --line:rgba(255,255,255,.16); --line2:rgba(255,255,255,.08);
@@ -120,7 +120,7 @@
 </head>
 <body>
 <div class="wrap">
-  <p class="caption">卡车争夺 · 补打拦截（挂单池）</p>
+  <p class="caption">卡车争夺 · 补打清单（次优先级拦截）</p>
   <div class="segbar">
     <button class="segbtn active" data-v="w520">全宽</button>
     <button class="segbtn" data-v="w360">360 档</button>
@@ -133,15 +133,11 @@
     <div class="frow"><div class="flabel">目标物品</div><div class="fval"><span class="sub">✓ 高级催化剂&nbsp;&nbsp;✓ 橙色万能碎片&nbsp;&nbsp;<span class="sub">（主清单，不变）</span></span></div></div>
     <div class="frow"><div class="flabel">今日拦截</div><div class="fval"><span class="sub">已拦截 3 / 10</span></div></div>
     <div class="frow"><div class="flabel">今日刷新列表</div><div class="fval"><span class="sub">217 次</span></div></div>
-    <div class="frow"><div class="flabel">补打池</div><div class="fval hi">3 台 <span class="sub">（今日扫描收录、未过期）</span></div></div>
 
-    <!-- 新增折叠区：补打拦截 -->
+    <!-- 折叠区：补打设定 -->
     <details class="sec" open>
-      <summary>补打拦截</summary>
+      <summary>补打设定<span class="sub"> · 物品 2 · 次优先级</span></summary>
       <div class="secbody">
-
-        <div class="frow"><div class="flabel">补打开始</div><div class="fval"><input type="text" value="22:00" placeholder="HH:MM" /></div></div>
-        <p class="hint">当日 <b>22:00 – 24:00</b> 生效（服务器本地钟）；改早改晚立即生效，落在窗口内即刻开打</p>
 
         <div class="frow"><div class="flabel">补打物品</div></div>
         <div class="pc-prow"><span class="pc-pname" title="紫色万能碎片">紫色万能碎片</span><button class="pc-rmv" title="移除">×</button></div>
@@ -152,39 +148,19 @@
           <option>装备改造图纸</option>
           <option>技能抽卡券</option>
         </select>
-        <p class="hint">候选 = 扫描中见过的卡车货物（自动收集）− 主清单已勾选物品；只补打、不影响白天的主清单拦截</p>
+        <p class="hint">次优先级清单：列表命中<b>就地打</b>，配额用尽前排在目标物品之后；候选与目标物品同池（游戏配置货物全集），两份清单互斥、同一物品不可同时在列</p>
       </div>
     </details>
 
-    <!-- 时间轴：白天收集 → 窗口消费 -->
-    <div class="axis">
-      <div style="font-size:12px;color:var(--title);font-weight:600;">一日节奏</div>
-      <div class="tl">
-        <span class="winlab">补打窗口</span>
-        <div class="cursor"></div>
-      </div>
-      <div class="marks"><span>00:00 刷新</span><span>12:00</span><span>22:00 开闸</span><span>24:00 清池</span></div>
-      <div class="cap">
-        <b>白天</b>：扫描照旧，命中补打清单的车「只记不打」入池（存行驶有效期 escortEnd，不做任何预判发包）<br/>
-        <b>22:00 起</b>：池子按有效期剪枝后逐台串行攻打（6476 应答裁决存货与可打次数，被拒即出池）<br/>
-        <b>24:00</b>：卡车统一刷新，池子清空重收
-      </div>
-      <div class="legend">
-        <span><i style="background:#2f3542"></i>收集期</span>
-        <span><i style="background:rgba(126,226,168,.7)"></i>补打窗口</span>
-        <span><i style="background:#fff;width:2px"></i>当前时刻</span>
-      </div>
-    </div>
-
     <div class="flow">
-      <b>消费顺序</b>：窗口内每轮 = 内存剪枝过期（escortEnd 比当前时刻）→ 补打池逐台 lootFlow（打到不能打为止）→ 配额尽 / 池子空 → 回到常规扫描消费主清单
+      <b>扫描顺序</b>：每轮出列表 → 主清单命中按优先级排序 → 补打命中（且不命中主清单）追加为末位候选 → 按序攻打，当日配额 <code>lootNum</code> 用尽即停（补打与主拦截共用配额）
     </div>
   </div>
 
   <p class="caption2">
-    <b>待实证项</b>：对不在当前随机列表的 truckId 直发 6476 是否被服务端接受（dashcam 录一次即可）。
-    若被拒 → 回退方案：窗口内临时加密扫描间隔、命中补打物品就地打，池子退化为「见过什么」的记录簿。
-    <br/><b>配额提示</b>：补打与主拦截共用当日 lootNum，白天打满则晚间无配额——池状态行常显剩余配额供玩家留量。
+    <b>实证结论（dashcam 2026-12-31）</b>：6476 只接受<b>当前随机列表内</b>的 truckId，对攒下来的旧车直发一律业务拒（<code>mail_title10011</code>「您来晚了」）；被刷走的车会重新刷回列表（17 分钟 ~ 2.7 小时）。
+    故「白天只记不打 + 晚间窗口直发」机制已删除（v6 迁移丢弃 <code>makeupStart</code>），补打降级为<b>命中即打的次优先级清单</b>。
+    <br/><b>配额提示</b>：补打与主拦截共用当日 lootNum，主清单打满则补打无配额可吃。
   </p>
 </div>
 

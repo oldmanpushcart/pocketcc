@@ -54,7 +54,7 @@
 > [`feat-英雄大满贯礼包.md`](feat-英雄大满贯礼包.md)（`src/feats/activity/aureole-gift/`，英雄大满贯「100 钻石特惠礼包」每日兑换：9849 PBV2、para4 条目与 extra 配额口径、截图文案与商店弹层 9623 的区分、日戳防重与置灰规则）、
 > [`快捷攻击-XL2钢铁战车.md`](快捷攻击-XL2钢铁战车.md)（`src/feats/battle/quick-attack/index.js` 注册表 `xl2` 场景，**不是独立 feat**：我方/敌方两个钢铁战车面板按 `_isEnemy` 分流 267/268，含录制逐键对过的载荷表与「未实证项」清单）、
 > [`feat-夺宝飞船轮次.md`](feat-夺宝飞船轮次.md)（`src/feats/system/map/` 夺宝飞船 tab 轮次列，三级时间锚点 139 arrive / 21380 entry / 雪花 t0 + 38/50/61s 区间推算，含外来船锚点覆盖率实测与降级链）、
-> [`feat-卡车争夺-补打.md`](feat-卡车争夺-补打.md)（`src/feats/player/truck-intercept/index.js` 补打池增量：白天「只记不打」入池（`escortTimeEnd` 行驶有效期反编译实证）、窗口内池优先串行消费（6476 直发、零发包预判、拒单不连坐主清单），6476 对池外 truckId 的服务端接受性待 dashcam 实证并附回退方案）。
+> [`feat-卡车争夺-补打.md`](feat-卡车争夺-补打.md)（`src/feats/player/truck-intercept/index.js` 补打清单增量：与主清单双向互斥的**次优先级清单**，列表命中就地打（rank 排主清单后吃剩余配额）；含 dashcam 实证「6476 只认当前随机列表内 truckId、列表外直发一律 `mail_title10011` 你来晚了」，故原「攒车入池 + 窗口直发」机制已删除（v6 迁移丢弃 `makeupStart`））。
 >
 > [`荒芜冰原-巨熊盛宴.md`](荒芜冰原-巨熊盛宴.md)（CQ26 **BWL 线**「巨兽盛宴」玩法说明，feat `cq26Feast` 两腿：礼盒 2106 / 巨熊宝藏 2108）—— 阶段机（GATHER→FEED→SHOW，22032）+ 融冰 2103 / 小游戏 2129 / 能量喂养 22044 / **奖励宝箱**（实体 315；2104/2105 自 2026-12 并入 `cq26WlChest`）逐条协议与实录数值；与采集线（NWL）互斥独立。
 >
