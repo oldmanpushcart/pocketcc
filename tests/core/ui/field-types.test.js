@@ -2530,7 +2530,7 @@ test('dynlist 复杂档走 module：摘要行「名 …… 值 ✎ 🗑」+ 表�
 
 test('dynlist 复杂档·两行式：徽标+sub 第二行 + multichips/check/置灰候选 + 标头小钮（批次4 farmrules 继任形态）', () => {
   configs['ft-dltwo'] = {
-    rules: [{ preset: 5, families: [7, 16], kinds: ['tower'], skill: true }],
+    rules: [{ preset: 5, families: [7, 16], kinds: ['tower'], skill: true, fillLower: true }],
   };
   const f = {
     fields: [
@@ -2568,20 +2568,29 @@ test('dynlist 复杂档·两行式：徽标+sub 第二行 + multichips/check/置
             ],
           },
           { key: 'skill', label: '技能', kind: 'check', text: '派兵前自动装配采集技能' },
+          { key: 'fillLower', label: '补员', kind: 'check', text: '缺格补同军种低级兵' },
         ],
-        summary: (r) => ({
-          name: '战斗' + r.preset,
-          badge: r.skill ? '技' : '',
-          sub: '金-雷 · 机',
+        summary: (r) => {
+          // badge 数组：每个开关一枚独立药丸（下田行「技」「补」）
+          const badges = [];
+          if (r.skill) badges.push('技');
+          if (r.fillLower) badges.push('补');
+          return { name: '战斗' + r.preset, badge: badges, sub: '金-雷 · 机' };
+        },
+        newRule: () => ({
+          preset: 5,
+          families: [7],
+          kinds: ['tower'],
+          skill: true,
+          fillLower: true,
         }),
-        newRule: () => ({ preset: 5, families: [7], kinds: ['tower'], skill: true }),
         topBtn: { label: '归还技能组2', title: '清理残留', onClick: () => {} },
       },
     ],
   };
   const html = buildFieldsHTML('ft-dltwo', f);
   assert.match(html, /class="pc-dlist-row pc-dl-sum pc-dl-sum2" data-didx="0"/); // 两行式才挂 sum2（单行禁折的开关类）
-  assert.match(html, /<span class="pc-dlbadge">技<\/span>/);
+  assert.match(html, /<span class="pc-dlbadge">技<\/span><span class="pc-dlbadge">补<\/span>/);
   assert.match(html, /<span class="pc-dlsub">金-雷 · 机<\/span>/);
   assert.doesNotMatch(html, /pc-dlval/); // 两行式不渲染单行值段
   assert.match(html, /class="pc-dl-topbtn" title="清理残留">归还技能组2/);
@@ -2591,6 +2600,7 @@ test('dynlist 复杂档·两行式：徽标+sub 第二行 + multichips/check/置
     /class="pc-dlchip" disabled aria-pressed="false" data-fk="kinds" data-fv="relic">遗/,
   );
   assert.match(html, /<input type="checkbox" data-fk="skill" checked>/);
+  assert.match(html, /<input type="checkbox" data-fk="fillLower" checked>/);
   assert.match(html, /<option value="9" disabled title="已被其它队伍占用">采集9/);
 });
 
@@ -3916,4 +3926,135 @@ test('dockslots 分组卡片：一组一行、组内独立编号、添加落到�
   assert.match(solo, /class="pc-dgroup" data-gid="g1"/);
   assert.match(solo, /data-gact="up" title="上移分组" aria-label="上移分组" disabled/);
   assert.match(solo, /data-gact="del" title="删除分组（槽移到首个分组）" disabled/);
+});
+
+// ───────────── matrixselect：按行选项 + onCellChange 联动 ─────────────
+const { matrixselectType: mtxType } =
+  await import('../../../extension/src/core/ui/field-types/matrixselect.js');
+
+test('matrixselect render：缺省四档；rowOptions 按行覆盖、缺行回退 cellOptions', () => {
+  const fdDefault = {
+    key: 'm',
+    label: '矩阵',
+    codes: [1, 2],
+    matrix: { cols: ['陆军'], rows: ['普通', '雷神'] },
+  };
+  const htmlDefault = mtxType.render({ 1: 1, 2: 0 }, fdDefault, {});
+  assert.ok(htmlDefault.includes('<option value="0">不维修</option>'));
+  assert.ok(htmlDefault.includes('<option value="3">钻石维修</option>'));
+
+  const fd = {
+    key: 'm',
+    label: '按军种',
+    codes: [1, 2],
+    matrix: { cols: ['陆军'], rows: ['普通', '雷神'] },
+    cellOptions: [
+      { value: 0, label: '不维修' },
+      { value: 1, label: '普通维修' },
+    ],
+    rowOptions: [
+      [
+        { value: 0, label: '不治疗' },
+        { value: 1, label: '只降级' },
+        { value: 2, label: '降级合成' },
+      ],
+    ],
+    hint: '提示',
+  };
+  const html = mtxType.render({ 1: 2, 2: 1 }, fd, {});
+  assert.ok(html.includes('data-code="1" aria-label="普通·陆军"'));
+  assert.match(
+    html,
+    /data-code="1"[^>]*><option value="0">不治疗<\/option><option value="1">只降级<\/option><option value="2" selected>降级合成<\/option>/,
+  );
+  // 第二行 rowOptions 缺项 → 回退 cellOptions（不含降级合成）
+  assert.match(
+    html,
+    /data-code="2"[^>]*><option value="0">不维修<\/option><option value="1" selected>普通维修<\/option><\/select>/,
+  );
+  assert.ok(html.includes('<div class="pc-rnghint">提示</div>'));
+});
+
+test('matrixselect change：先写值调 onCellChange，再 refresh 与 commit；无钩子不 refresh', () => {
+  const makeCtx = (fd) => {
+    const order = [];
+    const calls = { refresh: 0, commit: 0 };
+    return {
+      c: { m: {} },
+      fd,
+      order,
+      calls,
+      refresh() {
+        calls.refresh++;
+        order.push('refresh');
+      },
+      commit() {
+        calls.commit++;
+        order.push('commit');
+      },
+    };
+  };
+  const ev = { target: { getAttribute: (k) => (k === 'data-code' ? '2' : null), value: '1' } };
+
+  const hooked = makeCtx({
+    key: 'm',
+    onCellChange(map, code, mode) {
+      hooked.order.push('hook');
+      map[1] = 2;
+      assert.equal(code, 2);
+      assert.equal(mode, 1);
+      assert.equal(map[2], 1);
+    },
+  });
+  mtxType.events[0].run(ev, hooked);
+  assert.equal(hooked.c.m[2], 1);
+  assert.equal(hooked.c.m[1], 2);
+  assert.deepEqual(hooked.order, ['hook', 'refresh', 'commit']);
+  assert.deepEqual(hooked.calls, { refresh: 1, commit: 1 });
+
+  const plain = makeCtx({ key: 'm' });
+  mtxType.events[0].run(ev, plain);
+  assert.equal(plain.c.m[2], 1);
+  assert.equal(plain.calls.refresh, 0);
+  assert.equal(plain.calls.commit, 1);
+});
+
+test('matrixselect click：全选/清空写全码并 refresh+commit，不触发 onCellChange', () => {
+  let hook = 0;
+  const makeCtx = () => {
+    const calls = { refresh: 0, commit: 0 };
+    return {
+      c: { m: {} },
+      fd: {
+        key: 'm',
+        codes: [1, 2, 3],
+        onCellChange() {
+          hook++;
+        },
+      },
+      calls,
+      refresh() {
+        calls.refresh++;
+      },
+      commit() {
+        calls.commit++;
+      },
+    };
+  };
+  const allCtx = makeCtx();
+  mtxType.events[1].run({ target: { closest: (s) => (s === '.pc-moptall' ? {} : null) } }, allCtx);
+  assert.deepEqual(allCtx.c.m, { 1: 1, 2: 1, 3: 1 });
+  assert.equal(allCtx.calls.refresh, 1);
+  assert.equal(allCtx.calls.commit, 1);
+  assert.equal(hook, 0);
+
+  const noneCtx = makeCtx();
+  mtxType.events[1].run(
+    { target: { closest: (s) => (s === '.pc-moptnone' ? {} : null) } },
+    noneCtx,
+  );
+  assert.deepEqual(noneCtx.c.m, { 1: 0, 2: 0, 3: 0 });
+  assert.equal(noneCtx.calls.refresh, 1);
+  assert.equal(noneCtx.calls.commit, 1);
+  assert.equal(hook, 0);
 });

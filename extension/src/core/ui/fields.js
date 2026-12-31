@@ -111,8 +111,15 @@ export function buildFieldsHTML(fid, f) {
         //   由 refreshFieldVisibility 随 cfg 就地回写——渲染是一次性的，不标记则勾选变更后摘要失真。
         const hasSummary = typeof fd.secSummary === 'function';
         const summary = hasSummary ? String(fd.secSummary(c, fid) || '') : '';
+        // fd.secTitle(cfg) 可选：标题文本随配置变（`section` 仍是稳定键，只管分组归并）。
+        //   标记只在声明了 secTitle 时打，其余卡片输出逐字节不变（ui-snapshot 基线）；回写见 panel.js。
+        const hasDynTitle = typeof fd.secTitle === 'function';
+        const titleAttr = hasDynTitle
+          ? ` data-sectitle="${escAttr(fd.section)}" data-sectitlefid="${fid}"`
+          : '';
+        const titleText = hasDynTitle ? escAttr(String(fd.secTitle(c, fid) || '')) : fd.section;
         out.push(
-          `<button type="button" class="pc-fsec pc-fsectoggle${collapsed ? '' : ' open'}" aria-expanded="${collapsed ? 'false' : 'true'}"><span class="pc-fsecchev">▶</span><span>${fd.section}</span>${
+          `<button type="button" class="pc-fsec pc-fsectoggle${collapsed ? '' : ' open'}" aria-expanded="${collapsed ? 'false' : 'true'}"><span class="pc-fsecchev">▶</span><span${titleAttr}>${titleText}</span>${
             hasSummary
               ? `<span class="pc-fsecsum" data-secsum="${escAttr(fd.section)}" data-secsumfid="${fid}">${escAttr(summary)}</span>`
               : ''

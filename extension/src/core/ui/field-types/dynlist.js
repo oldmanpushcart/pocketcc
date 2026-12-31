@@ -14,7 +14,7 @@
  *   弹层为小型表单（chips 胶囊/下拉/文本/UID 反查），
  *   编辑态底栏「删除｜取消｜保存」、添加态「取消｜＋添加」；cfg[fd.key] 仍是规则对象数组，旧档零迁移。
  *   两行式摘要（§2.1 第三档，继任 farmrules，2026-12-30 批次4）：summary 返回 {name,badge?,sub?} 时行升为
- *   第一行 `主体名 [徽标] ✎ 🗑` + 第二行 s2 弱色摘要串；表单控件扩 kind:'multichips'（数组多选）/kind:'check'（布尔勾选）/
+ *   第一行 `主体名 [徽标…] ✎ 🗑` + 第二行 s2 弱色摘要串（badge 可给数组，逐项一枚药丸）；表单控件扩 kind:'multichips'（数组多选）/kind:'check'（布尔勾选）/
  *   kind:'text'（自由文本）/kind:'uid'（数字 UID + 失焦反查昵称，继任 uidlist，2026-12-30 批次6；保存时备注留空回退反查名），
  *   option.dis+title 渲染置灰项（已选中的不锁死，取消路径保留）；fd.topBtn 在标头挂小幽灵钮（如「归还技能组2」，
  *   onClick 由 feat 侧自接 bus，core 不反查 feat）；跨字段联动（如只剩雷神剔遗迹）走 fd.onDraft(draft,key,c) 就地收敛草稿；
@@ -23,7 +23,7 @@
  *   （form/summary/newRule/addNoun，check 档随 rowCheck），feat 侧零 import——arch 闸「ui-only-boot-and-self」禁玩法依赖 core/ui。
  * 弹层基座与 kindpop 同纪律：Popover API 主路径（popovertarget 原生开合），老 Chrome 降级流内展开（.pc-dlist.pc-open）。
  * fd 契约：{ label, hint, all, resolve, common?:[id], max?, addNoun?, uidItem?, sortable?, checkable?, offKey?, migrate?, secSummary?,
- *   form?:[fieldDesc], summary?:(item,c)=>({name,val?,badge?,sub?}), newRule?:(c)=>item, onAdd?:(c,ctx)=>void,
+ *   form?:[fieldDesc], summary?:(item,c)=>({name,val?,badge?:string|string[],sub?}), newRule?:(c)=>item, onAdd?:(c,ctx)=>void,
  *   onDraft?:(draft,key,c)=>void, rowCheck?:boolean, topBtn?:{label,title,onClick:(c,ctx)=>void} }。
  *   fieldDesc = { key, label, kind:'chips'|'multichips'|'select'|'check'|'text'|'uid', text?, title?, placeholder?,
  *   options:[{value,label,dis?,title?}]|((c,q)=>…) }；
@@ -299,11 +299,12 @@ function newDraft(fd, c, idx, arr) {
 
 /**
  * 摘要行值段：fd.summary(item,c) → {name,val?,badge?,sub?}；summary 缺失/抛错兜底为对象 JSON 化（不断渲染）。
- * sub 非空即升两行式（§2.1 第三档）：第一行 `名 [徽标] › ×`，第二行 s2 弱色摘要串；val 段只在单行式渲染。
+ * sub 非空即升两行式（§2.1 第三档）：第一行 `名 [徽标…] › ×`，第二行 s2 弱色摘要串；val 段只在单行式渲染。
+ * badge 收字符串或字符串数组：数组按序各渲染一枚独立药丸（下田行「技」「补」两个独立开关）。
  * @param {object} fd 字段描述符
  * @param {object} item 规则对象
  * @param {object} c 该 feature 配置
- * @returns {{name:string,val:string,badge:string,sub:string}}
+ * @returns {{name:string,val:string,badge:string[],sub:string}}
  */
 function complexSummary(fd, item, c) {
   try {
@@ -312,13 +313,16 @@ function complexSummary(fd, item, c) {
       return {
         name: String(s.name),
         val: s.val == null ? '' : String(s.val),
-        badge: s.badge == null ? '' : String(s.badge),
+        badge:
+          s.badge == null
+            ? []
+            : (Array.isArray(s.badge) ? s.badge.map(String) : [String(s.badge)]).filter(Boolean),
         sub: s.sub == null ? '' : String(s.sub),
       };
   } catch {
     /* 兜底走下方 */
   }
-  return { name: String((item && item.type) || ''), val: '', badge: '', sub: '' };
+  return { name: String((item && item.type) || ''), val: '', badge: [], sub: '' };
 }
 
 /**
@@ -344,7 +348,7 @@ function complexRowsHTML(fd, c, arr) {
         `<div class="pc-dlist-row pc-dl-sum${two ? ' pc-dl-sum2' : ''}${off ? ' pc-dlist-off' : ''}" data-didx="${i}">` +
         chk +
         `<span class="pc-dlname" title="${escAttr(s.name)}">${escAttr(s.name)}</span>` +
-        (s.badge ? `<span class="pc-dlbadge">${escAttr(s.badge)}</span>` : '') +
+        s.badge.map((b) => `<span class="pc-dlbadge">${escAttr(b)}</span>`).join('') +
         (two ? '' : `<span class="pc-dlval" title="${escAttr(s.val)}">${escAttr(s.val)}</span>`) +
         `<button type="button" class="pc-dlact" aria-label="编辑「${escAttr(s.name)}」">${ICON_EDIT}</button>` +
         `<button type="button" class="pc-dlist-x" aria-label="删除「${escAttr(s.name)}」">${ICON_DEL}</button>` +

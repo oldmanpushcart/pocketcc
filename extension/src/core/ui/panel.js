@@ -83,6 +83,7 @@ export function buildDiamondStatus(d) {
  * showIf 抛错按**可见**处理：宁可多显一行，也静默不掉用户能改的字段。
  * 顺带回写可折叠头摘要（fd.secSummary，data-secsum 标记）：摘要文本在 buildFieldsHTML 一次性渲染，
  *   不随 cfg 变更自更新，借本函数的同一触发时机（change 委托/刷新一拍/展开补核）就地刷新。
+ * 折叠头标题（fd.secTitle，data-sectitle 标记）同一口径：只改标题文本，折叠态/箭头/aria 全不动。
  * @param {Element} root 扫描范围（整个面板）
  */
 export function refreshFieldVisibility(root) {
@@ -135,6 +136,22 @@ export function refreshFieldVisibility(root) {
     let s;
     try {
       s = String(fd.secSummary(configs[f.id], f.id) || '');
+    } catch (e) {
+      return;
+    }
+    if (el.textContent !== s) el.textContent = s;
+  });
+  // 折叠头标题随当前 cfg 回写（fd.secTitle）：与摘要同一触发时机、同一「抛错保持原文案」口径
+  root.querySelectorAll('[data-sectitle]').forEach((el) => {
+    const f = findFeature(el.dataset.sectitlefid);
+    if (!f) return;
+    const fd = f.fields.find(
+      (x) => x.section === el.dataset.sectitle && typeof x.secTitle === 'function',
+    );
+    if (!fd) return;
+    let s;
+    try {
+      s = String(fd.secTitle(configs[f.id], f.id) || '');
     } catch (e) {
       return;
     }
