@@ -328,7 +328,7 @@ export class ArkFightEngine {
    * @returns {number} 0 = 现在可派；>0 = 还要等的毫秒数
    */
   _dispatchGate(ark, win, match) {
-    if (!win || win.phase !== 'fight') return 0;
+    if (!win || win.phase === 'ended') return 0;
     var len = logic.roundLen(match);
     var travel = Number(this.travelSec[ark.no]);
     if (len == null || !(travel > 0)) return 0;
@@ -338,6 +338,14 @@ export class ArkFightEngine {
     // 余量至少覆盖战斗时长：战斗是每轮尾巴上的 battle_time 秒，晚于战斗开始就等于这一轮白跑
     var battle = Number(match.battle_time);
     var margin = Number.isFinite(battle) && battle > ARK_ADVANCE_SEC ? battle : ARK_ADVANCE_SEC;
+    // 现在出发已赶不上本轮界：落地即在下一秒的轮换里被 904 召回（白跑一趟+英雄回程占着），
+    // 和平窗快结束时尤其明显，直接等下一轮界的出发点
+    if (this._srv + travel > end) {
+      var nextGoAt = end + len - margin - travel;
+      if (this._srv >= nextGoAt) return 0;
+      return Math.max(0, Math.round((nextGoAt - this._srv) * 1000));
+    }
+    if (win.phase !== 'fight') return 0; // 和平推进窗：到得了本轮界就走
     var goAt = end - margin - travel;
     if (this._srv >= goAt) return 0;
     return Math.max(0, Math.round((goAt - this._srv) * 1000));
@@ -616,6 +624,12 @@ export class ArkFightEngine {
     if (!(troops > 0)) return { ok: false, reason: 'plan-empty' };
     if (preset !== 0) {
       if (plan.presetHasHeroes && !(Array.isArray(plan.heroList) && plan.heroList.length > 0)) {
+        // 每场轮换下，上一趟被 904 召回/战斗结束自动返程的英雄还在回程里，重算器会把他们整队截空
+        this.log.info(
+          'preset heroes still returning, hold. preset=%d;heroes=%s',
+          preset,
+          (Array.isArray(plan.presetHeroIds) ? plan.presetHeroIds : []).join('/') || '-',
+        );
         return { ok: false, reason: 'heroes-unavailable' };
       }
       if (!planner || typeof planner.heroStatus !== 'function') {

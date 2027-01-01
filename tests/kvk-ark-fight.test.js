@@ -883,6 +883,26 @@ test('引擎：出发时机 = 下一轮界 − 余量 − 实测行军时长，�
   assert.equal(s.march.calls.attack.length, 1, '到点才派兵');
 });
 
+test('引擎：赶不上本轮界的行军不发（免得落地即被轮换召回白跑）', async () => {
+  let serverSec = SERVER_TIME;
+  const ROUND_END = SERVER_TIME + 200; // 轮长 300
+  const s = setup({
+    now: () => serverSec * 1000,
+    kvkOverrides: { kvk: { serverTime: () => serverSec } },
+    cfg: { enabled: true, rotation: 'perRound', rows: [{ preset: 1, arks: [1] }] },
+  });
+  s.engine.travelSec[1] = 60;
+  serverSec = ROUND_END - 5; // 只剩 5s，单程 60s 必跨过界
+  await s.engine.tickOnce();
+  assert.equal(s.march.calls.attack.length, 0, '赶不上轮界就不出发');
+  assert.equal(s.engine.getReason(), 'wait-round');
+
+  // 下一轮界的出发点 = 下一轮界 − 余量 − 单程
+  serverSec = ROUND_END + 300 - 30 - 60;
+  await s.engine.tickOnce();
+  assert.equal(s.march.calls.attack.length, 1, '等下一轮界的出发点再派');
+});
+
 test('引擎：从投影学到单程行军时长与真实轮界，并按赛季落盘恢复', async () => {
   const saved = {};
   const storage = {
