@@ -667,7 +667,8 @@ export class KvkGatherEngine {
     var plan;
     try {
       planner = new BattleCtor().plan().preset(args.index, args.type);
-      if (planner && typeof planner.adjust === 'function') planner.adjust({ autoFill: false });
+      // 统一补位（缺省只补本队军种）：预设某格兵不足被剔空时用同军种低级兵填补，负重不够不再少收
+      if (planner && typeof planner.adjust === 'function') planner.adjust();
       plan = planner.build();
     } catch (e) {
       this.log.debug('gather plan threw. team=%d;preset=%d', row.team, args.index);

@@ -510,8 +510,9 @@ async function strategyAttack(snap) {
         'enemy base in zone ' + offz + ', not current zone, cross-zone unreachable, defer flank',
       stop: false,
     };
-  // 显式 autoFill:false：满编闸要识别残阵（补位会把残阵补成满编而绕过闸门）
-  var marchData = new Battle().plan().preset(cfg.preset).adjust({ autoFill: false }).build();
+  // 缺格补同军种低级兵（core/battle.js 缺省口径）：残阵用同军种低级兵补满再反击，
+  // 满编闸就按「补位后会不会满编」判——补得出满编才动手
+  var marchData = new Battle().plan().preset(cfg.preset).adjust().build();
   if (!marchData.armyListNew.length)
     return {
       result: 'fail',
@@ -664,8 +665,9 @@ async function strategyCounter(snap) {
         'enemy base in zone ' + offz + ', not current zone, cross-zone unreachable, defer counter',
       stop: false,
     };
-  // 显式 autoFill:false：满编闸要识别残阵（补位会把残阵补成满编而绕过闸门）
-  var marchData = new Battle().plan().preset(cfg.preset).adjust({ autoFill: false }).build();
+  // 缺格补同军种低级兵（core/battle.js 缺省口径）：残阵用同军种低级兵补满再反击，
+  // 满编闸就按「补位后会不会满编」判——补得出满编才动手
+  var marchData = new Battle().plan().preset(cfg.preset).adjust().build();
   if (!marchData.armyListNew.length)
     return {
       result: 'fail',

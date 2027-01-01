@@ -500,7 +500,7 @@ test('完整链路（注入归属解析）：901→1463→902(marchType3)，clai
   assert.equal(atk.marchType, 3);
   assert.deepEqual(atk.target, { x: 1100, y: 400 });
   assert.deepEqual(h.battle.calls.presets[0], { index: 1, type: 1 });
-  assert.deepEqual(h.battle.calls.adjust, { autoFill: false });
+  assert.equal(h.battle.calls.adjust, undefined, '采集派田走缺省 adjust()（统一补同军种低级兵）');
   const claims = neutralClaims.list();
   assert.equal(claims.length, 1);
   assert.equal(claims[0].owner, 'kvkGather');

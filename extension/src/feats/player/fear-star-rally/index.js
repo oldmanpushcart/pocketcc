@@ -274,7 +274,7 @@ function normalize(raw) {
  */
 function buildPlanFromPool(presets) {
   for (var i = 0; i < presets.length; i++) {
-    var plan = new Battle().plan().preset(presets[i]).adjust({ autoFill: false }).build();
+    var plan = new Battle().plan().preset(presets[i]).adjust().build();
     if (!plan.armyListNew.length) continue; // 该部队兵已全在外
     if (plan.presetHasHeroes && !plan.heroList.length) continue; // 英雄未释放
     return plan;
@@ -565,7 +565,12 @@ async function searchPoint(minLevel, maxLevel) {
     pointType: POINT_TYPE,
   });
   var pt = r.point;
-  if (!pt) return null;
+  if (!pt) {
+    // 906 的投递失败/超时在 map.searchPoint 里被吞成 sent:false（骨架永不 reject），此处必须留痕，
+    // 否则「拍子空转」与「确实没怪」在日志里长得一模一样（实证：一周 320 发无应答、零日志线索）。
+    if (r.err) log.warn('906 search failed. lv=%d-%d;err=%s', minLevel, maxLevel, r.err.message);
+    return null;
+  }
   return { x: pt.x | 0, y: pt.y | 0 };
 }
 

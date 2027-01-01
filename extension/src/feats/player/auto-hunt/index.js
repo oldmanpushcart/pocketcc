@@ -825,7 +825,7 @@ function buildPlanFromPool(presets, usedThisCycle) {
  * @returns {object|null} MarchData
  */
 function buildPlan(preset) {
-  var plan = new Battle().plan().preset(preset).adjust({ autoFill: false }).build();
+  var plan = new Battle().plan().preset(preset).adjust().build();
   if (!plan.armyListNew.length) return null; // 该部队兵已全在外
   if (plan.presetHasHeroes && !plan.heroList.length) return null; // 英雄未释放
   return plan;
@@ -1044,6 +1044,10 @@ async function searchPoint(seg, taken) {
       pointType: seg.pointType,
     });
     pt = r.point;
+  }
+  if (!pt && r.err) {
+    // 骨架把投递失败/超时吞成 err 且永不 reject；不打这条，「空转」与「没怪」在日志里无法区分
+    log.warn('906 search failed. group=%d;err=%s', seg.groupType, r.err.message);
   }
   if (!pt) return null;
   var key = (pt.x | 0) + ',' + (pt.y | 0);
