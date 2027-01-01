@@ -90,6 +90,9 @@ const cfg = {
 /** @type {number} 连续这么多次扫描都没矿脉，才把扫描间隔从 active 降到 idle（去抖：单次漏扫不立即降频） */
 const EMPTY_STREAK_IDLE = 2;
 
+/** @type {number} 「本拍无矿脉」出口留痕窗口（毫秒）：同一 code 在此窗口内只打一条并附被压条数 */
+const SKIP_LOG_MS = 1000 * 60 * 10;
+
 /** @type {object|null} 网络底座（promise 封装 pocketcc.net） */
 var net;
 
@@ -189,7 +192,13 @@ async function doScan() {
     if (!aliveFn()) return;
 
     if (!ret.ok || !ret.data || !ret.data.length) {
-      log.debug('no mines found. code=%d', ret.code);
+      log.throttled(
+        'no-mines:' + ret.code,
+        SKIP_LOG_MS,
+        'debug',
+        'no mines found. code=%d',
+        ret.code,
+      );
       queue.length = 0;
       emptyStreak++;
       return;

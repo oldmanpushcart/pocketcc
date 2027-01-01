@@ -229,19 +229,21 @@ export class RoundChatEngine {
     this.#plan = maintainPlan(prevPlan, idleNow, sec, this.#teamId());
     if (prevPlan && prevPlan.kind !== 'idle' && (!this.#plan || this.#plan.kind === 'idle')) {
       this.#burnedRound = prevPlan.round; // 本轮点名已消耗：不再二次采用，回归下轮重新报名
-      log.info(
-        'gc: round %d plan (%s captain %s) released: %s',
-        prevPlan.round,
-        prevPlan.kind,
-        prevPlan.captain || '?',
-        !idleNow
-          ? prevPlan.teamId
-            ? 'plan team replaced'
-            : 'hold timeout'
-          : prevPlan.touched
-            ? 'left team'
-            : 'hold timeout',
-      );
+      // 计划本身是轮内对象，换队即释放属每轮一次的常规生命周期（实证一周 9.5k 行、全部同一文案）；
+      // 只有「离队」「等点名超时」才是值得进 info 的真事件，常规换队降到 debug 让 info 通道可扫。
+      var why = !idleNow
+        ? prevPlan.teamId
+          ? 'plan team replaced'
+          : 'hold timeout'
+        : prevPlan.touched
+          ? 'left team'
+          : 'hold timeout';
+      var line = 'gc: round %d plan (%s captain %s) released: %s';
+      if (why === 'plan team replaced') {
+        log.debug(line, prevPlan.round, prevPlan.kind, prevPlan.captain || '?', why);
+      } else {
+        log.info(line, prevPlan.round, prevPlan.kind, prevPlan.captain || '?', why);
+      }
     }
   }
 

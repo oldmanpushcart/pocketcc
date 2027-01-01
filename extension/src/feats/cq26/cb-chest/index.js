@@ -69,6 +69,8 @@ const MISS_COOL_MS = 10 * 60 * 1000;
 const MAX_REJECT = 3;
 /** 单次被拒后的冷却毫秒 */
 const REJECT_COOL_MS = 5 * 60 * 1000;
+/** 「无可领」出口留痕窗口（毫秒）：同一判据在此窗口内只打一条并附被压条数 */
+const SKIP_LOG_MS = 10 * 60 * 1000;
 
 // ── 模块态 ────────────────────────────────────────────────────────────
 /** @type {object|null} net 实例 */
@@ -460,7 +462,7 @@ async function cyclePass() {
   }
   if (!rows.length) {
     lastHadCandidate = false;
-    log.debug('no claimable cb box (22005 empty).');
+    log.throttled('cb:empty', SKIP_LOG_MS, 'debug', 'no claimable cb box (22005 empty).');
     return;
   }
   // 4. 时刻闸：过期闸离不开服务器秒（拿不到就当「无从判定」跳过整拍，与 wl-chest 同口径）
@@ -536,7 +538,18 @@ async function cyclePass() {
   }
   lastHadCandidate = !!head || picked.unknown.length > 0;
   if (!head) {
-    log.debug(
+    var shape =
+      rows.length +
+      '/' +
+      picked.unknown.length +
+      '/' +
+      picked.blocked.length +
+      '/' +
+      briefReasons(picked.blocked);
+    log.throttled(
+      'cb:none:' + shape,
+      SKIP_LOG_MS,
+      'debug',
       'no claimable cb box. snapshot=%d unknown=%d blocked=%d reasons=%s',
       rows.length,
       picked.unknown.length,

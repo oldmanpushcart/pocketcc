@@ -235,6 +235,8 @@ const SCAN_TICK_MS = 1000 * 30;
 const IDLE_ROUNDS = 3;
 /** @type {number} 空闲期周期 841 档位（毫秒）；推送唤醒不受影响 */
 const IDLE_SCAN_MS = 1000 * 60 * 3;
+/** @type {number} 「无可领」出口留痕窗口（毫秒）：同一档位在此窗口内只打一条并附被压条数 */
+const SKIP_LOG_MS = 1000 * 60 * 10;
 /** @type {number} 未发出、拒绝或重查无进展后的短重试（毫秒） */
 const RETRY_TICK_MS = 1000 * 20;
 /** @type {number} 服务器时钟不可用时的巡检间隔（毫秒） */
@@ -1282,7 +1284,13 @@ async function cycleRun() {
   if (!pendingCount) {
     idleStreak++;
     if (idleStreak >= IDLE_ROUNDS) applyScanTier(IDLE_SCAN_MS);
-    log.debug(
+    // 计数封顶在判据阈上：继续自增只会让文案秒秒不同（log-collect 只能折叠完全相同的行），
+    // 而超过 IDLE_ROUNDS 的部分对降档决策毫无影响。
+    if (idleStreak > IDLE_ROUNDS) idleStreak = IDLE_ROUNDS;
+    log.throttled(
+      'scan-skip:' + idleStreak,
+      SKIP_LOG_MS,
+      'debug',
       'claim scan skipped: no claimable reward in open activities. open=%d;idleStreak=%d',
       open.length,
       idleStreak,
