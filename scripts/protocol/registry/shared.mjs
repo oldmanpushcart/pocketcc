@@ -431,21 +431,6 @@ export default [
     ],
   },
   {
-    cmd: 1083,
-    dir: 'C2S',
-    note: 'GET_MIX_TERRITORY_INFO 全图各盟领地多边形（视口无关；KVK 机械田落点的地权真相源，time 游标全量/增量）',
-    src: '报文实证 dashcam-rec-20261230T135058-11981629951662-1798609858330（游戏侧 29 组 req/resp + 本盟 aid=400917391 顶点解码与 1001 主城方块对拍一致）',
-    fields:
-      'req {time:1,k:本图服号} → resp {time,serverId,territory:[{aid,sid,points:[[顶点10位串…],…]}]}（全量）；req {time:<上次resp.time>,k} → resp {time,addTerritory:[…],delTerritory:[…]}（增量按 sid 整组替换/删除）；顶点串 l：game x=floor(l%1e6/100)-100 / game y=floor(l/1e6)-100，末两位为角型（NWorldMapTerritoryLayer 同源解码，轴序与游戏变量名相反，以实测为准）',
-    usages: [
-      {
-        name: 'CMD_GET_MIX_TERRITORY',
-        feat: 'map',
-        file: 'core/map.js',
-      },
-    ],
-  },
-  {
     cmd: 1205,
     dir: null,
     note: '',
@@ -503,6 +488,26 @@ export default [
         name: 'CMD_SPEEDUP_CROSS_GOLD',
         feat: 'repair/constants',
         file: 'core/repair/constants.js',
+      },
+    ],
+  },
+  {
+    cmd: 1453,
+    dir: 'C2S',
+    note: 'KVK 联盟领地建筑列表（请求空体 {} → 一次全量 {list}，无分页；游戏按 kvk_building.build_type 拆分 2=联盟堡垒 / 1=电力站；只读用于候选，不调用 1454/1455/1456/1457）。auto-farm 用它当 KVK 选地锚点源，kvk-alliance-tower 用它当塔候选源',
+    src: '实机探针 2027-01-01（tools/kvk-cover-probe.devtools.js，aid=400917391 / 服 30639）：resp 102 条 = 100 条 bid=6001901(电力站) + 2 条 bid=6001902(堡垒)，全部 st=3 / st2=0 / pt 齐备，该批**无 b_end**（客户端 cpnUpdate1000MS 只在 st===Building 时读 b_end，故 b_end 应是「建造中才有」而非协议缺字段，待建造中样本校准）；静态源码核对来源 EightCountryAllianceTerritoryData / EightCountryAllianceTerritoryMainPanel / WorldSiteDetailPanel.kvk_Assembly（st2 全 0，无失效站样本，NO_ACTIVE 语义尚未实机校准）',
+    fields:
+      'req {} → resp {list:[{id,bid,st,st2,pt:{x,y},rpt,aid,a_name,a_tag,ct,dur,cd,fix_cd,army_size,march_size,serverId,sid}]}（实机实测字段集；b_end 仅在 st=2 建造中出现）；st 枚举 AllianceTerritoryBuildStatus Locked=0/CanBuild=1/Building=2/CanGarrison=3（建成站实测 st=3=CanGarrison）；st2 枚举 KVKAllianceTerritoryBuildStatus NORMAL=0/FIREING=1/FIXING=2/NO_ACTIVE=3，面板文案依次 正常/燃烧中/维修中/未激活（实测全 0）；容量读 kvk_building.force_capacity（严格 season_id+bid 唯一匹配，缺表/不可读兜底 1200）',
+    usages: [
+      {
+        name: 'CMD_KVK_ALLIANCE_BUILDING',
+        feat: 'auto-farm',
+        file: 'feats/player/auto-farm/kvk-anchor.js',
+      },
+      {
+        name: 'CMD_KVK_ALLIANCE_BUILDING',
+        feat: 'kvk-alliance-tower',
+        file: 'feats/kvk/kvk-alliance-tower/constants.js',
       },
     ],
   },
@@ -584,6 +589,26 @@ export default [
         name: 'CMD_GET_QUICK_REPARE',
         feat: 'repair/constants',
         file: 'core/repair/constants.js',
+      },
+    ],
+  },
+  {
+    cmd: 2125,
+    dir: 'C2S',
+    note: '巨兽攻打——唯一写动作（BEAST_SKILL_ACTIVATE，即时结算）',
+    src: '',
+    fields:
+      'req {wastelandIndex,troop:{armyPosList[],heroList[],formationV2,extraArmyPos}} → resp {isOk,fightValue}（即时结算）',
+    usages: [
+      {
+        name: 'CMD_CQ26_BEAST_ACTIVATE',
+        feat: 'quick-attack',
+        file: 'feats/battle/quick-attack/constants.js',
+      },
+      {
+        name: 'CMD_ATTACK',
+        feat: 'wl-beast',
+        file: 'feats/cq26/wl-beast/constants.js',
       },
     ],
   },

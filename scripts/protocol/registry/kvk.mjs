@@ -3,21 +3,6 @@
 // 条目键 = 协议号；名字是 feat 局部别名（同名异号是局部命名，非漂移）。src 为人工标注的出处说明，渐进补充。
 export default [
   {
-    cmd: 1453,
-    dir: 'C2S',
-    note: 'KVK 联盟领地建筑列表（请求空体 {}；响应 {list}，静态源码核对，实机字段待校准；游戏按 kvk_building.build_type 拆分 2=联盟堡垒 / 1=电力站；堡垒电站只读用于候选，不调用 1454/1455/1456/1457）',
-    src: '客户端静态源码核对：EightCountryAllianceTerritoryData / EightCountryAllianceTerritoryMainPanel / WorldSiteDetailPanel.kvk_Assembly（非实机录制；2026-12-24 未做 1453 实机探针，不伪造校准）',
-    fields:
-      'req {} → resp {list:[{id,bid,st,st2,army_size,dur,cd,fix_cd,b_end,pt:{x,y}}]}（pt/字段名静态源码核对，实机待校准）；st 枚举 AllianceTerritoryBuildStatus Locked=0/CanBuild=1/Building=2/CanGarrison=3；st2 枚举 KVKAllianceTerritoryBuildStatus NORMAL=0/FIREING=1/FIXING=2/NO_ACTIVE=3；容量读 kvk_building.force_capacity（严格 season_id+bid 唯一匹配，缺表/不可读兜底 1200）；当前 M2 按设计过滤 st===2 且 b_end - ServerTime > 600（st===2 与 CanGarrison=3 语义冲突待实机确认）',
-    usages: [
-      {
-        name: 'CMD_KVK_ALLIANCE_BUILDING',
-        feat: 'kvk-alliance-tower',
-        file: 'feats/kvk/kvk-alliance-tower/constants.js',
-      },
-    ],
-  },
-  {
     cmd: 1461,
     dir: 'C2S',
     note: 'KVK 小地图信息（请求空体 {}；游戏 HUD 小地图同源只读查询；2026-12-27 C8S2 实机三探针校准：building.x/y = 服务器权威 tile，方舟 = kvk_building.coordinate y+14 = 1455 rpt，10/10 全中；ark-fight 派兵 902 目标以此为准，表 coordinate 仅锚点角不可直接当落点）',

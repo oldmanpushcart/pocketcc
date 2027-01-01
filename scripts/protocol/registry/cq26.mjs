@@ -188,21 +188,6 @@ export default [
     ],
   },
   {
-    cmd: 2125,
-    dir: 'C2S',
-    note: '巨兽攻打——唯一写动作（BEAST_SKILL_ACTIVATE，即时结算）',
-    src: '',
-    fields:
-      'req {wastelandIndex,troop:{armyPosList[],heroList[],formationV2,extraArmyPos}} → resp {isOk,fightValue}（即时结算）',
-    usages: [
-      {
-        name: 'CMD_ATTACK',
-        feat: 'wl-beast',
-        file: 'feats/cq26/wl-beast/constants.js',
-      },
-    ],
-  },
-  {
     cmd: 2129,
     dir: 'C2S',
     note: 'NWL 融冰小游戏——唯一出网动作（{id:Int64,index:档位} 实录逐键）',
