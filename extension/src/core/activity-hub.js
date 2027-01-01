@@ -40,6 +40,12 @@ const SCAN_MIN_GAP_MS = 2000;
 const REFRESH_MIN_GAP_MS = 3000;
 
 /**
+ * @type {number} 「快照整表替换」留痕窗口（毫秒）：每次成功 841 都会全表替换，但多数轮次活动数与待合并数不变，
+ *   逐轮打就是同一件事的回声；同一 (activities,pending) 组合在此窗口内只留第一条。
+ */
+const REPLACED_LOG_MS = 10 * 60 * 1000;
+
+/**
  * 活动 id 归一为索引键：841 的 id 与 10912 的 aid 可能 number/string 混用，
  * 统一 String；空值返回空串（调用方丢弃）。
  * @param {*} v 活动 id
@@ -301,7 +307,10 @@ export function createActivityHub(o) {
           log.debug('pending extra dropped: activity absent from 841. activityId=%s', key);
         }
       }
-      log.debug(
+      log.throttled(
+        '841-replaced:' + snapshot.size + '/' + pendingExtras.size,
+        REPLACED_LOG_MS,
+        'debug',
         'cmd 841 snapshot replaced. activities=%d;pending=%d',
         snapshot.size,
         pendingExtras.size,
