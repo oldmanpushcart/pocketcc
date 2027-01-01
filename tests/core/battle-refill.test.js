@@ -180,7 +180,7 @@ globalThis.__require = function (name) {
   }
 };
 
-const { Battle, marchTroopCount } = await import('../../extension/src/core/battle.js');
+const { Battle, marchTroopCount, queueBranch } = await import('../../extension/src/core/battle.js');
 const { reprobe } = await import('../../extension/src/core/acl-engine.js');
 
 /** 重置假游戏态（用例隔离） */
@@ -283,7 +283,7 @@ function branchOf(heroIds, rows, powers) {
   world.heroMarchable = heroIds.map((id) => ({ _id: id }));
   world.tables = { hero: rows };
   world.heroPower = powers || {};
-  return new Battle().plan().preset(1).adjust().autoFill().build().autoFillInfo.branch;
+  return queueBranch(heroIds);
 }
 
 // ── ① 默认开启补位 / 显式关闭零回归 ─────────────────────────────────
@@ -354,6 +354,32 @@ test('空缺格：用本队军种（陆军）等级最高的闲置部队补满',
     filled: [{ pos: 2, armyId: 13, cross: false }],
     skipped: [],
   });
+});
+
+test('候选按 armyId 去重：实例多的兵种不占满试配预算，其它兵种仍能补上', () => {
+  resetWorld();
+  world.presets = [
+    preset(
+      [
+        { armyId: 11, num: 100, pos: 0 },
+        { armyId: 12, num: 100, pos: 1 },
+      ],
+      [1],
+    ),
+  ];
+  // 11 有 15 个实例（池子已被预设格吃完）、12 全在外 → 格 pos1 空缺；
+  // 去重前 12 次试配全撞在 11 上，13 永远轮不到（实机：190 个 10101 实例把预算占满）
+  const armies = [];
+  for (let i = 0; i < 15; i++) armies.push(army(11, { level: 5 }));
+  armies.push(army(13, { level: 4 }));
+  world.armies = armies;
+  world.pool = { 11: 100, 12: 0, 13: 100 };
+  world.heroMarchable = [{ _id: 1 }];
+  world.tables = { hero: { 1: { army_type: 101, power: 10 } } };
+
+  const d = new Battle().plan().preset(1).adjust().autoFill().build();
+  assert.deepEqual(d.autoFillInfo.filled, [{ pos: 2, armyId: 13, cross: false }]);
+  assert.deepEqual(d.autoFillInfo.skipped, []);
 });
 
 // ── ③ 雷神兵默认排除 / allowThor 参与 ────────────────────────────────
@@ -472,7 +498,7 @@ test('预设推导：本队军种顶部是雷神 → 雷神参与且按该等级
   assert.deepEqual(d.autoFillInfo.filled, [{ pos: 2, armyId: 33, cross: false }]);
 });
 
-test('预设推导：跨军种兜底同受本队军种上限约束', () => {
+test('预设推导：跨军种兜底同受本队军种上限约束（strictBranch:false 才跨）', () => {
   resetWorld();
   world.presets = [
     preset(
@@ -494,7 +520,7 @@ test('预设推导：跨军种兜底同受本队军种上限约束', () => {
   world.tables = { hero: { 1: { army_type: 101, power: 10 } } };
   armyTable({ 21: specRow(101, 20), 22: specRow(101, 18) });
 
-  const d = new Battle().plan().preset(1).adjust().autoFill().build();
+  const d = new Battle().plan().preset(1).adjust().autoFill({ strictBranch: false }).build();
   assert.deepEqual(d.autoFillInfo.filled, [{ pos: 2, armyId: 42, cross: true }]);
 });
 
@@ -635,7 +661,7 @@ test('军种投票：2:1 取多数、1:1:1 取战力最高英雄军种、2:2 取
 });
 
 // ── ⑧ 跨军种兜底 ─────────────────────────────────────────────────────
-test('跨军种兜底：本队军种无兵时用其它军种最高级，autoFillInfo.filled[].cross=true', () => {
+test('跨军种兜底（strictBranch:false）：本队军种无兵时用其它军种最高级，filled[].cross=true', () => {
   resetWorld();
   world.presets = [
     preset(
@@ -656,13 +682,18 @@ test('跨军种兜底：本队军种无兵时用其它军种最高级，autoFill
   world.heroMarchable = [{ _id: 1 }];
   world.tables = { hero: { 1: { army_type: 101, power: 10 } } };
 
-  const d = new Battle().plan().preset(1).adjust().autoFill().build();
+  // 缺省严格同军种（本队无兵 → 整格留空）；跨军种兜底需显式放宽
+  const strict = new Battle().plan().preset(1).adjust().autoFill().build();
+  assert.deepEqual(strict.autoFillInfo.filled, []);
+  assert.deepEqual(strict.autoFillInfo.skipped, [2]);
+
+  const d = new Battle().plan().preset(1).adjust().autoFill({ strictBranch: false }).build();
   assert.deepEqual(d.autoFillInfo.filled, [{ pos: 2, armyId: 31, cross: true }]);
   assert.deepEqual(d.armyListNew[1], { pos: 2, armyId: 31, armyNum: 100 });
 });
 
-// ── ⑧b 严格同军种（下田补员 fillLower）─────────────────────────────
-test('strictBranch：同军种没兵不跨军种兜底，整格留空（缺省档对照会抓跨军种）', () => {
+// ── ⑧b 缺省严格同军种（补员只为凑满编，不换军种）──────────────────
+test('严格同军种：缺省即不跨军种，整格留空（strictBranch:false 才抓跨军种）', () => {
   resetWorld();
   world.presets = [
     preset(
@@ -683,12 +714,7 @@ test('strictBranch：同军种没兵不跨军种兜底，整格留空（缺省�
   world.tables = { hero: { 1: { army_type: 101, power: 10 } } };
   armyTable({ 11: specRow(101, 5), 12: specRow(101, 4), 21: specRow(201, 4) });
 
-  const strict = new Battle()
-    .plan()
-    .preset(1)
-    .adjust({ autoFill: false })
-    .autoFill({ strictBranch: true })
-    .build();
+  const strict = new Battle().plan().preset(1).adjust().build();
   assert.deepEqual(
     strict.armyListNew,
     [{ pos: 1, armyId: 11, armyNum: 100 }],
@@ -696,7 +722,7 @@ test('strictBranch：同军种没兵不跨军种兜底，整格留空（缺省�
   );
   assert.deepEqual(strict.autoFillInfo, { branch: 101, filled: [], skipped: [2] });
 
-  const loose = new Battle().plan().preset(1).adjust().autoFill().build();
+  const loose = new Battle().plan().preset(1).adjust().autoFill({ strictBranch: false }).build();
   assert.deepEqual(loose.autoFillInfo.filled, [{ pos: 2, armyId: 21, cross: true }]);
 });
 

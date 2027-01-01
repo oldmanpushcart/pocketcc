@@ -10,7 +10,7 @@
  *   2125 载荷逐键形态（HARD）：体 {wastelandIndex,troop} 两键 / troop 键集 ⊆ {heroList,armyPosList,
  *     formationV2,extraArmyPos} / armyPosList 行恰三键 {pos,armyId,armyNum} 且 pos ∈ 战斗位集合 /
  *     heroList 行仅 {heroId} / extraArmyPos 若存在必 pos=0（实录 2125 troop **不带** heroCap/skinId，
- *     feat 的 toTroop 投影同样只出三键——多一键少一键都是 FAIL）
+ *     core/battle.troopOf 投影同样只出三键——多一键少一键都是 FAIL）
  *   即时结算不变量（HARD）：每条 2125 前后 ±2s 内不得出现 902（攻打**不另发独立 902 行军包**的实录依据；
  *     注：2125 仍会占一个 myMarchNum 行军队列名额，但那是服务端侧名额、报文不可观测，由 feat 的 canMarch 闸控）
  *   wastelandIndex 真值闸（HARD，仅当录制里确有 317 视口行时判定）：发包时刻回查最近一条 901 resp /
@@ -23,7 +23,7 @@
  *   应答与节奏（观察）：配对率、isOk、isOk 非真笔数、同点重复攻打间隔（真人可连撞，feat 改为当日一次）。
  *
  * 协议字典来源：本 feat 是单文件浏览器模块，radar-task 式「最小桩化浏览器全局后动态 import」
- *   取常量与纯函数（toTroop/candidateBeasts），判据不另抄一份字典。
+ *   取常量与纯函数（feat candidateBeasts + core/battle.troopOf），判据不另抄一份字典。
  *
  * dir 实测（写判据前已探针核对 .reviewtmp/bz-manifest-probe.mjs，避免不可达分支）：
  *   2124×18 / 2125×4 的 req 恒 dir='req:sendPBV2'；317 行只在 901 的 **resp**（body.pointList）与
@@ -36,6 +36,8 @@ import { scanNDJSON, snapshotAt } from '../replay/reader.mjs';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const FEAT = path.join(ROOT, 'extension/src/feats/cq26/wl-beast/index.js');
+/** troop 投影本体（2125 载荷）已下沉 core，quick-attack 面板内一键攻打用同一份口径 */
+const CORE_BATTLE = path.join(ROOT, 'extension/src/core/battle.js');
 
 // ── 最小桩化浏览器全局（feat import 期需要，判据函数体不触碰）────────────
 globalThis.window = globalThis.window || {
@@ -57,9 +59,12 @@ globalThis.chrome = globalThis.chrome || {
 
 // ── 协议字典 + 纯函数：与 feat 共用同一份，判据不另起炉灶 ──────────────────
 const C = await import(pathToFileURL(FEAT).href);
-const { CMD_ATTACK, CMD_INFO, CMD_WORLD_INFO, POINT_TYPE_BEAST, toTroop, candidateBeasts } = C;
+const { CMD_ATTACK, CMD_INFO, CMD_WORLD_INFO, POINT_TYPE_BEAST, candidateBeasts } = C;
+const { troopOf: toTroop } = await import(pathToFileURL(CORE_BATTLE).href);
 if (typeof toTroop !== 'function' || typeof candidateBeasts !== 'function')
-  throw new Error('feat 导出面缺 toTroop/candidateBeasts（判据字典与 feat 分叉，拒绝跑）');
+  throw new Error(
+    'core/battle.troopOf 或 feat candidateBeasts 缺失（判据字典与 feat 分叉，拒绝跑）',
+  );
 
 /** 902 MARCH_WORLD_POINT（即时结算不变量：2125 不另发独立 902 行军包） */
 const CMD_MARCH = 902;
@@ -221,7 +226,7 @@ export default {
       return;
     }
 
-    // D1 troop 投影逐键形态（HARD）：feat 的 toTroop 与真人录制必须同形
+    // D1 troop 投影逐键形态（HARD）：core/battle.troopOf 与真人录制必须同形
     let pass = 0;
     let fail = 0;
     const samples = [];
@@ -260,7 +265,7 @@ export default {
       samples,
     );
 
-    // D1b（HARD）：feat 的 toTroop 对拍——把录制 troop 反喂给 feat 自己的投影函数应原形不动
+    // D1b（HARD）：troopOf 对拍——把录制 troop 反喂给 feat 用的投影函数应原形不动
     //   （录制行只含三键，toTroop 的产出键集必须与实录同形；防投影层偷偷加/减键）
     {
       const featTroop = toTroop({
@@ -283,14 +288,9 @@ export default {
           JSON.stringify(
             attacks[0].armyRows.map((r) => ({ pos: r.pos, armyId: r.armyId, armyNum: r.armyNum })),
           );
-      rep.check(
-        'feat toTroop 投影与实录 troop 同形（反喂回归）',
-        D1,
-        same ? 1 : 0,
-        same ? 0 : 1,
-        0,
-        ['feat 产出键=' + keysOf(featTroop) + '｜实录键=' + attacks[0].troopKeys],
-      );
+      rep.check('troopOf 投影与实录 troop 同形（反喂回归）', D1, same ? 1 : 0, same ? 0 : 1, 0, [
+        'feat 产出键=' + keysOf(featTroop) + '｜实录键=' + attacks[0].troopKeys,
+      ]);
     }
 
     // D2 即时结算不变量（HARD）：每条 2125 前后 ±2s 内不得有 902（攻打不另发独立 902 行军包的实录依据）

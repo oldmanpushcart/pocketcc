@@ -8,15 +8,17 @@
  *   需要「不补位」的占用/满编/轮询判据用 plan().preset(n).adjust({autoFill:false}).build()。
  * 未指定来源/读取失败 → 派空；重算符号不可用时按口径降级（普通=手写过滤，活动=满编原样）。详见 docs/core/battle.md。
  *
- * 统一补位（adjust 默认开启；autoFill(opts) 可显式开启/覆盖雷神开关与严格军种档）：
+ * 统一补位（adjust 默认开启，且默认**只补本队军种**；autoFill(opts) 可显式开启/覆盖雷神开关与军种档）：
  *   adjust 校准后对「预设有兵但整格被剔」的九宫格空缺格，以及「预设 extraRaw 已配置补位兵 + 军阵补位名额>0 +
  *   被剔空」的 pos30 补位格，以预设中本队军种（含补位兵）最高等级的非机甲兵为上限，从该等级向下找可派部队
  *   补满；该最高级是雷神时才允许雷神参与（opts.allowThor 可显式覆盖）。无英雄（军种判不出）按全部预设兵种的
- *   最高级为上限。本军种无兵退其它军种（同受上限约束；autoFill({strictBranch:true}) 时不退，整格留空）；
+ *   最高级为上限。缺省严格同军种：本队军种没兵就整格留空（跨军种抓兵会打乱阵容/负重），
+ *   autoFill({strictBranch:false}) 才允许跨军种兜底（同受上限约束）；
  *   预设未配置的格/补位格绝不补；预设兵种表读不到时回落旧口径（不补雷神、不封顶）。
  * heroStatus() —— 预设英雄可派差集（同步只读、零发包），出征前「英雄是否全部归队」闸的唯一口径；
  *   不得用 build() 后 heroList 长度比较（那是可派遣+数量上限双重截断，会把上阵名额缩减误报成英雄外出）。
  * marchTroopCount(d) —— 总兵数口径（armyListNew 之和 + extraArmy.armyNum），空兵闸/容量闸共用。
+ * troopOf(d) —— 「即时结算 PVE」的 troop 载荷投影（2125 冰原巨熊），与 902 载荷只差英雄/补位格的键形态。
  *
  * 依赖游戏运行时模块经 core/game.js 软获取，缺失即 null，各入口自行降级。
  */
@@ -383,11 +385,12 @@ function presetFillRef(d, branch) {
 }
 
 /**
- * 补位候选（全序）：只收 Normal && CanBattle 且在营的三军种部队；strictBranch 时只收本队军种；
+ * 补位候选（全序）：只收 Normal && CanBattle 且在营的三军种部队；缺省只收本队军种（strictBranch=false 才跨军种）；
  * 未 allowThor 时排除雷神；maxLevel>0 时只收等级不超过它的部队（预设推导的封顶）。排除在途口径下
- * 预筛「可派额度>0」（仅初筛，最终由重算器逐格裁决）。
+ * 预筛「可派额度>0」（仅初筛，最终由重算器逐格裁决）。每个 ArmyId 只留一条候选（扣池按 ArmyId 整支扣，
+ * 同 ArmyId 的多个实例会把试配预算占满，见 AUTO_FILL_MAX_TRIES）。
  * 排序：本队军种优先（0/1）→ 等级降序 → 战力降序 → ArmyId 降序（本军种由高到低，再接其它军种由高到低）；
- * strictBranch 下顺序退化为「等级降序」。
+ * 严格同军种下顺序退化为「等级降序」。
  * @param {number} branch 本队军种（0=无英雄，不设军种优先；strictBranch 在 branch=0 时不生效）
  * @param {{allowThor:boolean, maxLevel?:number, strictBranch?:boolean}} opts autoFill 意图
  * @param {boolean} excludeMarched 与重算同口径（true 时预筛可派额度）
@@ -400,6 +403,7 @@ function collectFillCandidates(branch, opts, excludeMarched) {
   var maxLevel = (opts && opts.maxLevel) | 0;
   var strictBranch = !!(opts && opts.strictBranch) && branch > 0;
   var cands = [];
+  var seenId = {};
   u.userArmyForEach(function (army) {
     if (!army || !army.ArmyId) return;
     if (!army.Normal || !army.CanBattle) return; // 与 getCanUseArmyLenByArmyId 同判据
@@ -410,6 +414,10 @@ function collectFillCandidates(branch, opts, excludeMarched) {
     var level = (army.Data && army.Data.level) | 0;
     if (maxLevel > 0 && level > maxLevel) return;
     if (excludeMarched && getAvailableArmyNum(army.ArmyId) <= 0) return;
+    // 扣池按 armyId 整体扣（同一 ArmyId 的多个实例在重算里是同一支池），候选只留一条：
+    // 否则实例多的兵种会把 AUTO_FILL_MAX_TRIES 全占满，其它兵种永远轮不到试配
+    if (seenId[army.ArmyId]) return;
+    seenId[army.ArmyId] = true;
     cands.push({
       armyId: army.ArmyId,
       type: type,
@@ -434,14 +442,14 @@ function collectFillCandidates(branch, opts, excludeMarched) {
  * 时按同源规则补位（预设未配置的格/补位格绝不补）。
  * 候选范围由预设推导（presetFillRef）：本队军种最高级非机甲兵为等级上限，且仅当该最高级是雷神时允许雷神；
  * 无英雄（军种判不出）按全部预设兵种的最高级为上限、不设军种优先。opts.allowThor 可显式覆盖雷神开关。
- * opts.strictBranch=true 时补位候选只认本队军种（排到低等级也在本军种内找，找不到就整格留空），
- * 与缺省「本军种优先、耗尽退其它军种」区分——下田这类「补员只为凑负重、换军种会打乱阵容」的场景用严格档。
+ * 缺省严格同军种：补位候选只认本队军种（排到低等级也在本军种内找，找不到就整格留空）——补员是为凑满编，
+ * 换军种会打乱阵容/负重。opts.strictBranch=false 才退回「本军种优先、耗尽退其它军种」。
  * 约束（docs/core/battle.md §5/§6）：九宫格先按 pos 升序定案、补位格最后试配（重算器按数组序扣池）；
  * 每轮从 raw 重建 entry.armyInfo 并 sort(pos) 后喂重算器（重算会就地剔除 num<=0 条目，不能复用）；
  * 中途 recalc 失败 → 回滚到补位前快照（fail closed，不补位）。
  * @param {object} entry 已完成首次 recalc 的自建 entry（就地改写）
  * @param {object} d raw 完备集
- * @param {{allowThor?:boolean, strictBranch?:boolean}} opts autoFill 意图（allowThor 缺省按预设推导）
+ * @param {{allowThor?:boolean, strictBranch?:boolean}} opts autoFill 意图（allowThor 缺省按预设推导；strictBranch 缺省 true）
  * @param {boolean} excludeMarched 与首次 recalc 同口径
  * @returns {{branch:number, filled:{pos:number,armyId:number,cross:boolean}[], skipped:number[]}|null}
  *   null = 无可补（无空缺 / 无候选），此时 entry 未被改写；filled/skipped 的 pos 为战斗位编码（补位格为 30）
@@ -475,7 +483,8 @@ function fillVacantCells(entry, d, opts, excludeMarched) {
   var branch = queueBranch(entry.heroIds); // 0 = 无英雄：不设军种优先，上限按全局参考
   var ref = presetFillRef(d, branch);
   var thorOverride = opts && typeof opts.allowThor === 'boolean' ? opts.allowThor : null;
-  var strictBranch = !!(opts && opts.strictBranch);
+  // 补员是为凑满编/负重，跨军种抓兵会打乱阵容 —— 缺省只补本队军种（整格留空而非换军种）
+  var strictBranch = !(opts && opts.strictBranch === false);
   var eff = {
     allowThor: thorOverride != null ? thorOverride : !!(ref && ref.allowThor),
     maxLevel: ref ? ref.level : 0,
@@ -495,6 +504,38 @@ function fillVacantCells(entry, d, opts, excludeMarched) {
       strictBranch: strictBranch, // 补位格按它自己的军种（extraBranch）严格择优
     };
     extraCands = collectFillCandidates(extraBranch, extraEff, excludeMarched);
+  }
+  // 兵池实况（有空缺才打）：持有兵种按 armyId 去重后各自的可派额，@0 即「全在外/不可派」
+  if (vacant.length) {
+    var seenPool = {};
+    var poolList = [];
+    var up = userData();
+    if (up && typeof up.userArmyForEach === 'function') {
+      up.userArmyForEach(function (army) {
+        if (!army || !army.ArmyId || seenPool[army.ArmyId]) return;
+        var pt = (army.Data && army.Data.type) | 0;
+        if (pt !== 101 && pt !== 201 && pt !== 301) return;
+        seenPool[army.ArmyId] = true;
+        poolList.push(army.ArmyId);
+      });
+    }
+    poolList.sort(function (a, b) {
+      return b - a;
+    });
+    var poolTxt = poolList
+      .slice(0, AUTO_FILL_MAX_TRIES)
+      .map(function (id) {
+        return id + '@' + getAvailableArmyNum(id);
+      })
+      .join(',');
+    log.debug(
+      'autoFill pool. branch=%d;cap=%d;cands=%d;vacant=%s;pool=%s',
+      branch,
+      eff.maxLevel,
+      cands.length,
+      vacant.join(','),
+      poolTxt || '-',
+    );
   }
   var tryGrid = vacant.length > 0 && cands.length > 0;
   var tryExtra = extraVacant && extraCands.length > 0;
@@ -520,6 +561,7 @@ function fillVacantCells(entry, d, opts, excludeMarched) {
   var baseFormationV2 = entry.formationV2 | 0;
 
   var info = { branch: branch, filled: [], skipped: [] };
+  var triedLog = []; // 仅日志用（不进 autoFillInfo，保持对外摘要结构不变）
   var assigned = {}; // pos -> {armyId, type}（已定案格，后续轮次冻结）
   var checkMarch = excludeMarched !== false;
 
@@ -556,7 +598,9 @@ function fillVacantCells(entry, d, opts, excludeMarched) {
       var pos = vacant[vi];
       var limit = Math.min(cands.length, AUTO_FILL_MAX_TRIES);
       var placed = false;
+      var tried = [];
       for (var ci = 0; ci < limit; ci++) {
+        tried.push(cands[ci].armyId);
         entry.armyInfo = rebuildArmyInfo(pos, cands[ci].armyId);
         if (battlePreset.recalc(entry, checkMarch) === null) return abortFill();
         var live = 0;
@@ -569,7 +613,11 @@ function fillVacantCells(entry, d, opts, excludeMarched) {
           break;
         }
       }
-      if (!placed) info.skipped.push(toBattlePos(pos));
+      if (!placed) {
+        info.skipped.push(toBattlePos(pos));
+        // 定案失败的可诊断面：该格按序试过哪些 armyId（兵池/负伤/等级封顶三者叠加时无法从结果反推）
+        triedLog.push(toBattlePos(pos) + ':' + tried.join('/'));
+      }
     }
   }
 
@@ -610,7 +658,7 @@ function fillVacantCells(entry, d, opts, excludeMarched) {
     return a.pos - b.pos;
   });
   log.info(
-    'autoFill. branch=%d;thor=%s;cap=%d;strict=%s;filled=%s;skipped=%s',
+    'autoFill. branch=%d;thor=%s;cap=%d;strict=%s;filled=%s;skipped=%s;tried=%s',
     info.branch,
     eff.allowThor ? 'y' : 'n',
     eff.maxLevel,
@@ -623,6 +671,7 @@ function fillVacantCells(entry, d, opts, excludeMarched) {
           .join(',')
       : '-',
     info.skipped.length ? info.skipped.join(',') : '-',
+    triedLog.length ? triedLog.join(' ') : '-',
   );
   return info;
 }
@@ -1036,17 +1085,17 @@ class MarchPlan {
    * 显式开启缺格补兵（覆盖 adjust({autoFill:false})）：校准后对「预设有兵但整格被剔」的九宫格空缺格，
    * 以及「预设已配置补位兵且军阵有补位名额但被剔空」的 pos30 补位格，以预设中本队军种最高级非机甲兵
    * 为上限（含 extraRaw 补位兵），从该等级向下找可派部队补满；该最高级是雷神才允许雷神参与；
-   * 无英雄按全部预设兵种的最高级为上限；本军种无兵退其它军种（strictBranch 时不退，整格留空）。
+   * 无英雄按全部预设兵种的最高级为上限；缺省只补本队军种，本军种没兵就整格留空。
    * 预设未配置的格/补位格绝不补。
    * 仅对 preset+adjust 路径有效（补位依赖重算器给的每格容量；无 adjust 时静默无效）。
    * @param {{allowThor?:boolean, strictBranch?:boolean}} [opts] allowThor=雷神是否参与（缺省按预设推导）；
-   *   strictBranch=true 时补位候选只认本队军种（下田补员用）
+   *   strictBranch=只补本队军种（缺省 true，传 false 才跨军种兜底）
    * @returns {MarchPlan} this
    */
   autoFill(opts) {
     var o = opts || {};
     this.#autoFillExplicit = true;
-    this.#autoFill = o.strictBranch === true ? { strictBranch: true } : {};
+    this.#autoFill = typeof o.strictBranch === 'boolean' ? { strictBranch: o.strictBranch } : {};
     if (typeof o.allowThor === 'boolean') this.#autoFill.allowThor = o.allowThor;
     return this;
   }
@@ -1145,9 +1194,37 @@ function marchTroopCount(d) {
 }
 
 /**
+ * MarchData → 「即时结算 PVE」的 troop 载荷（CQ26 冰原巨熊 2125，实录逐键口径）。
+ * 与 902 的行军载荷只有两处投影差异：`heroList` 数字数组 → `[{heroId}]`；`extraArmy{armyId,armyNum}` →
+ * `{pos:0,…}`（无额外部队时整键省略）。armyPosList 只保留 pos/armyId/armyNum（录制里的 troop 行不带 heroCap/skinId）。
+ * 消费方：cq26/wl-beast 自动攻打、quick-attack 面板内一键攻打（同一份载荷口径，别各写一套）。
+ * @param {object} plan `new Battle().plan()…build()` 输出
+ * @returns {object} troop
+ */
+function troopOf(plan) {
+  var troop = {
+    heroList: (plan.heroList || []).map(function (id) {
+      return { heroId: id };
+    }),
+    armyPosList: (plan.armyListNew || []).map(function (a) {
+      return { pos: a.pos, armyId: a.armyId, armyNum: a.armyNum };
+    }),
+    formationV2: plan.formationV2 | 0,
+  };
+  if (plan.extraArmy && plan.extraArmy.armyId) {
+    troop.extraArmyPos = {
+      pos: 0,
+      armyId: plan.extraArmy.armyId,
+      armyNum: plan.extraArmy.armyNum | 0,
+    };
+  }
+  return troop;
+}
+
+/**
  * 战斗工具入口：new Battle().plan() 开始一份行军计划（用法见 MarchPlan / docs/core/battle.md §4）。
  */
-export { heroBranch, queueBranch, presetFillRef, collectFillCandidates, marchTroopCount };
+export { heroBranch, queueBranch, presetFillRef, collectFillCandidates, marchTroopCount, troopOf };
 
 export class Battle {
   /** 开始一份行军计划 @returns {MarchPlan} */

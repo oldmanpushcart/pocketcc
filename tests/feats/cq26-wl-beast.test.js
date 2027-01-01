@@ -32,8 +32,10 @@ globalThis.setInterval = (fn, ms, ...rest) => {
 };
 
 const mod = await import('../../extension/src/feats/cq26/wl-beast/index.js');
-const { candidateBeasts, pickBeasts, toTroop } = mod;
+const { candidateBeasts, pickBeasts } = mod;
 const { CMD_ATTACK, CMD_INFO, CMD_WORLD_INFO, POINT_TYPE_BEAST } = mod;
+// troop 投影本体下沉 core（quick-attack 面板一键攻打同用这一份），feat 只负责组兵与发包
+const { troopOf: toTroop } = await import('../../extension/src/core/battle.js');
 
 /** 服务器秒基准（录制内的真实时刻，判据全部显式传参，不靠墙钟） */
 const NOW_SEC = 1794416158;
