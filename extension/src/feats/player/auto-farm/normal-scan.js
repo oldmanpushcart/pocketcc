@@ -124,7 +124,12 @@ async function probeLevel(family, level, taken, isBlocked) {
   out.sent = !!res.sent;
   out.answered = !!(res.ok && res.sent);
   var pt = res.point;
-  if (!pt) return out;
+  if (!pt) {
+    // 骨架吞掉投递失败/超时（err 非空、sent=false）；不留痕会让「本拍让路」与「确实没田」同形
+    if (res.err)
+      log.warn('906 search failed. family=%d;level=%d;err=%s', family, level, res.err.message);
+    return out;
+  }
   out.hasRaw = true;
   var key = (pt.x | 0) + ',' + (pt.y | 0);
   if (isBlocked && isBlocked(key)) return out;

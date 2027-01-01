@@ -199,25 +199,35 @@ test('autoFarm KVK 静态链路：1463 只读前置、1029 补状态、共享在
     'utf8',
   );
   // 选地：在途登记点跳过 + 1463 不通 5min 短黑降级；1033 受理后按 marchId 认领；换图边沿脏 1031 TTL
-  // ⑦（20261230 KVK 落点）：KVK 图选地走 1083 领地铺窗 → 候选池；在途/1463 闸移到取点环节（kvkPopCandidate）
-  // 铺窗复用 core/kvk-area-select（与 kvk-gather 同源：角锚点窗 + 最少相位），不自己按 bbox 铺中心点
-  assert.ok(mechSrc.includes('fetchMixTerritory(net,'));
-  assert.ok(mechSrc.includes('districtWindows(flat, KVK_SCAN_W, KVK_SCAN_H)'));
-  assert.ok(mechSrc.includes('orderWindows(list, KVK_SCAN_W, KVK_SCAN_H, home)'));
+  // ⑦（2027-01-01 改版）：KVK 图选地走 1453 锚点（电站/堡垒 + 主城）吸附 110×70 全局格点铺窗 → 候选池；
+  // 在途/1463 闸在取点环节（kvkPopCandidate）；1453/铺窗逻辑在 kvk-anchor.js（见其单测）
+  assert.ok(mechSrc.includes('fetchAnchors(net)'));
+  assert.ok(mechSrc.includes('anchorWindows(kvkAnchors.anchors, home, KVK_SCAN_W, KVK_SCAN_H)'));
   assert.ok(mechSrc.includes('map.fetchWindow(net, w.x, w.y'));
-  // 901 的 x/y 是窗中心（报文实证：应答 bbox 中心偏移≈0、覆盖面只由 viewLevel 定），角锚点窗必须换算成中心再发，
-  // 否则整片覆盖南移/东移，最近的有效田落在窗外（20261230 UID 11981629951662：最近田 (694,460) 未被扫到）
-  assert.ok(mechSrc.includes('ordered[m].x + KVK_SCAN_W / 2'));
-  // 1083 的 k 必须为正：selfServerId 在世界数据就绪前回 -1，发出去 world_130512 param is error（游戏 UI 每次弹 toast）
-  assert.ok(mechSrc.includes('!(k > 0)'));
+  // 格点中心即 901 的 x/y（901 的 x/y 是窗中心：报文实证应答 bbox 中心偏移≈0、覆盖面只由 viewLevel 定）；
+  // 吸附后不得再叠半窗偏移，否则整片覆盖南移/东移
+  assert.ok(mechSrc.includes('viewLevel: 1'));
+  assert.ok(!mechSrc.includes('KVK_SCAN_W / 2'), '格点中心已是窗心，不能再加半窗偏移');
+  // 901 的 k 必须为正：selfServerId 在世界数据就绪前回 0，发出去 world_130512 param is error（游戏 UI 每次弹 toast）
+  assert.ok(mechSrc.includes('!(kvkAnchors && kvkAnchors.k > 0)'));
+  assert.ok(mechSrc.includes('k: kvkAnchors.k'));
+  // 回归（UID 11981629951662 实录 2027-01-01 19:58 起 38 分钟零 1453）：1453 请求体是空的，
+  //   取锚点不得被服号就绪与否挡住，否则 selfServerId 取不到 = 整天拿不到锚点；服号只该拖住 901 这一步
+  const refreshFn = mechSrc.match(/function refreshAnchors\(force\)[\s\S]*?\n}/);
+  assert.ok(refreshFn, 'refreshAnchors 在场');
+  assert.ok(refreshFn[0].includes('if (!myAid)'), '锚点取数只被盟 id 挡（未入盟才不发）');
+  assert.ok(!/[^.\w]k > 0/.test(refreshFn[0]), '服号缺失不得挡住 1453 取数');
   const mapSrc = fs.readFileSync(
     new URL('../../extension/src/core/map.js', import.meta.url),
     'utf8',
   );
-  assert.ok(mapSrc.includes('!((k | 0) > 0)'));
+  // 1083（GET_MIX_TERRITORY_INFO）与全部领地几何已随 2027-01-01 改版下线，不许回潮
+  assert.ok(!mapSrc.includes('fetchMixTerritory'), '1083 取领地已下线');
+  assert.ok(mapSrc.includes('export async function fetchWindow'));
   assert.ok(mechSrc.includes('kvk.claims.claimed(c.x, c.y)'));
   assert.ok(mechSrc.includes('await kvk.pass(c.x, c.y)'));
-  assert.ok(mechSrc.includes('kvkPoolWant'));
+  // 窗内合格点一次全收（旧「每族只留 2 个」把近窗其余 20 个合格点丢掉，两次试用就耗光一窗 → 越撤越远）
+  assert.ok(mechSrc.includes('kvkPoolKeep'));
   assert.ok(mechSrc.includes('kvk_info_053'));
   assert.ok(mechSrc.includes("owner: 'autoFarm', marchId: marchId"));
   assert.ok(mechSrc.includes('if (lastKvkMap !== null && lastKvkMap !== onKvk) {'));

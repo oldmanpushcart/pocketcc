@@ -51,23 +51,27 @@
  *
  *  ⑦ KVK 图落点（服务器硬规则，报文实证 dashcam-rec-20261230T135058：游戏 UI 手点中立区田，1033 被拒
  *     data="kvk_info_053"＝「只能在联盟领地范围内操作」）：KVK 图上机械塔只能建在**本盟领地内**的无主田
- *     （901 点 r.allianceAreaOwner===本人 Aid）。故 KVK 图选地不走 906（全图随机点大概率出领地，整天 0 派建），改为：
- *     1083（GET_MIX_TERRITORY_INFO，time 游标全量+增量轮询，视口无关）拉全图各盟领地多边形，只留本盟条目
- *     （aid===gameData.myAid()；每电站覆盖一小块菱形，顶点解码见 core/map.js decodeTerritoryPolys）→
- *     逐菱形铺 901 窗（复用 core/kvk-area-select 与 kvk-gather 同源的取窗算法；窗格 110×70、发**窗中心**
- *     ——901 的 x/y 是中心、覆盖面只由 viewLevel 定，v1 覆盖 120×80 且每窗田点最多（v0 窗小 4 倍、v2/v3 无田点）；
- *     按到主城距离升序由近及远）→ 每拍 ≤1 窗，
- *     命中田按族入池（等级降序+距离升序定序）；**每族攒够 kvkPoolWant 个即停扫**——扫描代价 O(所需点数)，
- *     与领地铺多少区块无关。派单前仍以 901 应答 allianceAreaOwner 谓词为权威（多边形只是筛窗依据），
- *     1463 连通与 kvk.claims 在途闸保留在取点环节。失效链：10020 领地推送只当脏标记 kick。
+ *     （901 点 r.allianceAreaOwner===本人 Aid）。故 KVK 图选地不走 906（全图随机点大概率出领地，整天 0 派建），改为
+ *     **锚点铺窗**：1453（KVK_ALLIANCE_BUILDING，空体一次全量无分页）取本盟 电力站/联盟堡垒 的 pt 坐标
+ *     （见 kvk-anchor.js，实测 102 条 = 100 电站 + 2 堡垒；单站覆盖是菱形、直径 ~17 格）→ 主城坐标并入锚点集 →
+ *     逐锚点**吸附 110×70 全局格点**去重（站间隔仅 10~14 格，吸附后一格只发一次 901；不吸附则窗心互不重合、
+ *     永远去重不命中）→ 按到主城距离升序 → 每拍 ≤1 窗（发**窗中心**；面覆盖只由 viewLevel 定，v1 覆盖 120×80
+ *     且是唯一返田点的档：v0 窗小 4 倍、v2/v3 田点数为 0，报文实证）→
+ *     命中田按族入池（等级降序+距离升序定序）；窗内合格点一次全收（旧「每族只留 2 个」会丢近点，见 kvkPoolKeep）。
+ *     筛点权威始终是 901 应答 allianceAreaOwner 谓词，1463 连通与 kvk.claims 在途闸在取点环节。失效链：10020 推送只当脏标记 kick。
+ *     候选池是**取走不删的时间窗缓存**（kvkPoolTtlMs=10min）：撤回/中止只放 `kvk.claims` 占位、点留在原位，
+ *     下一拍还是同一个最近点；缓存期间矿点被采/刷新/被队友占由派前 901 复验（verifyKvkPoint）当场判掉。
  *
- *     **失效电站（灰边）**：顶点串 l 的十位（floor(l%100/10)）是游戏渲染用的 realColor——非 0 时这条边画成灰
- *     #5e6266（电站失效），0 画成红 #ff6b6b（本盟激活，见 NWorldMapTerritoryData.createOneRectObj）。灰边覆盖的
- *     区间建不了机械田（服务器回 kvk_info_053）。本引擎在解码时就留着这个标记 → buildGreyRegions 把连续灰边还原成
- *     灰区多边形（单条灰边退化成带宽线段）→ 三道闸：入池剔灰点、整窗灰占比 ≥ kvkGreyWinDrop 的窗不扫、053 命中的
- *     扫描桶退避 kvkGreyBackoffMs。大面积失效时这三道闸让引擎「少扫、不乱派」，而不是每拍重扫到手就撞 053；
- *     灰边占比越过 kvkGreyRatioWarn 会报一条告警。地权真不一致（同桶 5min 内连撞 kvk053BurnIn 次）才升级为
- *     1083 全量重拉 + 清窗队列。换图/换盟整份作废。家图行为不变。
+ *     **为什么不再用 1083 领地多边形铺窗**（2027-01-01 实机探针，aid=400917391 / 服 30639）：
+ *     1083 本盟只有 7 个多边形，其中 2 个装下全部 102 座站（一个 190 顶点的环里塞了 92 座）——它是
+ *     「相邻菱形合并后的轮廓」，既不是单站菱形、也没有字段反查哪块菱形属于谁，于是「一失效站剔一个环」
+ *     根本做不到（剔掉就是丢 92 座站的覆盖），这才是旧实现必须用逐边 realColor 灰边反推存活的根因。
+ *     而 1453 直接给出存活枚举与坐标，13201/10020 又是现成的失效信号，灰区那套几何推断整段可以不要。
+ *     另测：1083 的环几何**严格小于**真实地权（一个窗里 35 个本盟田点有 16 个落在所有环之外），
+ *     所以「几何筛点」本来就不成立。换图/换盟整份锚点作废重拉。家图行为不变。
+ *
+ *     **053 的处理**：命中 kvk_info_053 只把锚点集置脏（下拍重拉 1453，失效站随之出队）并按 MA-5 记一次落点被拒；
+ *     不再有扫描桶退避/熔断——窗由活站坐标决定，站死了它那格窗本来也就扫不出田。
  *
  *  ⑧ 换图规则（游戏侧硬约束，上面几条失效链的语义都由它定；改跨图逻辑前必读）：
  *     ①「切图时身上不能有在外行军」——派建单兵在施工/返程期间玩家切不了图。所以账本里**不会**出现
@@ -124,7 +128,7 @@ import { createCycle } from '../../../core/cycle.js';
 import { gameData, gameConf, l10n, checkCap, worldMap } from '../../../core/game-api.js';
 import { map } from '../../../core/map.js';
 import { resource } from '../../../core/resource.js';
-import { districtWindows, orderWindows } from '../../../core/kvk-area-select.js';
+import { fetchAnchors, parseAnchors, anchorWindows, anchorCell } from './kvk-anchor.js';
 
 import {
   CMD_GET_TOWER_LIST,
@@ -158,6 +162,22 @@ const MARCH_GONE_KEY = /world_130517/;
  * 给 2 分钟足以避开「到达即推」的正常时序，之后权威 1031 仍无该点塔就判建造没成形。
  */
 const UNCLAIMED_ARRIVE_GRACE_SEC = 120;
+/**
+ * @type {number} 「856 活表查无此行军」判据的最小条目年龄（毫秒）：刚派出去的几拍里 856 快照可能还没包含它，
+ * 给 30s 再判，免得把「刚发出」误判成「行军已没」。
+ */
+const MARCH_GONE_MIN_AGE_MS = 1000 * 30;
+/**
+ * @type {number} KVK 候选田点的最短剩余寿命（秒）：901 的 `r.expireTime` 是服务器 epoch 秒（实证 2027-01-01
+ * 21:23:11 的 (693,405) 写着 1798810058，而 21:28:10 服务器 ts=1798810091 —— 该点已过期 33s，1033 被回
+ * common_159995「param error」）。池子 TTL 有 30 分钟，入池时不过寿命闸就必然打出过期点。
+ */
+const KVK_POINT_MIN_REMAIN_SEC = 600;
+/**
+ * @type {string} 1033 被拒的「参数错误」语言键（`common_159995`）：阶段态（点位已失效/暂不可建），
+ * 与异能秘境同口径按短黑处理，绝不按族 10min 长冷却罚整族（实证 21:28:05 一个过期点把雷神罚到 21:38:05）。
+ */
+const PARAM_ERROR_REJECT_KEY = 'common_159995';
 // MARCH_STATE_BUILDING(11)：建塔单兵行军「到达并开工」态（实证 10019 state 1→11→5；march.js 的 State 枚举无此项，
 //   完工判定仍以塔 st===3 为准，本常量历史上仅供探针/真机对拍引用，当前无消费者——备查）。
 /** @type {number} 实体类型：资源田（901/906 pointType=4，建塔落点必须是田点） */
@@ -191,6 +211,12 @@ const LEDGER_VER = 2;
 /** @type {string} 账本独立存储键（storage.slot 下，UID 前缀隔离；与 autoFarm 田位账本分开） */
 const LEDGER_NAME = 'autoFarm.mechBuild';
 
+/**
+ * @type {number} 「该族已覆盖」出口留痕窗口（毫秒）。
+ *   塔几个小时的存活期内每拍都命中同一族同一判据，逐拍打就是纯回声；同 (family,reason) 只留第一条。
+ */
+const COVERED_LOG_MS = 10 * 60 * 1000;
+
 /** @type {object} 内置调优常量（面板不暴露） */
 const cfg = {
   /** 1031 权威列表的重拉 TTL（毫秒）：实证本人塔低频变化，靠 10182 推送即时维持，这里兜漏推 */
@@ -207,6 +233,10 @@ const cfg = {
   rejectStreakBackoff: 3,
   /** 选地点位的会话拉黑时长（毫秒）：同一格被拒后短期不再试 */
   pointBlacklistMs: 1000 * 60 * 30,
+  /** 阶段态被拒（common_159995 param error）的点位短黑（毫秒）：与异能秘境 paramBlacklistMs 同口径 */
+  paramBlacklistMs: 1000 * 60,
+  /** 阶段态被拒的族短冷却（毫秒）：点位态问题不该罚整族 10min（实证一个过期点 → 雷神 10 分钟 0 派单） */
+  paramCooldownMs: 1000 * 60,
   /** MA-1：到期补建的最近唤醒下限（毫秒），杜绝把循环钉成亚秒空转 */
   minExpiryDelayMs: 1000 * 15,
   /** 选地等级缓存 TTL（毫秒）：同族探到的最好等级短期内作下次搜索起点，避免每拍从满档逐级空打 */
@@ -231,30 +261,25 @@ const cfg = {
   pushWakeMinGapMs: 1000 * 30,
   /** 名额紧俏（想派建但 freeSlots=0）的短重试间隔（毫秒）：行军队列一腾出来就补排，不睡满 idle 兜底 */
   slotRetryMs: 1000 * 60,
-  /** 1083 领地游标增量的轮询间隔（毫秒）：领地扩张/收缩反映到窗队列（脏标记/推送可提前触发） */
-  terrPollMs: 1000 * 60 * 5,
-  /** 1083 全量重拉 TTL（毫秒）：游标链过时兜底；换盟/换图无视 TTL 直接全量 */
-  terrFullTtlMs: 1000 * 60 * 30,
+  /** 1453 锚点集（本盟电站/堡垒坐标）的重拉 TTL（毫秒）：建/毁/失效靠 10020 推送与 053 置脏即时失效 */
+  kvkAnchorTtlMs: 1000 * 60 * 3,
   /** KVK 选地窗队列轮转时，下一拍的唤醒间隔（毫秒）：每拍 ≤1 窗 901 */
   kvkScanTickMs: 1000 * 15,
-  /** KVK 候选池每族攒够即停扫的水位（个）：低于水位才继续铺窗，派单消耗后自动回补 */
-  kvkPoolWant: 2,
-  /** KVK 候选池条目 TTL（毫秒）：超时点位（可能被占/被建）出池重扫 */
-  kvkPoolTtlMs: 1000 * 60 * 30,
-  /** KVK 窗队列扫空后的重建重扫间隔（毫秒）：池饿死才慢速重扫，领地变化经 1083/10020 提前作废队列 */
+  /**
+   * KVK 候选池每族保留条数上限（个）：窗内合格点**一次全收**（实录单窗本盟内无主雷神田 22 个），
+   * 只在超上限时按「等级降序→就近」截尾。旧值 2 会把近窗其余 20 个合格点直接丢掉，
+   * 两次试用就耗光一窗、扫窗队列只能前进到更远的锚点窗（实录 21:50 连续撤回三次，落点 15→15→103 格外）。
+   */
+  kvkPoolKeep: 20,
+  /**
+   * KVK 候选池条目 TTL（毫秒）：这是**时间窗缓存**，取点不删除，只有超时才驱逐。
+   *   正确性不靠这个值兜底——派前有 `verifyKvkPoint` 901 复验（矿点被采/刷新/被队友占都能当场发现）；
+   *   它只管「缓存别无限期活着」与内存上限。10 分钟 = 一个正常建造周期（派单→建成撤回约 27 分钟）的零头，
+   *   池子每轮都会被重扫刷新，够用又不至于拿着半天前的快照去派。
+   */
+  kvkPoolTtlMs: 1000 * 60 * 10,
+  /** KVK 窗队列扫空后的重建重扫间隔（毫秒）：池饿死才慢速重扫，锚点变化经 1453 重拉提前作废队列 */
   kvkRescanMs: 1000 * 60 * 30,
-  /** 灰区判定带宽（格）：只作用于「单条灰边」退化成的线段，灰区多边形自带 ±0.5 边界容差 */
-  kvkGreyPad: 2,
-  /** 窗灰占比闸：采样灰占比 ≥ 该值的 901 窗不扫（电站大面积失效时把扫描预算留给还活的电站） */
-  kvkGreyWinDrop: 0.9,
-  /** 领地灰边占比告警线：≥ 该值提示「电站大面积失效」——灰区过滤后能选的田可能不够 */
-  kvkGreyRatioWarn: 0.35,
-  /** 同桶 053 熔断阈值（次数，落在 kvk053BurnMs 窗口内）：达到即判本地地权与服务器不一致，强制全量重拉 1083 */
-  kvk053BurnIn: 3,
-  /** 053 熔断计数窗口（毫秒） */
-  kvk053BurnMs: 1000 * 60 * 5,
-  /** 053 命中桶的退避时长（毫秒）：该桶内的候选点与扫描窗在这段时间内不派单、不扫 */
-  kvkGreyBackoffMs: 1000 * 60 * 10,
 };
 
 /** @type {function():boolean} 运行态探针（=宿主 autoFarm 的 aliveFn；install 注入，未注入前恒 false） */
@@ -328,6 +353,14 @@ var dispatchCursor = 0;
 var searchLevel = {};
 /** @type {Object<string, number>} MA-5：落点键 "x,y" → 本会话该点被拒次数（达阈值判坐标类拒绝才持久拉黑） */
 var rejectByPoint = {};
+/**
+ * @type {Object<string, boolean>|null} 本拍 856 活表行军 id 集合（键=marchId 字符串）；null=未取到或读不到。
+ * 每拍最多一发 856（cyclePass 头复位），供「行军还在不在」的三处判据共用：
+ * 账本校正（手动撤回/游戏侧遣返）、停用取消（904 前复核）、建成撤回（904 前复核）。
+ */
+var passMarchIds = null;
+/** @type {boolean} 本拍是否已尝试取 856（区分「还没取」与「取了但读不到」） */
+var passMarchFetched = false;
 /** @type {number} 上次推送唤醒的墙钟时刻（毫秒），合并突发（P4） */
 var lastPushWakeAt = 0;
 /**
@@ -355,32 +388,23 @@ var KVK_SKIP_MS = 5 * 60 * 1000;
 /** @type {boolean|null} 上一拍的 KVK 图档（1031 分服：翻转即置脏 towerRefresh TTL，强制重拉活表） */
 var lastKvkMap = null;
 /**
- * @type {{aid:number, k:number, cursor:number, fullAt:number, at:number, polysBySid:Object<string,Array<{pts:Array<{x:number,y:number}>,grey:number[]}>>, grey:object, greyRatio:number}|null}
- * 本盟 1083 领地缓存：polysBySid=sid→已解码多边形组（增量按 sid 整组替换/删除，环带逐边灰边标记）；
- * cursor=上次应答 .time；at=最近落地时刻（terrPollMs 节流）、fullAt=最近全量时刻（terrFullTtlMs 兜底）；
- * grey=灰边还原出的灰区几何（buildGreyRegions，失效电站覆盖范围）、greyRatio=灰边占比（大面积失效观测量）。
+ * @type {{aid:number, k:number, at:number, anchors:Array<{x:number,y:number,bid:number,id:string}>, dropped:object}|null}
+ * 本盟 KVK 锚点集（1453）：anchors=电力站/联盟堡垒坐标（含主城锚点，kind 由 bid 区分、0=主城）；
+ * at=最近落地时刻（kvkAnchorTtlMs 节流）。失效/新建经 10020 推送与 kvk_info_053 置脏重拉。
  */
-var terr = null;
-/** @type {Promise<boolean>|null} 1083 在飞 promise（单飞去重，并发 await 者共享同一等待） */
-var terrInflight = null;
-/** @type {boolean} 领地脏标记（10020 推送 / kvk_info_053 被拒）：下拍 refreshTerritory 不等节流立即增量 */
-var terrDirty = false;
-/** @type {boolean} 下次 1083 走全量的请求标志（053 熔断用：游标增量可能一直回「没变化」，唯有全量能纠正地权） */
-var terrForceFull = false;
-/** @type {boolean} 灰边占比是否已越过告警线（越线只报一次，回落到线下再重置） */
-var greyWarned = false;
-/** @type {boolean} 领地前置未就绪（未入盟/服号未同步）：驱动 towerRetryMs 短重试，别用 5min idle 盖过刚开页的窗口 */
-var terrNotReady = false;
-/** @type {{queue:Array<{x:number,y:number}>, idx:number}|null} KVK 选地窗队列（本盟领地铺窗、按到主城距离升序，逐拍轮转） */
+var kvkAnchors = null;
+/** @type {Promise<boolean>|null} 1453 在飞 promise（单飞去重，并发 await 者共享同一等待） */
+var kvkAnchorInflight = null;
+/** @type {boolean} 锚点脏标记（10020 推送 / kvk_info_053 被拒）：下拍 refreshAnchors 不等 TTL 立即重拉 */
+var kvkAnchorsDirty = false;
+/** @type {boolean} 锚点前置未就绪（未入盟/服号未同步）：驱动 towerRetryMs 短重试，别用 5min idle 盖过刚开页的窗口 */
+var anchorNotReady = false;
+/** @type {{queue:Array<{x:number,y:number}>, idx:number}|null} KVK 选地窗队列（锚点吸附格点、按到主城距离升序，逐拍轮转） */
 var kvkScan = null;
 /** @type {number} 上次重建窗队列的墙钟时刻（毫秒）：扫空后按 kvkRescanMs 慢速重扫 */
 var kvkScanBuiltAt = 0;
-/** @type {Object<number, Array<{x:number,y:number,itemId:number,level:number,at:number}>>} 家族 → KVK 候选池（入池定序：等级降序→距离升序） */
+/** @type {Object<number, Array<{x:number,y:number,itemId:number,level:number,at:number,expireAt:number}>>} 家族 → KVK 候选池（入池定序：等级降序→距离升序；取点不删，按 TTL 驱逐） */
 var kvkPool = {};
-/** @type {Object<string, number>} 扫描桶键 → 灰窗退避到期时刻（毫秒）：053 只熏黑它踩中的那个桶，整份领地照用 */
-var kvkGreyWins = {};
-/** @type {Object<string, number[]>} 扫描桶键 → 近期 053 时刻表（窗口内计数达 kvk053BurnIn 即熔断全量重拉） */
-var kvk053Hits = {};
 /** @type {boolean} 本拍是否「想派建但 freeSlots=0」被卡（驱动 slotRetryMs 短重试，cyclePass 每拍复位） */
 var slotStarved = false;
 /** @type {boolean} 本拍 KVK 选地是否仍在铺窗轮转（队列还有未扫窗，驱动 kvkScanTickMs 快醒，cyclePass 每拍复位） */
@@ -820,13 +844,47 @@ function hasTowerAt(family, x, y) {
 }
 
 /**
+ * 本拍 856 活表行军 id 集合（每拍最多一发；probe 口径区分「读不到」与「确认 0 条」）。
+ *   null = 读不到（net 缺/超时/被拒/结构异常）——调用方**不得**据此摘账本或跳过撤回动作。
+ *   为什么需要它：游戏 UI 手动撤回/遣返一条建造单兵时，本引擎毫不知情；旧口径只能等「到达+120s 宽限
+ *   还要一份更新的 1031」才摘账（实录 2027-01-01 21:23:14 手动撤回，串行建塔名额白占到 21:25:51）。
+ * @returns {Promise<Object<string, boolean>|null>}
+ */
+async function liveMarchIds() {
+  if (passMarchFetched) return passMarchIds;
+  passMarchFetched = true;
+  try {
+    var r = await march.list({ probe: true });
+    if (!r || !r.ok) return null;
+    var ids = {};
+    var arr = r.list || [];
+    for (var i = 0; i < arr.length; i++) {
+      if (arr[i] && arr[i].id) ids[String(arr[i].id)] = true;
+    }
+    passMarchIds = ids;
+    return ids;
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
  * 活表回填后校正账本：塔已不在活表（到期/被毁/**切图销毁**）、已撤回、或未认领超时（BL-4）的条目就地清理，防账本挡住补建。
  *   「查无此塔」在换图后是正常语义（文件头 ⑧：切图时游戏销毁建筑），切勿改成「按图保留条目」。
  * @param {number} serverSec 服务器当前时刻（秒），供「派了单没长塔」的提前终结判据
  */
-function reconcileLedger(serverSec) {
+async function reconcileLedger(serverSec) {
   var changed = false;
   var now = Date.now();
+  var live = null;
+  for (var lk in ledger) {
+    if (!Object.prototype.hasOwnProperty.call(ledger, lk)) continue;
+    var le = ledger[lk];
+    if (le && !le.recalledAt && !le.towerId && le.marchId) {
+      live = await liveMarchIds(); // 有未认领条目才发 856（无在飞建造的拍次零额外请求）
+      break;
+    }
+  }
   for (var k in ledger) {
     if (!Object.prototype.hasOwnProperty.call(ledger, k)) continue;
     var e = ledger[k];
@@ -838,6 +896,27 @@ function reconcileLedger(serverSec) {
         e.family,
         e.marchId || '?',
       );
+      delete ledger[k];
+      changed = true;
+      continue;
+    }
+    // 手动撤回 / 游戏侧遣返：856 活表里已经没有这条行军，且塔从未成形 → 这单彻底没了，立刻摘账让下一拍补建。
+    //   必须叠「条目年龄」：刚发出的几拍 856 快照可能还没包含它，误摘会把正常建造踢去重派。
+    if (
+      live &&
+      e.marchId &&
+      !e.towerId &&
+      !live[String(e.marchId)] &&
+      now - (Number(e.dispatchedAt) || 0) > MARCH_GONE_MIN_AGE_MS
+    ) {
+      log.info(
+        'ledger dropped (march gone from 856, build never started). family=%d marchId=%s at (%d,%d)',
+        e.family,
+        e.marchId,
+        e.x,
+        e.y,
+      );
+      releaseAbortedClaim(e); // 只放占位：点留在池里，下一拍还是它（最近的那个仍是最近的那个）
       delete ledger[k];
       changed = true;
       continue;
@@ -858,6 +937,9 @@ function reconcileLedger(serverSec) {
         e.family,
         e.marchId || '?',
       );
+      // 同点再试一次；同点连续两次没长塔才按「坐标类拒绝」拉黑换点（registerRejectPoint 阈值 2）
+      registerRejectPoint(e);
+      releaseAbortedClaim(e);
       delete ledger[k];
       changed = true;
       continue;
@@ -947,235 +1029,106 @@ function searchStartLevel(family) {
   return Math.max(1, Math.min(resource.RESOURCE_MAX_LEVEL, c.level | 0));
 }
 
-// ── KVK 领地缓存（1083）与铺窗选地 ──────────────────────────────────
+// ── KVK 锚点（1453）与铺窗选地 ──────────────────────────────────────
 /**
- * 把一条 1083 应答并进 sid→多边形组表（就地改 groups）。
- *   顺序必须是 **全量 → 删 → 加**：增量应答里同一 sid 会同时出现在 delTerritory 与 addTerritory 里
- *   （del=替换前的旧组、add=替换后的新组；实证 20261230 23:46:35 del 2组/234点 + add 2组/244点）。
- *   先加后删会把刚换上的新组删掉 → 本盟多边形归零 →「领地缓存不可用」→ KVK 图上一个点都选不出来。
- * @param {Object<string, Array>} groups sid → 多边形组（就地修改）
- * @param {{full:Array, add:Array, del:Array}} res fetchMixTerritory 应答
- * @param {number} myAid 本盟 aid（只并本盟条目）
- * @returns {boolean} 是否有任何条目被改写
+ * 本图「自己所在服号」（NWorldMapData.instance.serverData.selfServerId），读不到回 0。
+ *   仅 901 取窗需要它（k 为 0 发出去只会被服务端拒 world_130512 param is error 并弹 toast）；
+ *   1453 取锚点不依赖它。
+ * @returns {number} 服号，未就绪回 0
  */
-export function mergeTerritoryCache(groups, res, myAid) {
-  var changed = false;
-  var apply = function (entries, isDel) {
-    var arr = Array.isArray(entries) ? entries : [];
-    for (var i = 0; i < arr.length; i++) {
-      var e = arr[i];
-      if (!e || Number(e.aid) !== (myAid | 0)) continue;
-      var sid = String(Number(e.sid) | 0);
-      if (isDel) {
-        if (groups[sid]) {
-          delete groups[sid];
-          changed = true;
-        }
-        continue;
-      }
-      groups[sid] = map.decodeTerritoryPolys(e.points);
-      changed = true;
-    }
-  };
-  apply(res && res.full, false);
-  apply(res && res.del, true);
-  apply(res && res.add, false);
-  return changed;
+function selfK() {
+  try {
+    return worldMap.selfServerId() | 0;
+  } catch (e) {
+    return 0;
+  }
 }
 
 /**
- * 本盟领地缓存刷新（1083 游标链，单飞、永不 reject）：
- *  全量条件 = force / 无缓存 / 换盟 / 换图 / terrFullTtlMs 到点，否则带 cursor 拉增量；
- *  terrPollMs 节流（terrDirty 可越节立即拉）。应答合并：全量整组重建，增量按 sid「整组替换/删除」——
- *  **同一 sid 会同时出现在 add 与 del 里（del=旧组、add=新组），故必须先删后加**（证据见调用处注释）。
- *  只认 aid===本人 Aid 的条目；游标推进 resp.time。领地内容变化（全量或增量有动）→ 作废 KVK 窗队列。
- * @param {boolean} force 跳过节流并整份全量重建（游标链可疑时用；单次 kvk_info_053 只走 terrDirty 增量，
- *  同桶连续被拒的熔断才把 terrForceFull 点亮走全量）
- * @returns {Promise<boolean>} 「本盟领地缓存可用（至少一个多边形）」；未入盟/服号未就绪/在飞/被拒一律按现值回
+ * 本盟 KVK 锚点集刷新（1453，单飞、永不 reject）：
+ *   TTL 内且不脏直接复用；换盟/换图（aid 或 k 变）立即重拉。应答经 kvk-anchor.parseAnchors 过滤
+ *   （只收电力站/联盟堡垒、只剔 st2=NO_ACTIVE），并**并入主城坐标当一个锚点**——基地覆盖与电站不同，
+ *   且实测主城可以落在所有领地多边形之外（探针 2027-01-01：(706,452) 距最近环边 8.94 格），
+ *   漏掉它就永远扫不到城边那片田。
+ *   锚点集签名变化 → 作废窗队列（下拍按新格点重铺），保证站建/毁能立刻反映到扫描序。
+ *   **只被 myAid 挡住，不被服号挡住**：1453 请求体是空的，服号只服务 901 取窗（见 searchKvkBuildPoint），
+ *   把它前置到取数这步会让「selfServerId 取不到」直接等于「整天拿不到锚点」（实录 2027-01-01 19:58 起
+ *   38 分钟零 1453 发包）。服号未就绪只该损失 901 这一步。
+ * @param {boolean} force 跳过 TTL 立即重拉（kvk_info_053 命中、换图/换盟时用）
+ * @returns {Promise<boolean>} 锚点集可用（至少 1 个锚点）；未入盟/在飞/被拒一律按现值回
  */
-function refreshTerritory(force) {
+function refreshAnchors(force) {
   if (!net) return Promise.resolve(false);
   var myAid = gameData.myAid() | 0;
-  var k = 0;
-  try {
-    k = worldMap.selfServerId() | 0;
-  } catch (e) {
-    k = 0;
-  }
-  if (!myAid || !(k > 0)) {
-    // 开页头几拍世界数据（盟 id/服号）还没同步：不发包，但下一拍要快复查——否则整轮按 idleScanMs 睡 5min
-    terrNotReady = true;
+  var k = selfK();
+  if (!myAid) {
+    // 开页头几拍联盟数据还没同步：过滤不了他盟站，不发包；但下一拍要快复查——否则整轮按 idleScanMs 睡 5min
+    anchorNotReady = true;
     return Promise.resolve(false);
   }
-  if (terrInflight) return terrInflight;
-  var stale = !terr || terr.aid !== myAid || terr.k !== k;
-  var full = stale || force || terrForceFull || Date.now() - terr.fullAt > cfg.terrFullTtlMs;
-  if (!force && !stale && !terrForceFull && Date.now() - terr.at < cfg.terrPollMs && !terrDirty)
-    return Promise.resolve(ownRings().length > 0);
-  var job = map
-    .fetchMixTerritory(net, full ? 1 : terr.cursor || 1, k)
+  if (kvkAnchorInflight) return kvkAnchorInflight;
+  var stale = !kvkAnchors || kvkAnchors.aid !== myAid || kvkAnchors.k !== k;
+  if (!force && !stale && !kvkAnchorsDirty && Date.now() - kvkAnchors.at < cfg.kvkAnchorTtlMs)
+    return Promise.resolve(kvkAnchors.anchors.length > 0);
+  var job = fetchAnchors(net)
     .then(function (res) {
-      if (terrInflight === job) terrInflight = null;
-      if (!res.ok) return ownRings().length > 0;
-      var groups = full ? {} : terr ? terr.polysBySid : {};
-      var changed = mergeTerritoryCache(groups, res, myAid) || full;
-      terr = {
+      if (kvkAnchorInflight === job) kvkAnchorInflight = null;
+      if (!res.ok) return kvkAnchors ? kvkAnchors.anchors.length > 0 : false;
+      var parsed = parseAnchors(res.list, myAid);
+      var anchors = parsed.items;
+      var home = gameData.myWorldPos();
+      if (home) anchors.push({ x: home.x | 0, y: home.y | 0, bid: 0, id: '' });
+      var sig = anchors
+        .map(function (a) {
+          return a.x + ',' + a.y;
+        })
+        .sort()
+        .join(';');
+      var changed = !kvkAnchors || kvkAnchors.sig !== sig;
+      kvkAnchors = {
         aid: myAid,
         k: k,
-        cursor: res.time || (terr && terr.cursor) || 0,
-        fullAt: full ? Date.now() : (terr && terr.fullAt) || Date.now(),
         at: Date.now(),
-        polysBySid: groups,
+        anchors: anchors,
+        sig: sig,
+        dropped: parsed.dropped,
       };
-      if (full) terrForceFull = false;
-      // 灰区几何与灰边占比只在这里算一次：之后每条候选点/每个窗的灰判定都是纯几何查询
-      terr.grey = map.buildGreyRegions(ownRings());
-      terr.greyRatio = terr.grey.verts ? terr.grey.greyEdges / terr.grey.verts : 0;
-      if (terr.greyRatio >= cfg.kvkGreyRatioWarn) {
-        if (!greyWarned) {
-          greyWarned = true;
-          log.info(
-            'kvk territory grey edges %d%% (%d/%d): 电站大面积失效，灰区内的田不派单',
-            Math.round(terr.greyRatio * 100),
-            terr.grey.greyEdges,
-            terr.grey.verts,
-          );
-        }
-      } else greyWarned = false;
-      terrDirty = false;
-      terrNotReady = false;
+      kvkAnchorsDirty = false;
+      anchorNotReady = false;
       if (changed) {
-        // 领地动了：旧窗队列作废，且清掉慢速重扫闸——下拍立即按新多边形重铺
+        // 锚点集动了：旧窗队列作废，且清掉慢速重扫闸——下拍立即按新格点重铺
         kvkScan = null;
         kvkScanBuiltAt = 0;
       }
-      return ownRings().length > 0;
+      log.debug(
+        'kvk anchors: %d usable (dropped otherAid=%d otherBid=%d inactive=%d badCoord=%d)',
+        anchors.length,
+        parsed.dropped.otherAid,
+        parsed.dropped.otherBid,
+        parsed.dropped.inactive,
+        parsed.dropped.badCoord,
+      );
+      return anchors.length > 0;
     })
     .catch(function () {
-      if (terrInflight === job) terrInflight = null;
-      return ownRings().length > 0;
+      if (kvkAnchorInflight === job) kvkAnchorInflight = null;
+      return kvkAnchors ? kvkAnchors.anchors.length > 0 : false;
     });
-  terrInflight = job;
+  kvkAnchorInflight = job;
   return job;
 }
 
-/** @returns {Array<{pts:Array<{x:number,y:number}>,grey:number[]}>} 本盟全部领地环（拍平 sid 组；缓存未建回空数组） */
-function ownRings() {
-  var out = [];
-  if (!terr) return out;
-  for (var sid in terr.polysBySid) {
-    if (Object.prototype.hasOwnProperty.call(terr.polysBySid, sid))
-      out = out.concat(terr.polysBySid[sid]);
-  }
-  return out;
-}
-
 /**
- * 点/窗中心 → 所属 KVK 扫描桶键。铺窗相位与点无关，用桶而不是「原窗」来记 053 命中：
- * 一个被拒点只能反推它落在哪个 110×70 桶里，反推不出它出自哪个相位的窗。
- * @param {number} x @param {number} y game 坐标
- * @returns {string}
- */
-function kvkBucket(x, y) {
-  return Math.floor(x / KVK_SCAN_W) + ',' + Math.floor(y / KVK_SCAN_H);
-}
-
-/**
- * 把一个扫描桶从候选池与窗队列里摘掉（053 只污染一个桶，不动整份领地）。
- * @param {string} bt kvkBucket 键
- */
-function dropKvkBucket(bt) {
-  for (var f in kvkPool) {
-    if (!Object.prototype.hasOwnProperty.call(kvkPool, f)) continue;
-    kvkPool[f] = kvkPool[f].filter(function (c) {
-      return kvkBucket(c.x, c.y) !== bt;
-    });
-  }
-  if (kvkScan && Array.isArray(kvkScan.queue)) {
-    kvkScan.queue = kvkScan.queue.filter(function (w) {
-      return kvkBucket(w.x, w.y) !== bt;
-    });
-    if (kvkScan.idx > kvkScan.queue.length) kvkScan.idx = kvkScan.queue.length;
-  }
-}
-
-/**
- * 本盟领地多边形 → KVK 选地 901 窗队列（纯几何、零报文）：逐菱形交给 core/kvk-area-select 铺 KVK_SCAN_W×KVK_SCAN_H
- * 网格（相位取窗数最少、坐标为格左上角），跨菱形去重、按到主城距离升序（由近及远：建造行军短、
- * 联盟电站链核心区先出候选），最后换算成**窗中心**（901 的 x/y 是中心，实测见 KVK_SCAN_W 注释）。
- * 两道灰闸在此拦下无用的扫描：整窗灰占比 ≥ kvkGreyWinDrop 的窗不扫、正在 053 退避的桶不扫。
- * **不是全局 bbox**：跨区块再多也只铺领地本身。空领地/无多边形回空队列。
- * @param {{x:number,y:number}|null} home 主城坐标（缺省按 x/y 定序，保证确定）
+ * 锚点集 → KVK 选地 901 窗队列（纯几何、零报文）：交给 kvk-anchor.anchorWindows 吸附 KVK_SCAN_W×KVK_SCAN_H
+ * 全局格点、跨锚点去重、按到主城距离升序（由近及远：建造行军短、核心区先出候选）。
+ * **不是全局 bbox**：只在有活站（或主城）的格子上开窗。空锚点回空队列。
+ * @param {{x:number,y:number}|null} home 主城坐标（定序用）
  * @returns {Array<{x:number,y:number}>} 窗中心序列
  */
 function buildKvkWindows(home) {
-  var rings = ownRings();
-  if (!rings.length) return [];
-  var cells = {};
-  for (var i = 0; i < rings.length; i++) {
-    var poly = rings[i].pts || [];
-    var flat = [];
-    for (var j = 0; j < poly.length; j++) flat.push(poly[j].x, poly[j].y);
-    var wins = districtWindows(flat, KVK_SCAN_W, KVK_SCAN_H);
-    for (var n = 0; n < wins.length; n++) {
-      var key = wins[n].x + ',' + wins[n].y;
-      if (cells[key]) continue;
-      cells[key] = wins[n];
-    }
-  }
-  var list = [];
-  for (var k in cells) {
-    if (Object.prototype.hasOwnProperty.call(cells, k)) list.push(cells[k]);
-  }
-  var ordered = orderWindows(list, KVK_SCAN_W, KVK_SCAN_H, home);
-  var regions = terr && terr.grey;
-  var now = Date.now();
-  var greyed = 0;
-  var backed = 0;
-  var out = [];
-  for (var m = 0; m < ordered.length; m++) {
-    var cx = ordered[m].x + KVK_SCAN_W / 2,
-      cy = ordered[m].y + KVK_SCAN_H / 2;
-    if (cx < 0 || cy < 0) continue;
-    var until = kvkGreyWins[kvkBucket(cx, cy)];
-    if (until) {
-      if (until > now) {
-        backed++;
-        continue;
-      }
-      delete kvkGreyWins[kvkBucket(cx, cy)];
-    }
-    if (
-      regions &&
-      map.greyRatioInRect(
-        regions,
-        ordered[m].x,
-        ordered[m].y,
-        KVK_SCAN_W,
-        KVK_SCAN_H,
-        cfg.kvkGreyPad,
-      ) >= cfg.kvkGreyWinDrop
-    ) {
-      greyed++;
-      continue;
-    }
-    out.push({ x: cx, y: cy });
-  }
-  if (greyed || backed) {
-    log.debug(
-      'kvk scan windows: %d usable, %d all-grey skipped, %d 053-backoff skipped.',
-      out.length,
-      greyed,
-      backed,
-    );
-  }
-  if (!out.length) {
-    log.info(
-      'kvk scan: 领地内没有可扫窗（灰窗 %d / 退避 %d）——电站大面积失效或地权未同步，等下次重铺。',
-      greyed,
-      backed,
-    );
-  }
+  if (!kvkAnchors || !kvkAnchors.anchors.length) return [];
+  var out = anchorWindows(kvkAnchors.anchors, home, KVK_SCAN_W, KVK_SCAN_H);
+  if (!out.length) log.info('kvk scan: 锚点集里挑不出可扫窗——等 1453 重拉。');
   return out;
 }
 
@@ -1192,8 +1145,10 @@ function kvkCmp(home) {
 
 /**
  * 901 窗点 → 按族入池：meta 轴直取家族（KVK 行 id 段），只收面板勾选族、isFreeField KVK 轴复核、
- * **剔灰区点**（失效电站覆盖范围，服务器必回 kvk_info_053）、剔拉黑/重复点；各池按 kvkCmp 定序。
- * 灰区在这一步就拦掉，而不是派单被拒后再补：拒绝要花一次 1033 + 一次行军名额 + 30min 族冷却。
+ * 剔拉黑/重复点/寿命不足点；各池按 kvkCmp 定序。
+ * 地权滤在入池这一步就做完，而不是派单被拒后再补：拒绝要花一次 1033 + 一次行军名额 + 30min 族冷却。
+ * 寿命闸同理前置：池子 TTL 30min 远长于田的 expireTime，过期点派出去必得 common_159995 param error
+ * （实证 21:23:11 入池点 expireTime=1798810058 即 21:27:37，21:28:05 才派 → 已被服务器判废）。
  * @param {object[]} points map.fetchWindow 的 pointList
  * @param {number} myAid 本人联盟 Aid（>0 已由调用方保证）
  * @param {{x:number,y:number}|null} home 主城坐标（定序用）
@@ -1201,8 +1156,9 @@ function kvkCmp(home) {
  */
 function feedKvkPool(points, myAid, home) {
   var now = Date.now();
+  var serverSec = gameData.serverTime() | 0;
   var batch = {};
-  var grey = terr && terr.grey;
+  var expired = 0;
   for (var i = 0; i < points.length; i++) {
     var p = points[i];
     var r = (p && p.r) || {};
@@ -1211,28 +1167,40 @@ function feedKvkPool(points, myAid, home) {
     var meta = resource.resourceMeta(itemId);
     if (!meta || !meta.family || MCFG.families.indexOf(meta.family) < 0) continue;
     if (!isFreeField(p, meta.family, { myAid: myAid })) continue;
+    // r.expireTime 是服务器 epoch 秒；余命不足 KVK_POINT_MIN_REMAIN_SEC 的点不收入池
+    var exp = Number(r.expireTime) || 0;
+    if (exp > 0 && exp - serverSec < KVK_POINT_MIN_REMAIN_SEC) {
+      expired++;
+      continue;
+    }
     var x = p.x | 0,
       y = p.y | 0;
-    if (map.inGreyArea(grey, x, y, cfg.kvkGreyPad)) continue;
     var bl = pointBlacklist[x + ',' + y];
     if (bl && bl > now) continue;
     var pool = kvkPool[meta.family] || (kvkPool[meta.family] = []);
     var list = batch[meta.family] || (batch[meta.family] = []);
     if (hasPoint(pool, x, y) || hasPoint(list, x, y)) continue;
-    list.push({ x: x, y: y, itemId: itemId, level: meta.level | 0, at: now });
+    list.push({ x: x, y: y, itemId: itemId, level: meta.level | 0, at: now, expireAt: exp });
   }
   var added = 0;
   for (var f in batch) {
     if (!Object.prototype.hasOwnProperty.call(batch, f)) continue;
     var fam = Number(f);
     var old = kvkPool[fam] || (kvkPool[fam] = []);
-    // 先排序再截断：窗内候选往往几十个，按「等级降序→就近」留前 kvkPoolWant 个，
-    // 不能按应答顺序先到先得（否则更近/更高的点排在后面会被水位闸丢掉）。
-    var merged = old.concat(batch[f]).sort(kvkCmp(home)).slice(0, cfg.kvkPoolWant);
+    // 先排序再截尾：窗内合格点全收（实录单窗 22 个本盟内无主雷神田），只在超 kvkPoolKeep 时按
+    // 「等级降序→就近」丢尾巴——不能按应答顺序先到先得，也不能按旧的「只留 2 个」把近点整批丢掉。
+    var merged = old.concat(batch[f]).sort(kvkCmp(home)).slice(0, cfg.kvkPoolKeep);
     for (var m = 0; m < merged.length; m++) {
       if (!hasPoint(old, merged[m].x, merged[m].y)) added++;
     }
     kvkPool[fam] = merged;
+  }
+  if (expired) {
+    log.debug(
+      'kvk pool: %d candidates dropped (expireAt within %ds).',
+      expired,
+      KVK_POINT_MIN_REMAIN_SEC,
+    );
   }
   return added;
 }
@@ -1244,28 +1212,108 @@ function hasPoint(arr, x, y) {
 }
 
 /**
- * 从家族候选池取一个可派点：逐个头表出池，剔过期（kvkPoolTtlMs）/拉黑/在途登记（kvk.claims），
- * 1463 连通不过 → KVK_SKIP_MS 短黑该点继续下一个。池里的点入池时已过 isFreeField 权威谓词，此处不再复核。
+ * 建造被中止 → 只放开该点的在途占位（`kvk.claims`），点本身**不再从池里删也不再塞回**：
+ *   池点自 2027-01-01 起是「取走不删」的时间窗缓存，撤回后它还在原位（最近的那个仍是最近的那个），
+ *   下一拍自然又轮到它——这正是用户要的行为：「我暂时撤回办别的事，回来还想要原来那个近点」。
+ *   占位必须自己放：建塔行军是 marchType=25，宿主 onFarmMarchHome 只回收 mt 3/26，
+ *   这条点位在页面会话里没人放就会一直被 `claimed()` 跳过。
+ * @param {object} e 账本条目
+ */
+function releaseAbortedClaim(e) {
+  if (!e || !isFinite(e.x) || !isFinite(e.y)) return;
+  if (!kvk || !kvk.onMap()) return;
+  kvk.claims.releaseOwned({ x: e.x | 0, y: e.y | 0 }, 'autoFarm');
+}
+
+/**
+ * 用前验点（901 复读该点所在全局格点窗）：TTL 缓存期间矿点可能被采掉/刷新/被队友建塔，
+ * 只看入池快照就去派，轻则换回 common_159995（过期点），重则 kvk_info_053（被占）罚整族 10 分钟冷却。
+ *   为什么不是「单点查询」：901 只有按窗读，没有点级报文；按 anchorCell 反算窗心，窗内逐坐标找同一格。
+ * @param {object} c 池条目（含 x/y/itemId/expireAt）
+ * @param {number} family 家族码
+ * @returns {Promise<true|false|null>} true=仍可建（顺手刷新余寿与等级）；false=确认失效；null=读不到（不判死）
+ */
+async function verifyKvkPoint(c, family) {
+  var k = kvkAnchors ? kvkAnchors.k | 0 : 0;
+  if (!k) return null; // 锚点集刚被作废（换图/重拉）：本拍让路，拿 0 去发 901 会被回 world_130512
+  var cell = anchorCell(c.x, c.y, KVK_SCAN_W, KVK_SCAN_H);
+  var res = await map.fetchWindow(net, cell.x, cell.y, {
+    k: k,
+    width: KVK_SCAN_W,
+    height: KVK_SCAN_H,
+    viewLevel: 1,
+  });
+  if (!res.ok) return null; // 读不到 ≠ 无效：让路本拍，点不动（下一拍再验）
+  var list = res.points || [];
+  for (var i = 0; i < list.length; i++) {
+    var p = list[i];
+    if ((p.x | 0) !== (c.x | 0) || (p.y | 0) !== (c.y | 0)) continue;
+    var r = p.r || {};
+    if ((Number(r.itemId) || 0) !== (c.itemId | 0)) return false; // 换资源了（被采掉重刷）
+    if (!isFreeField(p, family, { myAid: gameData.myAid() | 0 })) return false; // 被占/出领地
+    var exp = Number(r.expireTime) || 0;
+    if (exp && exp - (gameData.serverTime() | 0) < KVK_POINT_MIN_REMAIN_SEC) return false; // 余寿不够建
+    var meta = resource.resourceMeta(c.itemId | 0);
+    if (meta) c.level = meta.level | 0;
+    c.expireAt = exp;
+    return true;
+  }
+  return false; // 窗里已无此点：被采空/刷新掉了
+}
+
+/**
+ * 从家族候选池取一个可派点（取走**不删除**：撤回后还能选回同一个最近点）。
+ *   逐条过闸，任一不过就就地出池删掉并看下一个：TTL 过期、已拉黑、田寿命不足、901 复验确认失效、
+ *   1463 连通不过（短黑）。在途占位（`kvk.claims`，本引擎自己的建造行军）只跳过不删——
+ *   它在行军回城后自然放开，点应当留着。
+ *   单拍最多过一遍池子：命中即返回，池空/全都不行才返回 null。
  * @param {number} family 家族码
  * @returns {Promise<{x:number,y:number,itemId:number,level:number}|null>} 永不 reject
  */
 async function kvkPopCandidate(family) {
   var pool = kvkPool[family];
   if (!pool || !pool.length) return null;
-  while (pool.length) {
-    var c = pool[0];
+  var budget = pool.length; // 每拍最多看一遍（901 复验是网络请求，别在池子上无限打转）
+  var i = 0;
+  while (budget-- > 0 && i < pool.length) {
+    var c = pool[i];
     var now = Date.now();
     if (now - c.at > cfg.kvkPoolTtlMs) {
-      pool.shift();
+      pool.splice(i, 1);
+      continue;
+    }
+    if (c.expireAt && c.expireAt - (gameData.serverTime() | 0) < KVK_POINT_MIN_REMAIN_SEC) {
+      log.debug(
+        'kvk build point expireAt too close, drop. family=%d x=%d y=%d expireAt=%d',
+        family,
+        c.x,
+        c.y,
+        c.expireAt,
+      );
+      pool.splice(i, 1);
       continue;
     }
     var bl = pointBlacklist[c.x + ',' + c.y];
     if (bl && bl > now) {
-      pool.shift();
+      pool.splice(i, 1);
       continue;
     }
+    // 本引擎自己的建造行军还占着（含「刚派出去、还没建完」）：跳过但保留，回城/放开后仍可再选
     if (kvk && kvk.claims.claimed(c.x, c.y)) {
-      pool.shift();
+      i++;
+      continue;
+    }
+    var fresh = await verifyKvkPoint(c, family);
+    if (!aliveFn()) return null;
+    if (fresh === null) return null; // 901 没落地：本拍让路，池子原样不动
+    if (!fresh) {
+      log.info(
+        'kvk build point stale (901 复验已不在/被占/余寿不足), drop. family=%d x=%d y=%d',
+        family,
+        c.x,
+        c.y,
+      );
+      pool.splice(i, 1);
       continue;
     }
     var passable = await kvk.pass(c.x, c.y);
@@ -1273,30 +1321,38 @@ async function kvkPopCandidate(family) {
     if (!passable) {
       log.info('kvk build point not connected, skip. family=%d x=%d y=%d', family, c.x, c.y);
       pointBlacklist[c.x + ',' + c.y] = now + KVK_SKIP_MS;
-      pool.shift();
+      pool.splice(i, 1);
       continue;
     }
-    pool.shift();
-    return c;
+    return c; // 不删除：撤回后下一拍还是它（最近的那个仍是最近的那个）
   }
   return null;
 }
 
 /**
- * KVK 图选地（⑦ 主链）：1083 缓存可用 → 池内取点（含 1463/在途闸）；池空才铺窗轮转，**每拍 ≤1 窗**；
- * 每族攒够 kvkPoolWant 个即停扫（pop 命中天然短路，扫描代价与领地大小无关）。
- * 队列扫空按 kvkRescanMs 慢速重铺；领地变化（1083 增量/10020 脏/被拒）即时作废队列。
+ * KVK 图选地（⑦ 主链）：锚点集可用 → 池内取点（含 1463/在途闸）；池空才轮转锚点窗，**每拍 ≤1 窗**；
+ * 每族攒够 kvkPoolWant 个即停扫（pop 命中天然短路，扫描代价与锚点数无关）。
+ * 队列扫空按 kvkRescanMs 慢速重铺；锚点集变化（1453 重拉/10020 脏/053 被拒）即时作废队列。
  * @param {number} family 家族码
  * @returns {Promise<{x:number,y:number,itemId:number,level:number}|null>} 永不 reject
  */
 async function searchKvkBuildPoint(family) {
-  var usable = await refreshTerritory(false);
+  var usable = await refreshAnchors(false);
   if (!aliveFn()) return null;
   if (!usable) {
+    // 闸门失败的原因必须带出来：这句以前只有一句笼统文案，实录里 38 分钟分不清是「没入盟」还是「服号取不到」
     log.debug(
-      'kvk territory cache unusable (1083 not landed / no alliance), defer family=%d',
+      'kvk anchors unusable (myAid=%d 1453 not landed / no alliance), defer family=%d',
+      gameData.myAid() | 0,
       family,
     );
+    return null;
+  }
+  // 901 的 k 必须是正数：selfServerId 在世界数据就绪前回 0，发出去 world_130512 param is error（游戏 UI 每次弹 toast）。
+  //   锚点集照常保留（1453 不要 k）；只把「扫窗」这一步推迟，服号一落地 stale 重拉即自动继续。
+  if (!(kvkAnchors && kvkAnchors.k > 0)) {
+    anchorNotReady = true;
+    log.debug('kvk scan deferred: serverId not ready (k=%d), defer family=%d', selfK(), family);
     return null;
   }
   var myAid = gameData.myAid() | 0;
@@ -1314,11 +1370,11 @@ async function searchKvkBuildPoint(family) {
     kvkScanBuiltAt = Date.now();
     log.debug('kvk scan queue built: %d windows (family=%d).', kvkScan.queue.length, family);
   }
-  if (!kvkScan || kvkScan.idx >= kvkScan.queue.length) return null; // 空领地：无窗可扫
+  if (!kvkScan || kvkScan.idx >= kvkScan.queue.length) return null; // 无锚点：无窗可扫
   var w = kvkScan.queue[kvkScan.idx++];
   kvkScanArmed = kvkScan.idx < kvkScan.queue.length; // 还有窗未扫：下拍快醒继续轮转
   var res = await map.fetchWindow(net, w.x, w.y, {
-    k: terr.k,
+    k: kvkAnchors.k,
     width: KVK_SCAN_W,
     height: KVK_SCAN_H,
     viewLevel: 1,
@@ -1347,7 +1403,7 @@ async function searchKvkBuildPoint(family) {
 }
 
 /**
- * 为一个家族搜一个可建落点：KVK 图走 ⑦（1083 领地铺窗 + 候选池）；家图走 R2/R3（906 逐级降序）。
+ * 为一个家族搜一个可建落点：KVK 图走 ⑦（1453 锚点铺窗 + 候选池）；家图走 R2/R3（906 逐级降序）。
  *   家图：从起点等级往下问服务端，首个通过「未拉黑 + isFreeField」的点即返回并刷新等级缓存。永不 reject。
  *   906 每级只回一个点：拉黑点/isFreeField 不通过/该级无回点 → 降级重问；isSending 命中 → 本拍直接让路（不降级狂发）。
  * @param {number} family 家族码
@@ -1369,6 +1425,9 @@ async function searchBuildPoint(family) {
     });
     var pt = res.point;
     if (!pt) {
+      // 骨架吞掉投递失败/超时（err 非空、sent=false）；不留痕会让「等下一拍」与「本级无田」同形
+      if (res.err)
+        log.warn('906 search failed. family=%d;lv=%d;err=%s', family, lv, res.err.message);
       if (!res.sent) return null; // 906 同号在途/发送异常：本拍让路，下拍重试（不降级狂发）
       continue; // 本级无回点/业务拒绝：降一级重问
     }
@@ -1506,40 +1565,33 @@ function dispatchBuild(family) {
             return 'noop';
           }
           if (!ret || !ret.ok) {
-            registerRejectPoint(pt); // MA-5：同点反复被拒才持久拉黑，令下一拍 906 搜索跳过该坐标、降级重搜
-            // kvk_info_053「只能在联盟领地范围内操作」：要么这个点踩在失效电站的灰区（本地灰边还没更新），
-            // 要么本地地权整份过期。旧做法整池作废 + 清窗队列 → 大面积失效时每拍都打回重扫首窗、池永远攒不满；
-            // 现在只熏黑**它踩中的那个扫描桶**，整份领地照用，同桶连续被拒才升级为全量重拉。
             var raw = String((ret && ret.reason) || (ret && ret.data) || '');
-            if (raw.indexOf(KVK_TERRITORY_REJECT_KEY) >= 0) {
-              var bt = kvkBucket(pt.x, pt.y);
-              var nowAt = Date.now();
-              var hits = (kvk053Hits[bt] || []).filter(function (t) {
-                return nowAt - t < cfg.kvk053BurnMs;
-              });
-              hits.push(nowAt);
-              kvk053Hits[bt] = hits;
-              kvkGreyWins[bt] = nowAt + cfg.kvkGreyBackoffMs;
-              dropKvkBucket(bt);
-              terrDirty = true;
-              if (hits.length >= cfg.kvk053BurnIn) {
-                // 同桶反复被拒 = 本地这份多边形与服务器地权对不上，游标增量可能一直报「没变化」→ 强制全量
-                kvk053Hits[bt] = [];
-                terrForceFull = true;
-                kvkScan = null;
-                kvkScanBuiltAt = 0;
-                log.info(
-                  'kvk territory reject x%d in 5min at bucket %s: 地权不一致，强制全量重拉 1083。',
-                  hits.length,
-                  bt,
-                );
-              }
+            // common_159995（param error）= 这个点/阶段状态在服务器侧已不可用（田寿命到、被抢），不是「这一族建不了」。
+            // 实证：一个寿命已尽的池点被派出 → param error → 按 10min 族冷却处置，雷神整族被锁到 21:38。
+            // 处置只到「点」这一级：短黑该点 + 短冷却该族，让下一拍换点重试，不动 rejectStreak。
+            if (raw.indexOf(PARAM_ERROR_REJECT_KEY) >= 0) {
+              pointBlacklist[pt.x + ',' + pt.y] = Date.now() + cfg.paramBlacklistMs;
+              familyCooldown[family] = Date.now() + cfg.paramCooldownMs;
               log.info(
-                'kvk territory reject at (%d,%d): bucket %s grey, skip %dmin, 1083 re-sync next pass.',
+                'build param error (point unusable, short cooldown). family=%d(%s) at (%d,%d) msg=%s',
+                family,
+                FAMILY_LABEL[family],
                 pt.x,
                 pt.y,
-                bt,
-                Math.round(cfg.kvkGreyBackoffMs / 60000),
+                rejectHint(ret),
+              );
+              return 'rejected';
+            }
+            registerRejectPoint(pt); // MA-5：同点反复被拒才持久拉黑，令下一拍 906 搜索跳过该坐标、降级重搜
+            // kvk_info_053「只能在联盟领地范围内操作」：窗按活站坐标铺，能撞上只有一种解释——那座站本地还当活着
+            // 但服务器已判失效（1453 快照过期）。处理只需一步：把锚点集置脏，下拍重拉 1453 让失效站出队；
+            // 窗队列随之按新锚点重铺。不再有扫描桶退避/熔断：窗的位置本来由站坐标决定，站死了那格扫不出田。
+            if (raw.indexOf(KVK_TERRITORY_REJECT_KEY) >= 0) {
+              kvkAnchorsDirty = true;
+              log.info(
+                'kvk territory reject at (%d,%d): 锚点集置脏，下拍重拉 1453 剔失效站。',
+                pt.x,
+                pt.y,
               );
             }
             familyCooldown[family] = Date.now() + cfg.familyCooldownMs;
@@ -1567,6 +1619,10 @@ function dispatchBuild(family) {
             towerId: '', // 塔 id 由 10182/1031 推送按 (x,y) 认领；BL-4：认领超时见 reconcileLedger
             x: pt.x,
             y: pt.y,
+            // 落点元数据：建造被中止时按它把点还回候选池（等级定序 / 寿命闸 / 田行 id）
+            itemId: pt.itemId | 0,
+            level: pt.level | 0,
+            expireAt: pt.expireAt | 0,
             dispatchedAt: Date.now(),
             btime: Number(mi.gatherStartTime) || 0,
             arrive: Number(mi.marchArrive) || 0,
@@ -1631,18 +1687,30 @@ function dropRecalled(e) {
 }
 
 /**
+ * 撤回轮询的下一拍间隔（毫秒）：账本还有条目 → buildPollMs 复查；否则 0（无在飞建造）。
+ * 本拍还有未发的撤回条目时压到 5s，免得单拍只发 1 发的设计把后续条目排到 60s 之后。
+ * @param {boolean} more 本拍是否还有未发的撤回条目
+ * @returns {number}
+ */
+function recallNextDelay(more) {
+  var s = Object.keys(ledger).length ? cfg.buildPollMs : 0;
+  if (more) return Math.min(s || cfg.buildPollMs, 1000 * 5);
+  return s;
+}
+
+/**
  * 建成即撤一轮：认领塔 id → 塔 st===3（或 btime 到期兜底）→ 904 撤回 → 摘账本。
  * 单拍最多发 1 发 1034（只在推送/权威读都没给出 st 时用于校准）+ 1 发 904。
  * 被拒归因分流：code=3 + world_130517「march is null」= 行军已不存在 → 终结摘账本（绝不盲重试）；
  * 未发出（CODE_NOT_SENT）让路下拍重试不计退避；其余拒因保留账本按 marchId 指数退避，
  * 退避窗内跳过该条（防 5s 高频，且让位其它就绪条目防头阻塞饿死）。
+ * 发 904 前先用 856 活表复核：行军已到家/被遣返 → 直接摘账，不打那一发必被拒并弹 toast 的包。
  * @param {number} serverSec 服务器当前时刻（秒）
  * @returns {Promise<number>} 下一次需要复查撤回的墙上间隔（毫秒），0=无在飞建造
  */
 function recallPass(serverSec) {
   var keys = Object.keys(ledger);
   var inflight = 0;
-  var soonest = 0;
   var jobs = [];
   var calibrate = null;
   var now = Date.now();
@@ -1688,54 +1756,66 @@ function recallPass(serverSec) {
     }
     if (!jobs.length) return inflight ? cfg.buildPollMs : 0;
     var one = jobs.shift(); // 单拍最多 1 发 904，余下下拍继续
-    return march.recall(one.marchId).then(function (ret) {
-      if (ret && ret.ok) {
+    return liveMarchIds().then(function (live) {
+      if (live && one.marchId && !live[String(one.marchId)]) {
+        // 行军已不在 856 活表（早已到家/被遣返）：撤回目的（腾队列）天然达成。
+        //   直接摘账，省掉一发必被 world_130517 拒、且每拒让游戏 UI 弹一次 toast 的 904。
         dropRecalled(one);
         log.info(
-          'built and recalled. family=%s tower=%s at (%d,%d) marchId=%s',
-          FAMILY_LABEL[one.family],
-          one.towerId || '?',
-          one.x,
-          one.y,
-          one.marchId,
-        );
-      } else if (isMarchGoneRet(ret)) {
-        // 服务器权威「march is null」：行军早已到家/被遣返，撤回目的（腾队列）已天然达成 → 终结摘账本。
-        // 与 1032「查无此塔只摘账本」同口径：绝不跨会话对已不存在的 march 盲重试（实证出秘境后 5s 刷屏）。
-        dropRecalled(one);
-        log.info(
-          'recall unnecessary (march gone, drop ledger). family=%s tower=%s marchId=%s code=%s msg=%s',
+          'recall skipped (march gone from 856, drop ledger). family=%s tower=%s marchId=%s',
           FAMILY_LABEL[one.family],
           one.towerId || '?',
           one.marchId,
-          ret && ret.code,
-          rejectHint(ret),
         );
-      } else if (ret && ret.code === CODE_NOT_SENT) {
-        // 未发出（同号在途/投递失败）≠业务拒：不计退避，本拍让路下拍重试（与 dispatchBuild MA-4 同口径）
-        log.debug(
-          '904 not sent (in flight/failed to emit), marchId=%s retry next pass',
-          one.marchId,
-        );
-      } else {
-        // 非终结被拒（行军仍在但 904 暂拒）：保留账本 + 按 marchId 指数退避，下拍让位其它条目
-        var tries = (recallRejectStreak[one.marchId] | 0) + 1;
-        recallRejectStreak[one.marchId] = tries;
-        recallCooldown[one.marchId] =
-          Date.now() +
-          Math.min(cfg.recallRetryMs * (1 << Math.min(tries - 1, 9)), cfg.recallRetryMaxMs);
-        log.info(
-          'recall rejected (retry after backoff). family=%s marchId=%s code=%s msg=%s streak=%d',
-          FAMILY_LABEL[one.family],
-          one.marchId,
-          ret && ret.code,
-          rejectHint(ret),
-          tries,
-        );
+        return recallNextDelay(jobs.length > 0);
       }
-      soonest = Object.keys(ledger).length ? cfg.buildPollMs : 0;
-      if (jobs.length) return Math.min(soonest || cfg.buildPollMs, 1000 * 5);
-      return soonest;
+      return march.recall(one.marchId).then(function (ret) {
+        if (ret && ret.ok) {
+          dropRecalled(one);
+          log.info(
+            'built and recalled. family=%s tower=%s at (%d,%d) marchId=%s',
+            FAMILY_LABEL[one.family],
+            one.towerId || '?',
+            one.x,
+            one.y,
+            one.marchId,
+          );
+        } else if (isMarchGoneRet(ret)) {
+          // 服务器权威「march is null」：行军早已到家/被遣返，撤回目的（腾队列）已天然达成 → 终结摘账本。
+          // 与 1032「查无此塔只摘账本」同口径：绝不跨会话对已不存在的 march 盲重试（实证出秘境后 5s 刷屏）。
+          dropRecalled(one);
+          log.info(
+            'recall unnecessary (march gone, drop ledger). family=%s tower=%s marchId=%s code=%s msg=%s',
+            FAMILY_LABEL[one.family],
+            one.towerId || '?',
+            one.marchId,
+            ret && ret.code,
+            rejectHint(ret),
+          );
+        } else if (ret && ret.code === CODE_NOT_SENT) {
+          // 未发出（同号在途/投递失败）≠业务拒：不计退避，本拍让路下拍重试（与 dispatchBuild MA-4 同口径）
+          log.debug(
+            '904 not sent (in flight/failed to emit), marchId=%s retry next pass',
+            one.marchId,
+          );
+        } else {
+          // 非终结被拒（行军仍在但 904 暂拒）：保留账本 + 按 marchId 指数退避，下拍让位其它条目
+          var tries = (recallRejectStreak[one.marchId] | 0) + 1;
+          recallRejectStreak[one.marchId] = tries;
+          recallCooldown[one.marchId] =
+            Date.now() +
+            Math.min(cfg.recallRetryMs * (1 << Math.min(tries - 1, 9)), cfg.recallRetryMaxMs);
+          log.info(
+            'recall rejected (retry after backoff). family=%s marchId=%s code=%s msg=%s streak=%d',
+            FAMILY_LABEL[one.family],
+            one.marchId,
+            ret && ret.code,
+            rejectHint(ret),
+            tries,
+          );
+        }
+        return recallNextDelay(jobs.length > 0);
+      });
     });
   });
 }
@@ -1842,6 +1922,25 @@ async function cancelAllBuilds(serverSec) {
       );
       continue;
     }
+    // 不再打「已撤行军」的 904（实证 world_130517「march is null」toast 的正源就在这条停用路）：
+    // 塔未成形、只有 marchId 的条目先问一拍 856 活表，查无此行军 → 单兵已到家/被遣返，队列天然腾出，
+    // 直接摘账本，那一发必被拒的包根本不发。
+    if (!job.towerId && job.marchId) {
+      var live = await liveMarchIds();
+      if (!aliveFn()) return n;
+      if (live && !live[String(job.marchId)]) {
+        releaseAbortedClaim(job.key == null ? null : ledger[job.key]); // 只放占位，点留在池里
+        if (job.key != null) delete ledger[job.key];
+        cancelRejectStreak[job.family] = 0;
+        persistLedger();
+        log.info(
+          'cancel skipped (march gone from 856, drop ledger). family=%s marchId=%s',
+          FAMILY_LABEL[job.family],
+          job.marchId,
+        );
+        continue;
+      }
+    }
     var done = await cancelOneBuild(job);
     if (!done.ok) {
       if (done.sent && job.key != null && isMarchGoneRet(done.ret)) {
@@ -1849,6 +1948,8 @@ async function cancelAllBuilds(serverSec) {
         // 条目终结（与 recallPass 同口径）。绝不按退避重打（每拒游戏 UI 弹一次 toast），更不能挂到 BL-4 15min 超时——
         // 那 15 分钟里串行建塔名额一直被这条僵尸占着，后面的家族全被 defer（实证 23:36:48 之后 family=1(石油)/16(雷神)
         // 每拍 defer 到 23:51）。塔若真成形，会走本函数第二来源（活表 st=2 且家族勾选）在后续拍销毁，账本不是唯一依据。
+        // 每拍 856 没读到、904 才揭穿「行军已不在」（同源两处兜底）：塔未成形则把点还回池
+        if (!job.towerId) releaseAbortedClaim(ledger[job.key]);
         delete ledger[job.key];
         cancelRejectStreak[job.family] = 0;
         persistLedger();
@@ -1967,6 +2068,8 @@ async function cyclePass() {
   lastWantsSlot = false; // 每拍重算：本拍是否「有可派建家族、但名额未到手」（供 bounty-farm 让路）
   slotStarved = false; // 步骤④：名额紧俏标记，dispatchBuild 置位、此处复位
   kvkScanArmed = false; // ⑦：KVK 铺窗轮转标记，searchKvkBuildPoint 置位、此处复位
+  passMarchIds = null; // 856 活表每拍重取一次（本拍多处判据共用）
+  passMarchFetched = false;
   // 换图边沿（宿主 index 已踢醒本周期）：切图时游戏会销毁本人在各地图上建的塔（见文件头 ⑧），
   //   且切图前要求无在外行军——活表必须立刻按新图重拉，否则「查无此塔→摘账」自愈与整批补建
   //   都要等旧表过期（实证睡到塔到期最坏 6h）。
@@ -1974,16 +2077,13 @@ async function cyclePass() {
     var onKvk = kvk.onMap();
     if (lastKvkMap !== null && lastKvkMap !== onKvk) {
       towersLoadedAt = 0;
-      // 1083 分图：换图边沿整份作废领地缓存与 KVK 选地质料（旧图多边形在新图毫无意义）
-      terr = null;
-      terrDirty = false;
-      terrForceFull = false;
-      greyWarned = false;
+      // 1453 分图：换图边沿整份作废锚点集与 KVK 选地质料（旧图电站坐标在新图毫无意义）
+      kvkAnchors = null;
+      kvkAnchorsDirty = false;
+      anchorNotReady = false;
       kvkScan = null;
       kvkScanBuiltAt = 0;
       kvkPool = {};
-      kvkGreyWins = {};
-      kvk053Hits = {};
     }
     lastKvkMap = onKvk;
   }
@@ -2041,7 +2141,8 @@ async function cyclePass() {
   if (!aliveFn()) return 0;
   if (!refreshed && !towersLoaded) return cfg.towerRetryMs; // 权威列表还没建立：不派建，防家族唯一性误判
   var serverSec = gameData.serverTime() | 0;
-  reconcileLedger(serverSec);
+  await reconcileLedger(serverSec); // 内含「856 查无此行军即摘账」，可能 await 一发 856
+  if (!aliveFn()) return 0;
   var inflightBefore = Object.keys(ledger).length; // 撤回前的在飞建造数：串行建造的「腾位拍」判据
   var recallDelay = await recallPass(serverSec);
   if (!aliveFn()) return 0;
@@ -2087,7 +2188,15 @@ async function cyclePass() {
     var p = plan[f];
     if (!p) continue;
     if (p.covered) {
-      log.debug('family=%d(%s) covered: %s', f, FAMILY_LABEL[f], p.reason);
+      log.throttled(
+        'covered:' + f + ':' + p.reason,
+        COVERED_LOG_MS,
+        'debug',
+        'family=%d(%s) covered: %s',
+        f,
+        FAMILY_LABEL[f],
+        p.reason,
+      );
       continue;
     }
     if (dispatched) continue; // 单拍最多 1 发 1033
@@ -2133,7 +2242,7 @@ async function cyclePass() {
   // ⑦：KVK 铺窗仍在轮转（本拍扫了一窗还没凑出可派点）→ 快醒继续逐窗旋转
   if (!dispatched && kvkScanArmed) delay = Math.min(delay, cfg.kvkScanTickMs);
   // ⑧：领地前置未就绪（开页头几拍盟 id/服号还没同步，1083 根本发不出去）→ 30s 复查，别睡满 5min idle
-  if (!dispatched && terrNotReady) delay = Math.min(delay, cfg.towerRetryMs);
+  if (!dispatched && anchorNotReady) delay = Math.min(delay, cfg.towerRetryMs);
   if (rejectStreak >= cfg.rejectStreakBackoff) delay = Math.min(delay * 2, cfg.idleScanMs * 4);
   return Math.max(0, Math.floor(delay));
 }
@@ -2284,19 +2393,17 @@ function run(ctx) {
   rejectStreak = 0;
   searchLevel = {};
   rejectByPoint = {};
+  passMarchIds = null;
+  passMarchFetched = false;
   lastPushWakeAt = 0;
   lastKvkMap = kvk ? kvk.onMap() : null; // 起跑即对齐当前图档：run 本身不算「换图边沿」，不脏活表 TTL
-  terr = null;
-  terrInflight = null;
-  terrDirty = false;
-  terrForceFull = false;
-  greyWarned = false;
-  terrNotReady = false;
+  kvkAnchors = null;
+  kvkAnchorInflight = null;
+  kvkAnchorsDirty = false;
+  anchorNotReady = false;
   kvkScan = null;
   kvkScanBuiltAt = 0;
   kvkPool = {};
-  kvkGreyWins = {};
-  kvk053Hits = {};
   slotStarved = false;
   kvkScanArmed = false;
   ctx.on.push(CMD_PUSH_TOWER, onTowerPushEvent);
@@ -2364,13 +2471,13 @@ function onAllianceRecordPush(ev) {
 
 /**
  * 10020 领地推送处理：只当「联盟领地可能变了」的唤醒信号——载荷是视口相关的局部方块，不作数据源；
- * 置脏后由下拍 refreshTerritory 越节流走 1083 增量拿权威差集。kick 按 pushWakeMinGapMs 合并突发
- * （脏标记本身不受合并影响，被合并掉的推送由 terrPollMs 轮询接住）。
+ * 置脏后由下拍 refreshAnchors 越节流重拉 1453（电站/堡垒新建、被毁、失效都会让这块方块变化）。
+ * kick 按 pushWakeMinGapMs 合并突发（脏标记本身不受合并影响，被合并掉的推送由 TTL 兜住）。
  * @param {object} _ev net 推送事件（不解读内容）
  */
 function onTerritoryPush(_ev) {
   if (!aliveFn()) return;
-  terrDirty = true;
+  kvkAnchorsDirty = true;
   var wall = Date.now();
   if (wall - lastPushWakeAt < cfg.pushWakeMinGapMs) return;
   lastPushWakeAt = wall;
@@ -2383,7 +2490,7 @@ function onTerritoryPush(_ev) {
  */
 function pause(_ctx) {
   lastPushWakeAt = 0;
-  terrInflight = null; // 在飞 1083 落地前不再被复用为「等待目标」（缓存本体保留，resume 首拍按节流续拉）
+  kvkAnchorInflight = null; // 在飞 1453 不再被 resume 首拍复用（锚点集本体保留，首拍按 TTL/脏标记续拉）
 }
 
 /**

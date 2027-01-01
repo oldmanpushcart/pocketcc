@@ -41,7 +41,6 @@ const {
   isTowerCovering,
   isTowerCalibratable,
   isUnclaimedBuildGone,
-  mergeTerritoryCache,
   planFamilies,
   remainingLifeSec,
   isFreeField,
@@ -109,58 +108,6 @@ test('isUnclaimedBuildGone：到达+宽限后、宽限后的权威 1031 仍无�
   assert.equal(isUnclaimedBuildGone(e, 1200, 0, false), false);
   assert.equal(isUnclaimedBuildGone(e, 0, 2000, false), false);
   assert.equal(isUnclaimedBuildGone(null, 1200, 2000, false), false);
-});
-
-test('mergeTerritoryCache：同一 sid 同时在 add 与 del 里=整组替换（必须先删后加），本盟以外条目一律不并', () => {
-  const MY = 400917391;
-  const OLD = [['111000100', '111000300', '111000500']];
-  const NEW = [
-    ['222000100', '222000300', '222000500'],
-    ['333000100', '333000300', '333000500'],
-  ];
-  const groups = {};
-  // 全量：只并 aid===myAid
-  assert.equal(
-    mergeTerritoryCache(
-      groups,
-      {
-        full: [
-          { aid: MY, sid: 3828, points: OLD },
-          { aid: 400630625, sid: 3041, points: OLD },
-        ],
-        add: [],
-        del: [],
-      },
-      MY,
-    ),
-    true,
-  );
-  assert.deepEqual(Object.keys(groups), ['3828']);
-  // 增量替换（实证 20261230 23:46:35：del 2组/234点 + add 2组/244点，同一 sid 两端都在）
-  assert.equal(
-    mergeTerritoryCache(
-      groups,
-      {
-        full: [],
-        del: [{ aid: MY, sid: 3828, points: OLD }],
-        add: [{ aid: MY, sid: 3828, points: NEW }],
-      },
-      MY,
-    ),
-    true,
-  );
-  assert.ok(groups['3828'], '替换后的新组必须留下（先加后删的旧顺序会把它删掉 → 领地归零）');
-  assert.equal(groups['3828'].length, 2);
-  // 纯删除（del 无对应 add）：整组消失
-  mergeTerritoryCache(
-    groups,
-    { full: [], del: [{ aid: MY, sid: 3828, points: OLD }], add: [] },
-    MY,
-  );
-  assert.equal(groups['3828'], undefined);
-  // 空应答不动表
-  assert.equal(mergeTerritoryCache(groups, { full: [], del: [], add: [] }, MY), false);
-  assert.equal(mergeTerritoryCache(groups, null, MY), false);
 });
 
 test('planFamilies：st=1（拆除中）的塔不算覆盖，账本仍在时才挡补建', () => {
@@ -347,4 +294,149 @@ test('mech-build 取消路含「march gone 即摘账」、账本含「派单没�
   // 派单轮转：单拍 1 发时不能让 FAMILIES 首族永久霸占名额
   assert.ok(src.includes('FAMILIES[(dispatchCursor + i) % FAMILIES.length]'));
   assert.ok(src.includes('dispatchCursor = (FAMILIES.indexOf(f) + 1) % FAMILIES.length'));
+});
+
+// ── 2027-01-01 UID 11981629951662 实录回归（关窗 + 手动撤回 + 过期点三段实证）──────────────────
+// ① 21:23:14 手动撤回后引擎毫不知情，账本挡串行名额到 21:25:51（≈2.5min 空转）→ 856 活表查无即摘账；
+// ② 停用路对已到家行军盲打 904 → world_130517「march is null」toast 刷屏 → 发包前先复核 856；
+// ③ 21:28:05 派出一枚 21:27:37 就已过期的池点 → common_159995 param error，整族被 10min 冷却锁到 21:38。
+test('mech-build 856 活表复核 + KVK 点寿命闸 + 159995 短罚：手动撤回即时摘账、不发废包', () => {
+  const src = fs.readFileSync(
+    new URL('../../extension/src/feats/player/auto-farm/mech-build.js', import.meta.url),
+    'utf8',
+  );
+
+  // ① 856 探针：读不到 ≠ 0 条行军，且每拍只取一发
+  const liveFn = src.match(/async function liveMarchIds\(\)[\s\S]*?\n}\n/);
+  assert.ok(liveFn, 'liveMarchIds 在场');
+  assert.ok(liveFn[0].includes('march.list({ probe: true })'), '856 必须走 probe 口径');
+  assert.ok(liveFn[0].includes('if (!r || !r.ok) return null'), '856 读不到不得当成 0 条行军');
+  assert.ok(liveFn[0].includes('passMarchFetched'), '每拍复用同一份 856 快照');
+
+  // ② 账本校正：856 查无 + 条目已过最小年龄 → 立刻摘账（不等「到达+120s 宽限」与更权威的下一份 1031）
+  const recFn = src.match(/async function reconcileLedger\(serverSec\)[\s\S]*?\n}\n/);
+  assert.ok(recFn, 'reconcileLedger 仍收 serverSec（且已是 async）');
+  assert.ok(recFn[0].includes('liveMarchIds()'), '账本校正须查 856 活表');
+  assert.ok(
+    recFn[0].includes('MARCH_GONE_MIN_AGE_MS'),
+    '「856 查无」须叠条目年龄，免误摘刚发出的行军',
+  );
+  assert.ok(recFn[0].includes('isUnclaimedBuildGone('), '原「没长塔」判据不得被新判据顶掉');
+
+  // ③ 发 904 前先复核 856：撤回路与取消路都必须先查再发（world_130517 的 toast 从源头消失）
+  const recallFn = src.match(/function recallPass\(serverSec\)[\s\S]*?\n}\n/);
+  assert.ok(recallFn, 'recallPass 在场');
+  const recallLive = recallFn[0].indexOf('liveMarchIds()');
+  const recallSend = recallFn[0].indexOf('march.recall(one.marchId)');
+  assert.ok(recallLive >= 0 && recallSend > recallLive, '撤回路须先 856 复核再发 904');
+  const cancelFn = src.match(/async function cancelAllBuilds\([\s\S]*?\n}\n/);
+  const cancelLive = cancelFn[0].indexOf('liveMarchIds()');
+  const cancelSend = cancelFn[0].indexOf('await cancelOneBuild(job)');
+  assert.ok(cancelLive >= 0 && cancelSend > cancelLive, '取消路须先 856 复核再发 904/1032');
+  assert.ok(
+    cancelFn[0].includes('cancel skipped (march gone from 856, drop ledger)'),
+    '取消路查无行军 → 摘账并记明确日志',
+  );
+
+  // ④ KVK 池点寿命闸：入池按 r.expireTime 留余命，取点时再复检已过期（30min 池 TTL ≫ 田寿命）
+  const feedFn = src.match(/function feedKvkPool\(points, myAid, home\)[\s\S]*?\n}\n/);
+  assert.ok(feedFn, 'feedKvkPool 在场');
+  assert.ok(feedFn[0].includes('r.expireTime'), '入池须读 901 的 r.expireTime');
+  assert.ok(feedFn[0].includes('KVK_POINT_MIN_REMAIN_SEC'), '入池须留最短余命');
+  assert.ok(feedFn[0].includes('expireAt: exp'), '池条目须带 expireAt 供取点复检');
+  const popFn = src.match(/async function kvkPopCandidate\(family\)[\s\S]*?\n}\n/);
+  assert.ok(popFn, 'kvkPopCandidate 在场');
+  assert.ok(popFn[0].includes('c.expireAt'), '取点须复检田寿命');
+  assert.ok(
+    popFn[0].indexOf('c.expireAt') < popFn[0].indexOf('await kvk.pass('),
+    '寿命闸须在 1463 连通检查之前（省掉一个必废点的 1463）',
+  );
+
+  // ⑤ common_159995 (param error)：只短黑该点 + 短冷却该族，绝不按 10min 族冷却罚整族、不动 rejectStreak
+  assert.ok(src.includes("const PARAM_ERROR_REJECT_KEY = 'common_159995';"));
+  const paramBranch = src.match(
+    /if \(raw\.indexOf\(PARAM_ERROR_REJECT_KEY\) >= 0\) \{[\s\S]*?\n {12}\}/,
+  );
+  assert.ok(paramBranch, 'param error 分支在场');
+  assert.ok(paramBranch[0].includes('cfg.paramBlacklistMs'), 'param error 须短黑该点');
+  assert.ok(paramBranch[0].includes('cfg.paramCooldownMs'), 'param error 须短冷却该族');
+  assert.ok(!paramBranch[0].includes('rejectStreak'), 'param error 不得计入 rejectStreak');
+  assert.ok(
+    !paramBranch[0].includes('cfg.familyCooldownMs'),
+    'param error 不得按 10min 族冷却处置',
+  );
+  assert.ok(
+    src.indexOf('if (raw.indexOf(PARAM_ERROR_REJECT_KEY) >= 0)') <
+      src.indexOf('familyCooldown[family] = Date.now() + cfg.familyCooldownMs'),
+    'param error 分支须先于常规长冷却分支返回',
+  );
+  // 锚点置脏（kvk_info_053）仍按常规路径处理，别被新分支吞掉
+  assert.ok(src.includes('if (raw.indexOf(KVK_TERRITORY_REJECT_KEY) >= 0) {'));
+});
+
+// ── 2027-01-01 21:50 实录回归：连续「派出→手动撤回」后落点越走越远 ───────────────────────────────
+// 实测（901 应答逐窗点数）：近窗 (715,455) 当时本盟内无主雷神田 22 个，其中 (692,454)/(693,453)/(694,454)
+// 距主城 12~14 格；旧口径每族只留 kvkPoolWant=2、且点被 shift() 消耗，两次撤回就耗光该窗，扫窗队列前进到
+// (715,385)，落点被逼到 (691,349)（约 103 格外）。
+// 现行口径：①窗内合格点一次全收 ②池是「取走不删」的时间窗缓存（TTL 10min），撤回只放占位、点留原位，
+// 下一拍仍是同一个最近点（用户原话：暂时撤回办别的事，回来还想要原来那个近点）③派前 901 复验保鲜。
+test('mech-build KVK 池：窗内全收 + 取走不删 + 派前 901 复验（撤回后仍选回同一个最近点）', () => {
+  const src = fs.readFileSync(
+    new URL('../../extension/src/feats/player/auto-farm/mech-build.js', import.meta.url),
+    'utf8',
+  );
+  assert.ok(src.includes('kvkPoolKeep: 20'), '候选池保留条数须远大于 2');
+  assert.ok(!src.includes('cfg.kvkPoolWant'), '旧「每族只留 2 个」的水位闸必须消失');
+  assert.ok(src.includes('kvkPoolTtlMs: 1000 * 60 * 10'), '池条目 TTL 取 10 分钟');
+  assert.ok(
+    /slice\(0, cfg\.kvkPoolKeep\)/.test(src.match(/function feedKvkPool[\s\S]*?\n}\n/)[0]),
+    '入池只按 keep 截尾，不再按 2 截断',
+  );
+
+  // ② 取点不删：命中后原样留在池里（撤回后还能选回它）；只有确认失效才出池
+  const popFn = src.match(/async function kvkPopCandidate\(family\)[\s\S]*?\n}\n/);
+  assert.ok(popFn, 'kvkPopCandidate 在场');
+  assert.ok(!popFn[0].includes('pool.shift('), '取点不得再从池里删除（撤回后要能选回同一个点）');
+  assert.ok(
+    /if \(kvk && kvk\.claims\.claimed\(c\.x, c\.y\)\) \{\s*\n\s*i\+\+;/.test(popFn[0]),
+    '在途占位只跳过、不删（行军回城放开后点还在）',
+  );
+  assert.ok(popFn[0].includes('pool.splice(i, 1)'), '确认失效才出池');
+  // ③ 派前复验：901 只按窗读 → 用 anchorCell 反算窗心，读不到不许判死
+  assert.ok(popFn[0].includes('await verifyKvkPoint(c, family)'), '取点须先 901 复验');
+  assert.ok(
+    popFn[0].indexOf('verifyKvkPoint(c, family)') < popFn[0].indexOf('await kvk.pass('),
+    '复验须在 1463 之前（省掉一个必废点的 1463）',
+  );
+  const vfFn = src.match(/async function verifyKvkPoint\(c, family\)[\s\S]*?\n}\n/);
+  assert.ok(vfFn, 'verifyKvkPoint 在场');
+  assert.ok(vfFn[0].includes('anchorCell(c.x, c.y, KVK_SCAN_W, KVK_SCAN_H)'), '按格点反算窗心');
+  assert.ok(vfFn[0].includes('if (!res.ok) return null'), '901 读不到 ≠ 点无效（本拍让路）');
+  assert.ok(vfFn[0].includes('isFreeField(p, family'), '复验须走同一套地权谓词');
+  assert.ok(vfFn[0].includes('r.expireTime'), '复验须刷新余寿');
+  assert.ok(vfFn[0].includes('return false'), '点了没了/被占/余寿不足 → 确认失效');
+  // 撤回路径只放占位，不再「回池」塞点
+  const rlFn = src.match(/function releaseAbortedClaim\(e\)[\s\S]*?\n}\n/);
+  assert.ok(rlFn, 'releaseAbortedClaim 在场');
+  assert.ok(
+    rlFn[0].includes('kvk.claims.releaseOwned'),
+    '中止须放开在途占位（mt=25 不在宿主回收链里）',
+  );
+  assert.ok(!src.includes('pool.push({'), '不得再有「回池」补丁');
+  const recFn = src.match(/async function reconcileLedger\(serverSec\)[\s\S]*?\n}\n/);
+  assert.equal(
+    (recFn[0].match(/releaseAbortedClaim\(/g) || []).length,
+    2,
+    '账本校正：行军消失 + 没长塔两条路径都要放占位',
+  );
+  const cancelFn = src.match(/async function cancelAllBuilds\([\s\S]*?\n}\n/);
+  assert.equal(
+    (cancelFn[0].match(/releaseAbortedClaim\(/g) || []).length,
+    2,
+    '取消路：856 查无 / 904 揭穿两条路径都要放占位',
+  );
+  // 账本须落落点元数据：复验要拿 itemId 比对，寿命闸要拿 expireAt
+  assert.ok(src.includes('itemId: pt.itemId | 0'));
+  assert.ok(src.includes('level: pt.level | 0'));
+  assert.ok(src.includes('expireAt: pt.expireAt | 0'));
 });

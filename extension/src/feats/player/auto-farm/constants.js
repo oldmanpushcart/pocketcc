@@ -20,8 +20,8 @@ export const CMD_GET_TOWERINFO = 1034;
 export const CMD_MARCH_WORLD_BUILD = 1033;
 /**
  * @type {number} push PUSH_TERRITORY_INFO：领地变化推送 {t:2,infos:[{owner,x,y,w,h,buildId}]}——
- * mech-build 只当「领地可能变了」的脏标记唤醒（视口相关、不全，不作数据源；领地真相走 core/map.js
- * fetchMixTerritory=1083 游标链，报文实证 dashcam-rec-20261230T135058）。
+ * mech-build 只当「联盟领地可能变了」的脏标记唤醒（视口相关、不全，不作数据源；KVK 选地的锚点真相走
+ * feats/player/auto-farm/kvk-anchor.js 的 1453 全量列表）。
  */
 export const PUSH_TERRITORY_INFO = 10020;
 /** @type {number} RequestId.TOWER_REMOVE：销毁塔（{id:"塔实例id 字符串"}，应答 {}）——本引擎只用它取消**在建**（st=2）的塔 */
