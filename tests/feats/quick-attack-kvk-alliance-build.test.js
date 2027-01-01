@@ -39,8 +39,6 @@ test('注册表：电力站面板 NEightCountryCanBuildingPop 已登记，攻/�
   assert.match(spec, /uniqueTarget: true/);
   // 游戏在途闸只认 marchType 同为 40 的行军，故在途闸按成员名收窄
   assert.match(spec, /uniqueTypes: \['toKvkAllianceBuild'\]/);
-  // 支援 = 驻留型（到达后驻守建筑，不自己返程）
-  assert.match(spec, /return branch === 'reinforce'/);
   // AttackCityinfo 的 40 是常数、不按地块类型分流，且游戏对入驻不做容量裁剪，故不挂 capacity
   assert.equal(/capacity/.test(spec), false);
 });

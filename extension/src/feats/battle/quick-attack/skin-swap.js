@@ -6,8 +6,8 @@
  * → Battle().plan().preset(n).adjust().build() 的实时重算值随之膨胀。服务器按「发出时刻的上限」收兵、
  * 按「到达时刻的皮肤 buff」结算，故一波里要穿两次皮：
  *   A 预切（发兵前穿「出征皮」，让重算器吃到高上限）→ B 出征（902/1205）→ C 在途回切（行军一回包立刻穿「主战皮」，
- *   部队到达时身上是主战 buff）→ D 归位（按面板「待机皮肤」切回；普通出征挂在开始返程 state 3，
- *   驻留型增援/驻军不会返程——挂在到达后的首个非在途态：城市增援 2=ARRIVED、塔驻军 11=OCCUPY）。
+ *   部队到达时身上是主战 buff）→ D 归位（按面板「待机皮肤」切回；挂在开始返程 state 3 / 到家 state 4，
+ *   增援/驻军也要等玩家撤回后的返程边沿，采集另按 5=GATHERING 收尾）。
  * 三连只有波1 是满编预设（有效战力），波2/波3 是 minimal 陪次数：不切皮、不入在途账本。
  * 每波恒 ≤2 发 855，只是落在 A 还是 D（待机=出征皮时 A 变 no-op、D 才发）。
  *
@@ -132,8 +132,11 @@ var lastSendAtBySkin = new Map();
 
 /**
  * 面板 cfg → 运行时切皮配置（buildModuleCfg 与 configure 热更共用，幂等：已归一的形态直接回读）。
- * 面板键：skinSwapEnabled / swapSkinMarch / swapSkinBattle / swapIdleMode；缺键回落「未选择 + 关闭」。
- * 刻意**不读面板的 enabled**（那是快捷攻击总开关，与切皮子开关两个维度）。
+ * 面板键：swapSkinMarch / swapSkinBattle / swapIdleMode；缺键回落「未选择」（选不出皮 → 整条链短路，零发包）。
+ * **切皮是出征的底层行为，没有总开关**：面板形态恒 `enabled:true`，老配置里残留的 skinSwapEnabled 一律忽略
+ * （曾经它是「可选、默认关」的子开关，2027-01 起按底层逻辑收编）；归一形态的 enabled 只为让 planSwaps 的
+ * disabled 分支与单测仍可构造，生产路径不会造出 false。
+ * 刻意**不读面板的 enabled**（那是快捷攻击总开关，与切皮无关）。
  * @param {object} [c] 面板 cfg 或已归一的 skinSwap 区段
  * @returns {{enabled:boolean, marchSkin:number, battleSkin:number, idleMode:number}}
  */
@@ -142,7 +145,7 @@ export function normalizeSkinSwapCfg(c) {
   var flat = c.marchSkin == null && c.battleSkin == null; // 非归一形态 = 面板键
   var idle = Number(flat ? c.swapIdleMode : c.idleMode) || IDLE_MODE.BATTLE;
   return {
-    enabled: flat ? !!c.skinSwapEnabled : !!c.enabled,
+    enabled: flat ? true : !!c.enabled,
     marchSkin: numSkin(flat ? c.swapSkinMarch : c.marchSkin),
     battleSkin: numSkin(flat ? c.swapSkinBattle : c.battleSkin),
     idleMode: idle === IDLE_MODE.MARCH ? IDLE_MODE.MARCH : IDLE_MODE.BATTLE,
@@ -421,8 +424,7 @@ export async function preMarchSwap(ctxA) {
  * 相位 C 编排：902 成功回包后立刻切回主战皮，并把该行军登记进在途账本（等波次开始返程做相位 D）。
  * 只等 855 应答 + 一次落地复读（settle:false，零额外等待）——回程路上还有几十秒，回切越早越稳，
  * 不该为一行日志卡住三连的下一波。被拒不重试。
- * @param {object} ctxC {cfg, net, signal, marchId, stay?, gameData?, owned?}
- *   stay=true 为驻留型（增援/驻军）：账本标记为「到达即收尾」，相位 D 不等返程（见 trackMarch）。
+ * @param {object} ctxC {cfg, net, signal, marchId, gameData?, owned?}
  * @returns {Promise<{reason:string, code:number, rtMs:number, landed:boolean, tracked:boolean}>}
  */
 export async function afterMarchSwap(ctxC) {
@@ -441,26 +443,24 @@ export async function afterMarchSwap(ctxC) {
     if (!r.ok) log.info('855 back-swap failed. code=%d;rt=%dms', r.code, r.rtMs);
   }
   // 账本按「波1 已发出」记，与回切是否成功无关：相位 D 的待机皮归位必须发生
-  if (trackMarch(o.marchId, plan.targetSkin, o.stay)) out.tracked = true;
+  if (trackMarch(o.marchId, plan.targetSkin)) out.tracked = true;
   return out;
 }
 
 /**
  * 登记一条在途行军（满编波成功后的 marchId）。空 id 忽略（应答畸形不记账，防账本永挂）。
- * stay=true 表示驻留型（增援/驻军）：部队到达目标就停在那里、不会自己返程，相位 D 改在到达后的
- * 首个非在途态销账（state 2=ARRIVED / 11=OCCUPY），而不是等 state 3/4。
+ * 增援/驻军（1205/902 驻守型）同样入账：部队到达后留在目标不返程，相位 D 要等玩家撤回后
+ * 的行军返程边沿（state 3/4）才归位，不按到达销账。
  * @param {string|number|null} marchId 902/1205 应答 marchInfo.marchId
  * @param {number} [skinId] 本次切换的目标皮（仅日志用）
- * @param {boolean} [stay] 是否驻留型（到达即收尾）
  * @returns {boolean} 是否入账
  */
-export function trackMarch(marchId, skinId, stay) {
+export function trackMarch(marchId, skinId) {
   var id = marchId == null ? '' : String(marchId);
   if (!id) return false;
   pending.set(id, {
     skinId: skinId != null ? skinId | 0 : SKIN_UNSET,
     since: Date.now(),
-    stay: !!stay,
   });
   armWatchdog();
   return true;
@@ -557,8 +557,8 @@ function ledgerId(m) {
 
 /**
  * 挂载相位 D 收尾链路（reactor run 调，可重入：先摘旧订阅再挂，防 resume 后重复注册）。
- * 两条触发口径：普通出征 = 开始返程(3)/到家(4)；账本里 stay=true 的驻留型（增援/驻军/采集）= 到达后的
- * 首个非在途态（城市增援 2=ARRIVED、塔驻军 11=OCCUPY、采集 5=GATHERING 等）——部队在目标驻守/采集、永远等不到返程边沿。
+ * 两条触发口径：普通出征 = 开始返程(3)/到家(4)；采集 = 到达后进 5=GATHERING（驻采不返程，靠它收尾）。
+ * 驻守型（增援/驻军）不走 GATHERING：部队留在目标直到玩家手动撤回，归位就挂在撤回后的 3/4 边沿。
  * @param {object} h 宿主面
  * @param {object} h.net pocketcc.net 底座
  * @param {function():object} h.cfg 当前切皮配置取值器（热更即时生效）
@@ -585,8 +585,6 @@ export function arm(h) {
     log.warn('march.State.RETURNING unavailable, idle restore disabled');
     return;
   }
-  // 驻留型判定靠「排除在途两态」；枚举取不到时宁可不认驻留（退回等返程/看门狗），不在出发态误销账。
-  var canStay = st.MARCHING != null && st.INIT != null;
   offMarch = m.onStateChange(function (mm) {
     if (!mm) return;
     if (!host || (host.alive && !host.alive())) return;
@@ -597,16 +595,12 @@ export function arm(h) {
     }
     var entry = pending.get(id);
     // 触发点：普通出征 = 开始返程(state 3)（比到家早 6–15s，服务器已按到达时刻 结算完）；到家(4) 作漏推兜底。
-    // 驻留型（增援/驻军/采集）不走 3/4：部队到达后就地驻守/采集直到手动撤回，账本等不到返程边沿会一直挂着。
+    // 驻守型（增援/驻军）不按到达销账：部队留在目标直到玩家手动撤回，归位等撤回后的 3/4 边沿。
     // 报文实证 dashcam 20261129T125513/130200：城市增援(1205/6) 1→2=ARRIVED 驻留；塔驻军(902/26) 1→11=OCCUPY 驻留。
     // 采集（GATHER_RESOURCE）到达后进 5=GATHERING 驻采，不返程——该态同样算收尾（真机反馈：下资源点后待机皮不归位）。
-    // 故 stay 条目在到达后的首个非在途态销账，GATHERING 则不分条目一律收尾——此刻 C 相早已回切主战皮，归位不再影响在途部队。
+    // 此刻 C 相早已回切主战皮，归位不再影响在途部队。
     var gathering = st.GATHERING != null && mm.state === st.GATHERING;
-    var settled =
-      mm.state === st.RETURNING ||
-      mm.state === st.ARRIVED_HOME ||
-      gathering ||
-      (!!entry && entry.stay && canStay && mm.state !== st.MARCHING && mm.state !== st.INIT);
+    var settled = mm.state === st.RETURNING || mm.state === st.ARRIVED_HOME || gathering;
     if (!settled) return;
     if (!entry) {
       // 账本空时别人的行军返程/到家属常态噪声，不占日志；账本里还挂着却对不上号才是真异常
