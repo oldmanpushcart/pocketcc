@@ -214,6 +214,13 @@ var breedData = null;
 /** @type {{day:string, exhausted:string, helpExhausted:string, shareAt:number}} 培育/加油「次数耗尽」标记与上次分享时刻（不做按 uid 拉黑） */
 var ledger = { day: '', exhausted: '', helpExhausted: '', shareAt: 0 };
 
+/**
+ * @type {Map<string, number>} 本场「1587 被拒」的目标 → 被拒时的加油人次签名（不落盘：刷新即清，见下方放弃整日拉黑的说明）。
+ * 只在「目标 uid 相同且人次未变」时跳过——人次一变说明局面变了，立刻允许重试。
+ * 缺了它就会每拍重撞同一条目标级拒绝：实证 20261226-20270101 单目标 84 发 74 拒，5 分钟一拍整日不停。
+ */
+var rejectedHelp = new Map();
+
 /** @type {boolean} 账本是否已成功读回（未读回前绝不写盘，避免拿内存初值覆掉盘上真值） */
 var ledgerLoaded = false;
 /** @type {boolean} 账本读盘单飞闸门 */
@@ -410,6 +417,7 @@ function rollDay() {
   ledger.day = today;
   ledger.exhausted = '';
   ledger.helpExhausted = '';
+  rejectedHelp.clear();
 }
 
 /**
@@ -457,9 +465,9 @@ function persistLedger() {
   });
 }
 
-// 旧版本曾在此定义 banToday / isBanned（按 uid 当日拉黑），已整体移除：
-// 任何瞬时/异常拒绝都不应把指定玩家整天封掉；下一拍重读 1585/1582 自然收敛。
-// storage.data 上历史遗留的 uids 字段被 loadLedger 忽略、不再落盘。
+// 旧版本曾在此定义 banToday / isBanned（按 uid 当日拉黑，不落盘之外还整日生效），已移除：
+// 任何瞬时拒绝都不该把指定玩家整天封掉。现由 rejectedHelp 承担同一目的，但封印条件绑定
+// 「加油人次未变」——可观测状态一变立刻解封，且只在内存里（刷新页面即清），不会误封瞬态拒绝。
 
 // ─────────────────────────── 发包封装 ───────────────────────────
 /**
@@ -871,6 +879,8 @@ async function agreeApplies(applyList, mainSet) {
  * && 该兽被帮助人次未饱和 && 我今日帮助次数未耗尽。每轮最多 helpPerTick 条，条间限流。
  * 服务器判今日加油耗尽（enigma_beast132）即置当日 helpExhausted 标记：后续整段不再发，
  * 免得每拍重撞同一拒绝、游戏侧不停弹「今日加油次数已达上限」（1116 实录）。
+ * 目标级拒绝（实证 enigma_beast026）记进 rejectedHelp：重读 1585 不收敛——那个目标会一直留在列表里、
+ *   看起来始终可帮，于是每拍重撞同一条拒绝（实录 20261226-20270101：单目标 84 发 74 拒，5 分钟一拍整日不停）。
  * @param {object[]} visit 1585 的 visit
  * @param {string} myUid 我的 StrUid
  * @returns {Promise<number>} 发出的帮助条数
@@ -890,6 +900,8 @@ async function helpBreeding(visit, myUid) {
     if (!uid || uid === myUid) continue;
     if (v.other && String(v.other.uid || '') === myUid) continue; // 寄养的是我自己的兽，不帮
     var help = Array.isArray(v.helpUid) ? v.helpUid : [];
+    // 该目标上次被拒时的加油人次与现在相同 → 局面没变，重发只会撞同一条拒绝
+    if (rejectedHelp.has(uid) && rejectedHelp.get(uid) === help.length) continue;
     var already = false;
     for (var k = 0; k < help.length; k++)
       if (String(help[k]) === myUid) {
@@ -911,6 +923,10 @@ async function helpBreeding(visit, myUid) {
         ledger.helpExhausted = todayStr();
         persistLedger();
         log.info('daily help exhausted today, help paused until tomorrow.');
+      } else {
+        // 目标级拒绝：记下当时的加油人次作为签名，人次不变就不再重撞（人次一变自动解封）。
+        // 门禁类 CODE_NOT_SENT 不进这里——它连发都没发出去，不代表服务器对这个目标说过不。
+        rejectedHelp.set(uid, help.length);
       }
       break;
     }
