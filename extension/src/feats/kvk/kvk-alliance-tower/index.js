@@ -190,7 +190,7 @@ function buildFields() {
       min: 1,
       max: 20,
       step: 1,
-      title: '本功能在电站同时占用的队列总数上限（在途 + 已入驻），1–20。',
+      title: '本功能同时占用的行军队列总数上限（在途 + 已入驻 + 返程到家前），1–20。',
       showIf: function (c) {
         return !!c && c.mode === 'single';
       },
@@ -206,7 +206,6 @@ function buildFields() {
       label: '战斗预设',
       type: 'multiopts',
       options: battlePresetOptions(),
-      chips: true,
       showIf: function (c) {
         return !!c && c.mode === 'preset';
       },
@@ -216,7 +215,7 @@ function buildFields() {
       label: '候选站优先级',
       type: 'select',
       options: [
-        { value: 0, label: '剩余时间优先' },
+        { value: 0, label: '剩余时间最多优先' },
         { value: 1, label: '距离最近优先' },
       ],
     },
@@ -230,6 +229,7 @@ reactor.register({
   symbols: [],
   kinds: ['kvk'],
   places: ['base', 'world'],
+  offInCombat: true,
   available: function () {
     return kvk.isKVK() ? true : { ok: false, reason: 'KVK 赛季未开启' };
   },

@@ -23,9 +23,11 @@
  *   在飞时自动合并；pending 为只读属性，供 run() 判断「本轮在飞期间是否有新触发」；
  *   wakeAt/inFlight 为只读诊断面（下次唤醒的 Date.now() 时刻 / 是否轮在飞），供探针读排程活性。
  *
- * 可观测性：每轮真正排下次（delay>0）时，驱动器统一打印一行 `next check at [yyyy-MM-dd HH:mm:ss] (after N sec)`（
- *   调用方可传 label 标注来源），让「长静默期」自证仍在排程而非假死；短睡（<5min）走 debug、长睡走 info，
- *   避免 2s/4s 拍刷屏。delay<=0 立即补扫不打印。
+ * 可观测性：驱动器统一打印一行 `next check at [yyyy-MM-dd HH:mm:ss] (after N sec)`（调用方可传 label 标注来源），
+ *   让「长静默期」自证仍在排程而非假死。**只在档位变化时打，外加稳态每小时一条心跳**：逐拍打会为同一档位
+ *   生成秒秒不同的唯一文案（墙钟尾巴），既刷屏又让 log-collect 的连续折叠彻底失效；而唤醒时刻本可由该行
+ *   自带的 ts + delay 还原，档位不变即无新信息。跃迁（段切换/配额耗尽转长睡/退避改档）不受心跳节流，必打。
+ *   短睡（<5min）走 debug、长睡走 info；delay<=0 立即补扫不打印。
  */
 import { createLog } from './log.js';
 
@@ -40,6 +42,15 @@ var SWEEP_MS = 60 * 1000;
 
 /** @type {number} 排程唤醒宽限（毫秒）：超过 wakeAt 这么久仍未醒（且不在飞）判为丢 timer，自愈补扫 */
 var WAKE_GRACE_MS = 2 * 60 * 1000;
+
+/** @type {number} 稳态回声心跳（毫秒）：档位不变时最长这么久一条，只在证明「仍活着且在排程」，不携带新信息 */
+var ECHO_HEARTBEAT_MS = 60 * 60 * 1000;
+
+/** @type {number} 档位跃迁判据（相对容差）：delay 相对上一条变化超过此比例即视为新档，立即打一条 */
+var ECHO_DELAY_TOL = 0.25;
+
+/** @type {number} 档位跃迁判据（绝对地板，毫秒）：小延时下 25% 过小，抬到 1 分钟防逐拍抖动误判 */
+var ECHO_DELAY_FLOOR_MS = 60 * 1000;
 
 /** @type {number} 单轮在飞告警阈（毫秒）：超只 warn 不干预（单飞闸门神圣；net 层自带 15s 发送超时，正常轮不会命中） */
 var STUCK_WARN_MS = 3 * 60 * 1000;
@@ -115,6 +126,10 @@ export function createCycle(o) {
   let execSince = 0;
   /** @type {boolean} 卡飞告警去重（每轮只告一次，轮结束后复位） */
   let stuckWarned = false;
+  /** @type {number} 上一条已打排程回声的 delay（<0=本次生命周期还没打过） */
+  let echoDelay = -1;
+  /** @type {number} 上一条排程回声的时刻（Date.now() 基准） */
+  let echoAt = 0;
 
   function clearTimer() {
     if (timer) {
@@ -147,6 +162,27 @@ export function createCycle(o) {
     exec();
   }
 
+  /**
+   * 排程回声：档位变化必打 + 稳态每小时心跳，不逐拍打。
+   * 逐拍打会给同一档位生成秒秒不同的唯一文案，既刷屏又让 log-collect 的连续折叠完全失效；
+   * 唤醒时刻可由该行自带 ts + delay 还原，档位不变即无新信息。
+   * @param {number} delay 本轮重排的睡眠毫秒（调用方保证 >0）
+   * @returns {void}
+   */
+  function echoSchedule(delay) {
+    var now = Date.now();
+    var jumped =
+      echoDelay < 0 ||
+      Math.abs(delay - echoDelay) > Math.max(ECHO_DELAY_FLOOR_MS, echoDelay * ECHO_DELAY_TOL);
+    if (!jumped && now - echoAt < ECHO_HEARTBEAT_MS) return;
+    echoDelay = delay;
+    echoAt = now;
+    // 短睡（每拍级）降为 debug，避免刷屏；长睡保留 info 证明静默期仍在排程
+    var line = label + 'next check at [%s] (after %d sec).';
+    if (delay >= QUIET_LOG_MS) log.info(line, fmtAt(delay), Math.round(delay / 1000));
+    else log.debug(line, fmtAt(delay), Math.round(delay / 1000));
+  }
+
   /** 单轮外壳：置在飞 → 跑 run → 按返回的 delay 重排。任何抛错都落到 fallback，绝不因一次异常停摆。 */
   async function exec() {
     running = true;
@@ -170,10 +206,7 @@ export function createCycle(o) {
       return;
     }
     if (delay > MAX_ARM_MS) delay = MAX_ARM_MS;
-    // 短睡（每拍级）降为 debug，避免刷屏；长睡保留 info 证明静默期仍在排程
-    var line = label + 'next check at [%s] (after %d sec).';
-    if (delay >= QUIET_LOG_MS) log.info(line, fmtAt(delay), Math.round(delay / 1000));
-    else log.debug(line, fmtAt(delay), Math.round(delay / 1000));
+    echoSchedule(delay);
     arm(delay);
   }
 

@@ -7,6 +7,7 @@
  *
  * 三腿互不共享开关（用户口径：一个总闸，三腿各自受自己的日额度约束）：
  *   · 采集腿 2114：本服空闲点，派兵占行军队列，`todayCanGatherTime` 16h 按 2h 安全期切 8 轮（march-loop）；
+ *     面板可关掉召回改**长采**（一趟采到自然结束，过成熟线后的产出裸奔，见 march-loop.js 文件头）；
  *     游戏侧发前提另有派系闸（`CQ26WLWorldGatherPop` 要求 `techData.getFaction()!==NONE`），本 feat 对齐之（仅闸采集腿）；
  *   · 盗采腿 2115：外服已过安全期的点，即时结算，`remainStealNum` ≤3/日；
  *   · 协助腿 2116：本服他人正在采的点，即时结算，`remainHelpNum` ≤3/日。
@@ -110,6 +111,7 @@ import {
   onMarch as feedMarch,
   reset as resetMarch,
   setMatureSec,
+  setRecallEnabled,
   snapshot as marchSnapshot,
 } from './march-loop.js';
 
@@ -466,13 +468,14 @@ function ownGatherZones(board) {
  * @param {object} ctx 谓词上下文
  * @param {Function} fn legs.js 谓词
  * @param {Array<{why:string}>} blocked 归因收集（debug 用）
+ * @param {number} [notBefore] 只认扫描时刻不早于该毫秒的 entry（跨日界快照作废，见 helpTick）
  * @returns {object[]} 过闸的点（survey.js 产出的标量小对象，本层只附一个日志用的 `zoneTag`）
  */
-function pointsFromMemo(zones, nowMs, ctx, fn, blocked) {
+function pointsFromMemo(zones, nowMs, ctx, fn, blocked, notBefore) {
   var out = [];
   for (var i = 0; i < zones.length; i++) {
     var key = zoneKey(zones[i]);
-    var e = memoGet(key, nowMs);
+    var e = memoGet(key, nowMs, notBefore);
     if (!e) continue;
     for (var j = 0; j < e.points.length; j++) {
       var p = e.points[j];
@@ -512,6 +515,21 @@ function actionable(p, nowMs) {
   var key = pointKey(p);
   if ((Number(rejectCount[key]) || 0) >= MAX_REJECT) return false;
   return !(Number(coolUntil[key]) > nowMs);
+}
+
+/**
+ * 写成功后把本人写回该点的 uid 名单：服务器同秒已成事实，本地 memo 不回写就会在同一份快照上
+ *   再选一次同一个点（20261231 502,588 / 20270101 508,634 的 tips_021 都是这一发）。
+ * @param {object} p 目标点（memo 里的同一对象，就地改）
+ * @param {string} listKey `protectUidList`（2116）/ `stealUidList`（2115）
+ * @param {string} me 本人 StrUid
+ */
+function markPointTouched(p, listKey, me) {
+  if (!p || !me) return;
+  var list = p[listKey];
+  if (!Array.isArray(list)) list = p[listKey] = [];
+  for (var i = 0; i < list.length; i++) if (String(list[i]) === me) return;
+  list.push(me);
 }
 
 /**
@@ -593,6 +611,7 @@ async function gatherTick() {
   var g = commonGate();
   if (!g) return D.gatherIdleMs;
   setMatureSec(g.matureSec);
+  setRecallEnabled(MCFG.gatherSafeRecall !== false);
   // 状态机在途时先推进（召回时刻与出网必须同帧），此刻额度还够不够新一轮与本拍无关
   if (marchBusy()) {
     resetStaleClaim();
@@ -723,6 +742,7 @@ async function gatherTick() {
  * 本轮窗长（秒）：标准值是一个完整安全期（`conf(52000367)`），当日额度只剩零头时压成剩余额度（尾轮）。
  * 尾轮的安全性方向与整轮一致：召回时刻 = arrive + 窗长 - 余量，窗长取剩余额度 ⇒ 必定早于成熟线，
  *   不会把产出送给偷的人；只是在采不足一个安全期，拿到的比整轮少。
+ * 长采（`gatherSafeRecall=false`）只取消召回，不改变这条派兵门槛：零头不足 `TAIL_MIN_SEC` 仍不值得占一趟行军队列。
  * @param {object} g commonGate 产出
  * @returns {number} 0 = 零头低于 `TAIL_MIN_SEC`，不值得为它占一趟行军队列
  */
@@ -1059,7 +1079,9 @@ async function stealTick() {
     if (!target) continue;
     var ret = await doSteal(net, target);
     if (!aliveFn()) return D.chainMs;
-    settleWrite(target, ret, 'steal ' + CMD_STEAL, true);
+    if (settleWrite(target, ret, 'steal ' + CMD_STEAL, true)) {
+      markPointTouched(target, 'stealUidList', g.me);
+    }
     markZoneHit(c.key);
     // 命中即停：本拍不再扫下一个区（额度只有 3 次/日，多扫的每发都是纯成本）
     return ret.ok ? D.chainMs : D.activeMs;
@@ -1120,19 +1142,25 @@ async function helpTick() {
   };
   var blocked = [];
   lastCandidate.help = false;
-  var pool = pointsFromMemo(zones, g.nowMs, ctx, canHelp, blocked);
+  // 协助腿不吃跨日界快照：0 点全员额度重置，日切前扫到的空位几秒内就被抢满（20270101 00:00 连拒 9 发 tips_021）
+  var notBefore = gameData.serverDayStartMs();
+  var pool = pointsFromMemo(zones, g.nowMs, ctx, canHelp, blocked, notBefore);
   var target = bestActionable(pool, g, 'help');
   if (!target) {
     // 缓存里没有可协点：本腿自己扫区（与采集腿共用 memo，多数情况下这一发已被另一腿买过）
     var scanned = 0;
     for (var i = 0; i < zones.length && scanned < MAX_ZONES_PER_TICK; i++) {
       var key = zoneKey(zones[i]);
-      if (memoGet(key, g.nowMs)) continue;
-      var res = await scanZone(net, zones[i], { speedOf: speedOf, nowMs: g.nowMs });
+      if (memoGet(key, g.nowMs, notBefore)) continue;
+      var res = await scanZone(net, zones[i], {
+        speedOf: speedOf,
+        nowMs: g.nowMs,
+        notBefore: notBefore,
+      });
       if (!aliveFn()) return D.instantIdleMs;
       if (!res.joined) scanned++;
       if (!res.ok) continue;
-      pool = pointsFromMemo([zones[i]], g.nowMs, ctx, canHelp, blocked);
+      pool = pointsFromMemo([zones[i]], g.nowMs, ctx, canHelp, blocked, notBefore);
       target = bestActionable(pool, g, 'help');
       if (target) break;
     }
@@ -1143,7 +1171,9 @@ async function helpTick() {
   }
   var ret = await doHelp(net, target);
   if (!aliveFn()) return D.chainMs;
-  settleWrite(target, ret, 'help ' + CMD_HELP, true);
+  if (settleWrite(target, ret, 'help ' + CMD_HELP, true)) {
+    markPointTouched(target, 'protectUidList', g.me);
+  }
   return ret.ok ? D.chainMs : D.activeMs;
 }
 
@@ -1193,6 +1223,19 @@ function onLandList() {
 }
 
 /**
+ * 归属判据入参（march-loop 不摸 ACL，身份由这里现读注入；同 `marchArgs` 的 `probe` 口径）。
+ * @returns {{me:string, homeX:number|null, homeY:number|null}}
+ */
+function selfForMarch() {
+  var home = gameData.myWorldPos();
+  return {
+    me: gameData.strUid() || '',
+    homeX: home ? home.x : null,
+    homeY: home ? home.y : null,
+  };
+}
+
+/**
  * 10007：视口绑定的行军推送 —— 只用来补 marchId / 校准 arrive / 兜住回城边沿。
  * 池化对象纪律：同帧 `march.decode` 拆成归一 March 再交 march-loop，不留报文引用。
  * 必须先 decode：10007 的 raw 自带 `.target{tx,ty}`，而 march-loop 只认已归一化的 March（`type/state/target.x`）。
@@ -1202,10 +1245,11 @@ function onMarchPush(ev) {
   var b = bodyOf(ev);
   if (!b) return;
   var list = Array.isArray(b) ? b : [b];
+  var self = selfForMarch();
   var done = false;
   for (var i = 0; i < list.length; i++) {
     var m = march.decode(list[i]);
-    if (m && feedMarch(m)) done = true;
+    if (m && feedMarch(m, self)) done = true;
   }
   if (done && aliveFn()) gatherCycle.kick();
 }
@@ -1217,7 +1261,7 @@ function onMarchPush(ev) {
  */
 function onHomeReturnMarch(m) {
   if (!aliveFn()) return;
-  if (feedMarch(m)) gatherCycle.kick();
+  if (feedMarch(m, selfForMarch())) gatherCycle.kick();
 }
 
 /**
@@ -1293,13 +1337,14 @@ const MINE_OPTIONS = MINE_POOL.map(function (it) {
 });
 
 /**
- * 面板 defaults（三腿各一组矿种/门槛，一个总开关；无子开关）。
+ * 面板 defaults（三腿各一组矿种/门槛，一个总开关；`gatherSafeRecall` 是采集腿的采法而不是独立开关）。
  *   stealItems/helpItems 空对象 = 全矿种默认勾选 + 无门槛（itemlist「未登记 = on/min 0」语义）。
  * @returns {object}
  */
 function buildDefaults() {
   return {
     enabled: false,
+    gatherSafeRecall: true,
     gatherItemWhitelist: [ITEM_THOR_MINE, ITEM_MINE],
     stealItems: {},
     helpItems: {},
@@ -1334,7 +1379,7 @@ function mineListSummary(state) {
 }
 
 /**
- * 面板 fields：4 行只读状态置顶（纯读 22072 快照与行军快照，零额外请求）+ 说明横幅 + 5 个可调项。
+ * 面板 fields：4 行只读状态置顶（纯读 22072 快照与行军快照，零额外请求）+ 说明横幅 + 采集采法/矿种清单。
  *   状态置顶是 CQ26 家族统一口径（当前状态放卡片最前边）。
  * @returns {object[]}
  */
@@ -1381,15 +1426,9 @@ function buildFields() {
       get: function () {
         var s = marchSnapshot();
         if (s.phase === 'IDLE') return '空闲';
-        return (
-          s.phase +
-          ' (' +
-          s.x +
-          ',' +
-          s.y +
-          ')' +
-          (s.recallAtSec ? ' 撤回 ' + fmtClock(s.recallAtSec) : '')
-        );
+        var where = s.phase + ' (' + s.x + ',' + s.y + ')';
+        if (s.phase === 'GATHERING' && s.recallEnabled === false) return where + ' 长采（不撤回）';
+        return where + (s.recallAtSec ? ' 撤回 ' + fmtClock(s.recallAtSec) : '');
       },
     },
     {
@@ -1399,19 +1438,32 @@ function buildFields() {
       type: 'note',
       text:
         '一条总闸管采集 / 盗采 / 协助（开关在卡片头部）；' +
-        '三者无子开关，各自受自己的每日额度、矿种清单与赛季阶段约束。',
+        '三者各自受自己的每日额度、矿种清单与赛季阶段约束，采集的「安全期撤回」只是采法，不是独立开关。',
+    },
+    {
+      key: 'gatherSafeRecall',
+      type: 'checkbox',
+      label: '安全期到点撤回（2h）',
+      section: '采集（派兵）',
+      secCollapsible: true,
+      secCollapsed: true,
+      // 标题随采法切换；`section` 只是分组稳定键，显示文本由 secTitle 现算（panel.js 就地回写）
+      secTitle: function (c) {
+        return c && c.gatherSafeRecall === false ? '采集（派兵）' : '采集（派兵，8 轮 × 安全期）';
+      },
+      secSummary: function (c) {
+        var mode = c && c.gatherSafeRecall === false ? '长采' : '8 轮';
+        var a = c && Array.isArray(c.gatherItemWhitelist) ? c.gatherItemWhitelist : [];
+        return mode + ' · ' + (a.length ? '矿种' + a.length : '不限矿种');
+      },
+      hint:
+        '开启：每满一个安全期（2h）就召回重派，产出即时结算，过 2h 也不会被偷。' +
+        '关闭：一趟采到底，省掉往返行军与重新选点，但过 2h 安全期后的产出可能被其他玩家盗采。',
     },
     {
       key: 'gatherItemWhitelist',
       type: 'multiopts',
       label: '采集矿种',
-      section: '采集（派兵，8 轮 × 安全期）',
-      secCollapsible: true,
-      secCollapsed: true,
-      secSummary: function (c) {
-        var a = c && Array.isArray(c.gatherItemWhitelist) ? c.gatherItemWhitelist : [];
-        return a.length ? '矿种' + a.length : '不限矿种';
-      },
       options: MINE_OPTIONS,
       hint: '勾选要派兵开采的矿种；全不勾 = 不限矿种。按「离主城最近」选点，好压进行军 ETA 以便一天塞满 8 轮',
     },
@@ -1493,6 +1545,8 @@ function normalizeCfg(c) {
   var o = c || {};
   return {
     enabled: !!o.enabled,
+    // 旧存档没有这个键 ⇒ true（保持「2h 撤回」的存量行为不变，故无需升 version 迁移）
+    gatherSafeRecall: o.gatherSafeRecall !== false,
     gatherItemWhitelist: idList(o.gatherItemWhitelist),
     stealItems: normalizeItemState(o.stealItems),
     helpItems: normalizeItemState(o.helpItems),

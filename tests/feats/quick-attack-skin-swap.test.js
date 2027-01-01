@@ -159,27 +159,26 @@ function clock(vals) {
 }
 
 // ── normalizeSkinSwapCfg：面板键 ⇄ 归一区段双形态 ──────────────────────
-test('normalizeSkinSwapCfg：面板四键归一，且绝不把面板「enabled」（快捷攻击总开关）当切皮子开关', () => {
+test('normalizeSkinSwapCfg：面板三键归一，切皮恒开（无子开关），也不把总开关当切皮开关', () => {
   assert.deepEqual(
     normalizeSkinSwapCfg({
-      enabled: true, // 总开关开着，但切皮子开关没开
-      skinSwapEnabled: false,
+      enabled: false, // 快捷攻击总开关关着，与切皮子维度无关
+      skinSwapEnabled: false, // 老配置残留键：底层行为改造后一律忽略
       swapSkinMarch: MARCH_SKIN,
       swapSkinBattle: BATTLE_SKIN,
       swapIdleMode: IDLE_MODE.MARCH,
     }),
-    { enabled: false, marchSkin: MARCH_SKIN, battleSkin: BATTLE_SKIN, idleMode: IDLE_MODE.MARCH },
+    { enabled: true, marchSkin: MARCH_SKIN, battleSkin: BATTLE_SKIN, idleMode: IDLE_MODE.MARCH },
   );
-  // 缺省：关 + 两皮未选 + 待机=主战
+  // 缺省：恒开 + 两皮未选（选不出皮 → planSwaps 兜 skin-unset 短路）+ 待机=主战
   assert.deepEqual(normalizeSkinSwapCfg({}), {
-    enabled: false,
+    enabled: true,
     marchSkin: SKIN_UNSET,
     battleSkin: SKIN_UNSET,
     idleMode: IDLE_MODE.BATTLE,
   });
   // 幂等：已归一的区段原样读回（configure 热更走这条）
   const once = normalizeSkinSwapCfg({
-    skinSwapEnabled: true,
     swapSkinMarch: MARCH_SKIN,
     swapSkinBattle: BATTLE_SKIN,
     swapIdleMode: IDLE_MODE.MARCH,
@@ -191,7 +190,6 @@ test('normalizeSkinSwapCfg：面板四键归一，且绝不把面板「enabled�
 
 test('normalizeSkinSwapCfg：skinId 0（默认城皮）是合法值，不被当成「未选择」', () => {
   const c = normalizeSkinSwapCfg({
-    skinSwapEnabled: true,
     swapSkinMarch: 0,
     swapSkinBattle: BATTLE_SKIN,
   });
@@ -783,7 +781,7 @@ test('相位 D：待机=主战皮且已在主战皮 → 销账但零发包（deb
   disarm();
 });
 
-test('相位 D 驻留型：增援到达 state2 即销账归位（增援不返程，不等 state3）', async () => {
+test('相位 D 增援/驻军：到达驻守（state2/11）不动账，撤回返程 state3 才销账归位', async () => {
   resetThrottle();
   disarm();
   const gd = fakeGameData({ using: BATTLE_SKIN });
@@ -803,25 +801,30 @@ test('相位 D 驻留型：增援到达 state2 即销账归位（增援不返程
   });
 
   // 报文实证 dashcam 20261129T130200：城市增援(1205/6) 停在 2=ARRIVED 驻守，手动撤回 904 才出 3=RETURNING
-  trackMarch('701', MARCH_SKIN, true);
+  trackMarch('701', MARCH_SKIN);
   edgeCb(marchEdge('701', 2));
-  assert.equal(pendingCount(), 0, '驻留型到达即销账（不等返程）');
+  assert.equal(pendingCount(), 1, '到达驻守不许销账：归位要等撤回');
+  assert.equal(net.calls.length, 0, '到达态零发包');
+  edgeCb(marchEdge('701', 3));
+  assert.equal(pendingCount(), 0, '撤回返程即销账');
   assert.equal(net.calls.length, 1, '销账即按待机档归位');
   assert.equal(net.calls[0].body.skinId, MARCH_SKIN);
 
-  // 塔驻军(902/26)：到达后是 11=OCCUPY（同场实录），同样算「到达」
+  // 塔驻军(902/26)：到达后是 11=OCCUPY（同场实录），同样不按到达销账
   resetThrottle();
   gd.state.using = BATTLE_SKIN;
   net.calls.length = 0;
-  trackMarch('702', MARCH_SKIN, true);
+  trackMarch('702', MARCH_SKIN);
   edgeCb(marchEdge('702', 11));
+  assert.equal(pendingCount(), 1);
+  edgeCb(marchEdge('702', 3));
   assert.equal(pendingCount(), 0);
   assert.equal(net.calls.length, 1);
   assert.equal(net.calls[0].body.skinId, MARCH_SKIN);
   disarm();
 });
 
-test('相位 D 非驻留型：攻打在 state2（到达/开战）不得销账——归位必须等返程结算', async () => {
+test('相位 D 攻打：到达/开战 state2 不得销账——归位必须等返程结算', async () => {
   resetThrottle();
   disarm();
   const gd = fakeGameData({ using: BATTLE_SKIN });
@@ -836,7 +839,7 @@ test('相位 D 非驻留型：攻打在 state2（到达/开战）不得销账—
     march: { State: MARCH_STATE, onStateChange: (cb) => ((edgeCb = cb), () => (edgeCb = null)) },
   });
 
-  trackMarch('703', MARCH_SKIN, false);
+  trackMarch('703', MARCH_SKIN);
   edgeCb(marchEdge('703', 2));
   assert.equal(pendingCount(), 1, '攻打到达态不动账');
   assert.equal(net.calls.length, 0);
@@ -861,8 +864,8 @@ test('相位 D 采集：进 state5=GATHERING 即销账归位，不等返程（�
     march: { State: MARCH_STATE, onStateChange: (cb) => ((edgeCb = cb), () => (edgeCb = null)) },
   });
 
-  // 非 stay 条目也要收：GATHERING 是采集行军到达后的驻留态（10019 实证 state 1→5，不返程）
-  trackMarch('704', MARCH_SKIN, false);
+  // GATHERING 是采集行军到达后的驻采态（10019 实证 state 1→5，不返程），按到达收尾不走 3/4
+  trackMarch('704', MARCH_SKIN);
   edgeCb(marchEdge('704', 1));
   assert.equal(pendingCount(), 1, '去程 MARCHING 不得销账');
   edgeCb(marchEdge('704', 5));
@@ -1075,4 +1078,63 @@ test('arm 契约：march 底座缺 onStateChange 或缺 State → 明确放弃�
   arm({ ...base, march: { State: MARCH_STATE, onHomeReturn: (cb) => ((edgeCb = cb), () => {}) } });
   assert.equal(edgeCb, null, 'onHomeReturn 不再是被依赖的入口');
   disarm();
+});
+
+// ── 调用侧契约：所有出征都必须过切皮模块 ────────────────────────────────
+// 用户定档的底层逻辑：快捷攻击的每一条出征（902 攻打 / 1205 增援 / 2125 直发 / 三连陪次波）都产生行军，
+// 都必须走切皮模块。历史缺口两处，都是「按兵种/波次把整块链跳过」：
+//   ① 直发 2125 曾认为「不产生行军」而不入账 → 服务端实为自建 327 行军，返程后待机皮永不归位；
+//   ② 三连的 minimal 陪次波「照发不切、不入账」→ 波1 返程就把待机皮换回，后续波还在途。
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const QA_SRC = readFileSync(
+  path.join(
+    path.dirname(fileURLToPath(import.meta.url)),
+    '../../extension/src/feats/battle/quick-attack/index.js',
+  ),
+  'utf8',
+);
+
+/** 取源码片段（起止串必须都在，避免切片静默为空） */
+function qaSlice(from, to) {
+  const at = QA_SRC.indexOf(from);
+  assert.ok(at >= 0, from + ' not found');
+  const end = QA_SRC.indexOf(to, at + from.length);
+  assert.ok(end > at, to + ' not found after ' + from);
+  return QA_SRC.slice(at, end);
+}
+
+test('调用侧：切皮只跟满编波走——波2/波3 的 minimal 陪次波既不预切也不入账', () => {
+  const flow = qaSlice('async function attackFlow(', '\n}\n\n/**');
+  // 用户定档：三连的陪次波不用切城皮（照发不切、不入在途账本），不得把 minimal 波拉进切皮链
+  assert.match(flow, /var full = step\.kind === 'preset';/);
+  assert.match(flow, /if \(full\) \{\s*swap = await preMarchSwap\(/);
+  const post = qaSlice(
+    '// ── 相位 C 在途回切',
+    "} else {\n      log.info(\n        'march rejected",
+  );
+  // 相位 C 与 A 相同口径受 full 收窄：陪次波连账本都不进
+  assert.match(post, /if \(full\) \{\s*var dret = parseData\(ret\.data\);/);
+  assert.match(post, /await afterMarchSwap\(/);
+});
+
+test('调用侧：发包点全覆盖——每处出征都有对应的切皮调用', () => {
+  // 只允许两种发包：attackFlow 的 902/1205（回包后紧跟相位 C）与直发 2125（发出后紧跟 switchToBattleSkin）
+  const marchSends = QA_SRC.match(/\? march\.defend : march\.attack\)/g) || [];
+  assert.equal(
+    marchSends.length,
+    2,
+    '902/1205 发包点应为两处（首发 + 限流重发），实际 ' + marchSends.length,
+  );
+  assert.match(QA_SRC, /net\.sendGuarded\(\s*CMD_CQ26_BEAST_ACTIVATE/);
+  // 零部队 pickUp 不属于本 feat：出现即说明又开了一条不走切皮的发包路
+  assert.equal(/march\.pickUp\(/.test(QA_SRC), false);
+  assert.match(QA_SRC, /var c = await afterMarchSwap\(/);
+  assert.match(QA_SRC, /await switchToBattleSkin\('direct', marchId\)/);
+  // 直发流程里既不得回到待机档收尾（开打落点是战斗皮），也不得跳过认领
+  const direct = qaSlice('async function cq26BeastAttack(', '\n}\n\n/**');
+  assert.match(direct, /var marchId = await beastMarchId\(sendTs\);/);
+  assert.equal(/restoreIdleSkin\(/.test(direct), false);
 });

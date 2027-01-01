@@ -1,0 +1,736 @@
+/**
+ * 英雄大满贯礼包（活动设置 → 基础设置，默认关闭，reactor 说明书形态）。
+ *
+ * 玩法：「超值活动 → 英雄大满贯」面板里的「英雄大满贯礼包」弹窗（标题键 act_gift_title_ActAureole1）
+ *   首档是钻石限购项 —— 100 钻石 → 礼包×1，今日剩余兑换次数 1；其余 ¥6/¥30 档是真实货币兑换，本 feat 不碰。
+ *   本 feat 只做 100 钻石这一档：活动在期时每日兑换一次，0:00 服务器日界刷新后立即购买；
+ *   活动不在期/结束后面板整行置灰且不展示状态文字，运行期零发包。
+ *
+ * 协议与数据来源（公开 H5 客户端源码，尚无该活动 dashcam 报文实证，见 docs/feat-英雄大满贯礼包.md）：
+ *   - 入口：ActAureole1.openGiftPop → ActivityBuyGiftPop(para6 兑换礼包, bg, 标题键, …, activityId, para4)；
+ *     para4 为该活动的钻石购买项列表（ActivityBuyGiftDiamondItem 逐项渲染）。
+ *   - 条目格式：逗号分隔，每条按 `|` 拆为 [rewardId, limitType, 未知, 钻石价格, 展示百分比, 标题语言键]；
+ *     limitType=1 为每日限购（文案键 act_buy_gift_remain_01「今日剩余兑换次数：{0}」，截图同款）。
+ *   - 剩余次数：extra.diamondBuyCount || extra.diamondBuyCountMap[index] || 0（游戏 refreshUI 同口径）。
+ *   - 购买协议：9849 ACTIVITY_GOLD_BUY_ITEM（PBV2），body {activityId, index}；
+ *     成功应答 pbAckV2.header.s=0，data.reward 为奖励；游戏侧成功后弹 CommonRewardPanel。
+ *   - 钻石校验：游戏侧 costNum > UserData.Resource.Gold 即提示钻石不足；本 feat 用 gameData.diamondTotal() 预检。
+ *
+ * 调度（createCycle + activity-hub）：
+ *   - hub attach（5min 兜底扫描档）+ watch(showUiType==='ActAureole1')：活动出现/extra 变化（含 0 点配额重置推送）即 kick；
+ *   - 每轮：日戳未过 → 睡到下一日界 + 60s 缓冲；100 钻石日限条目未命中 / 剩余次数未下发 → 15min 巡检；
+ *     剩余次数=0 → 记「今日已兑」并睡到下一日界；剩余次数>0 且钻石余额足够 → 发 9849；
+ *   - 成功 → 落盘日戳（resetTs=下一日界, claimed=true），业务日志记一笔，睡到下一日界；
+ *   - 未发出（CODE_NOT_SENT）→ 20s 短重试，不落日戳；业务拒绝 → 5min 后重试一次，连续 2 次才落日戳压制到次日；
+ *   - 本地日戳 storage.data（UID 隔离）刷新/重开后同日不重复发包；时区/日界以 gameData.nextDailyResetTs 为准。
+ *
+ * 状态口径（面板 inlineStatus）：活动未开启/不在期 → ''（配合 available 整行置灰）；在期且今日未兑 → '可兑'；
+ *   已兑（本地日戳 / 剩余次数=0）→ '已兑'；快照未就绪或配额未知 → ''。
+ * 每日只兑一次：截图实证该档每日剩余 1 次；若活动配置给出的日配额 >1，仍只兑一次（避免超支），
+ *   剩余额度留在游戏内手动处理。
+ */
+import { CODE_NOT_SENT, parseData, rejectText } from '../../../core/util.js';
+import { createLog } from '../../../core/log.js';
+import { createBehaviorLog } from '../../../core/behavior-log.js';
+import { gameData } from '../../../core/game-api.js';
+import { reactor } from '../../../core/reactor.js';
+import { createCycle } from '../../../core/cycle.js';
+import { activityHub } from '../../../core/activity-hub.js';
+import { storage } from '../../../core/storage.js';
+import { bus, EVT } from '../../../core/bus.js';
+
+import { CMD_ACTIVITY_GOLD_BUY_ITEM, GIFT_DIAMOND_PRICE, SHOW_UI_TYPE } from './constants.js';
+import { activityWindowOpen, pickDailyGiftEntry, readRemaining } from './model.js';
+import {
+  DAY_SETTLE_SEC,
+  authoritySinceMs,
+  dayStartOf as dayStartOfReset,
+  inSettleWindow,
+  msUntilSettled,
+} from '../../../core/day-window.js';
+
+/** @type {ReturnType<createLog>} 模块日志器（tag=AUREOLE-GIFT） */
+const log = createLog('AUREOLE-GIFT');
+
+/** @type {ReturnType<createBehaviorLog>} 行为日志器 */
+const behavior = createBehaviorLog('aureoleGift');
+
+/** @type {number} 数据未就绪/活动不在期时的巡检间隔（毫秒） */
+const IDLE_TICK_MS = 1000 * 60 * 15;
+
+/** @type {number} 日界结算窗（毫秒）：日界后这么久内到手的次数不作数（口径见 core/day-window.js） */
+const RESET_SETTLE_MS = DAY_SETTLE_SEC * 1000;
+
+/** @type {number} 结算窗外的额外抖动（毫秒），错开各 feat 同时唤醒 */
+const SETTLE_JITTER_MS = 1000 * 5;
+
+/** @type {number} 证据陈旧时的探证间隔（毫秒）：拉一次 3103 后再判 */
+const SETTLE_RETRY_MS = 1000 * 30;
+
+/** @type {number} 证据陈旧时的探证次数上限，超过则按「不锁天」降级处理 */
+const SETTLE_RETRY_MAX = 8;
+
+/** @type {number} 瞬态未发出（CODE_NOT_SENT：同 cmd 在途/超时）的短重试间隔（毫秒） */
+const TRANSIENT_RETRY_MS = 1000 * 20;
+
+/** @type {number} 业务拒绝后的重试间隔（毫秒），给瞬态拒绝一次机会 */
+const REJECT_RETRY_MS = 1000 * 60 * 5;
+
+/** @type {number} 同一日连续业务拒绝达到该次数才落日戳（防瞬态拒绝白丢一天，也不会每日反复弹提示） */
+const REJECT_LATCH_COUNT = 2;
+
+/** @type {number} 被拒日戳后的当日复核上限：超过则彻底放弃当天，不再自行尝试 */
+const REJECT_LATCH_MAX = 4;
+
+/** @type {number} 被拒日戳后的复核间隔（毫秒）：只在拿到当日权威次数>0 时才再试一次 */
+const QUOTA_REEVAL_MS = 1000 * 60 * 30;
+
+/** @type {number} hub 兜底全量扫描档位（毫秒）：推送为主，扫描为兜底对账 */
+const SCAN_TICK_MS = 1000 * 60 * 5;
+
+/** @type {string} 「今日已解决」日戳落盘键（storage.data blob，UID 命名空间隔离） */
+const STAMP_KEY = 'aureoleGift.resolved';
+
+/** @type {object|null} 网络底座（promise 封装 pocketcc.net） */
+var net;
+
+/** @type {object|null} reactor 上下文；alive() 反映运行态 */
+var ctxRef = null;
+
+/** @type {function():void|null} hub 引用计数 detach（pause 释放） */
+var detachHub = null;
+
+/** @type {function():void|null} hub 活动变化退订（pause 释放） */
+var unwatchHub = null;
+
+/** @type {boolean} install 幂等守卫 */
+var installed = false;
+
+/** @type {number} 今日已解决（兑成/被拒/配额耗尽）对应的下一日界绝对秒；ServerTime 未到即抑制重复发包 */
+var resolvedResetTs = 0;
+
+/** @type {boolean} 今日是否真正兑成（会话兑成或落盘日戳恢复） */
+var claimedToday = false;
+
+/** @type {number} 连续业务拒绝次数（成功/跨日清零；仅供观测与 latch 判定） */
+var rejectStreak = 0;
+
+/** @type {number} 业务拒绝后的最早重试服务器秒（0=无等待） */
+var rejectRetryAt = 0;
+
+/** @type {number} 日界后「次数证据陈旧」的连续探证次数（跨日/拿到权威证据清零） */
+var staleTries = 0;
+
+/** @type {Promise<void>|null} run() 发起的日戳回读（cycle 每拍先 await，防首拍抢跑发包） */
+var stampLoad = null;
+
+/**
+ * 功能是否仍在运行（cycle 与在飞流程的存活判定）
+ * @returns {boolean}
+ */
+function aliveFn() {
+  return ctxRef ? ctxRef.alive() : false;
+}
+
+/**
+ * 取当前服务器秒（不可用返回 0）
+ * @returns {number}
+ */
+function serverNow() {
+  try {
+    return Number(gameData.serverTime()) || 0;
+  } catch (e) {
+    return 0;
+  }
+}
+
+/**
+ * 下一服务器 0 点日界绝对秒（不可用返回 0）
+ * @param {number} nowSec 当前服务器秒
+ * @returns {number}
+ */
+function nextResetOf(nowSec) {
+  try {
+    return Number(gameData.nextDailyResetTs(nowSec)) || 0;
+  } catch (e) {
+    return 0;
+  }
+}
+
+/**
+ * 当前所在游戏日的日界秒（服务器秒；不可用返回 0）。
+ * @param {number} nowSec 当前服务器秒
+ * @returns {number}
+ */
+function dayStartOf(nowSec) {
+  return dayStartOfReset(nextResetOf(nowSec));
+}
+
+/**
+ * 睡到下一个服务器 0 点日界 + 结算窗（数据落定后再动，见 core/day-window.js）。
+ * @param {number} nowSec 当前服务器秒
+ * @returns {number} 毫秒
+ */
+function sleepToReset(nowSec) {
+  var next = nextResetOf(nowSec);
+  if (!next) return IDLE_TICK_MS;
+  var left = (next - nowSec) * 1000 + RESET_SETTLE_MS + SETTLE_JITTER_MS;
+  return left > 0 ? left : IDLE_TICK_MS;
+}
+
+/**
+ * 配额证据是否为「当日权威」：该 extra 字段的取数时刻必须落在日界结算窗之后。
+ * 日界刚过时快照里的次数往往是昨天的（dashcam 实证：841 回 0、267ms 后 10912 回 1），
+ * 这种陈旧证据既不能判「已兑」，也不该拿来下单。
+ * @param {object} activity 活动快照
+ * @param {string} field 判据所用 extra 字段名（readRemaining 回填）
+ * @param {number} dayStart 本日日界（服务器秒）
+ * @param {number} nowSec 当前服务器秒
+ * @returns {boolean}
+ */
+function quotaEvidenceFresh(activity, field, dayStart, nowSec) {
+  var since = authoritySinceMs(dayStart, nowSec);
+  if (!isFinite(since)) return false;
+  var at = activityHub.extraFieldAt(activity.id, field);
+  return at > 0 && at >= since;
+}
+
+/**
+ * 主动拉一次权威快照（推拉结合的「拉」）：3103 单活动重查，失败不影响本轮结论。
+ * @param {object} activity 活动快照
+ */
+function pullActivity(activity) {
+  if (!activity) return;
+  try {
+    var p = activityHub.refresh(activity.id);
+    if (p && typeof p.catch === 'function') {
+      p.catch(function () {
+        /* 拉失败留给下一拍/兜底扫描 */
+      });
+    }
+  } catch (e) {
+    /* 拉取异常不阻断调度 */
+  }
+}
+
+/**
+ * 跨日清理：日戳过期即清掉已解决状态、拒绝计数与探证计数，进入新一日。
+ * @param {number} nowSec 当前服务器秒
+ */
+function clearExpiredDay(nowSec) {
+  if (resolvedResetTs && nowSec >= resolvedResetTs) {
+    resolvedResetTs = 0;
+    claimedToday = false;
+    rejectStreak = 0;
+    rejectRetryAt = 0;
+    staleTries = 0;
+    log.debug('new server day; resolved stamp expired.');
+  }
+}
+
+/**
+ * 回读落盘日戳（run() 发起；仅「同一天且未过期」才恢复，跨日自动作废；读失败按无日戳尽力而为）。
+ * dayStart 是日戳的归属日：0 点竞态误落的戳不会被恢复，否则一次误判会跨重启锁死一整天
+ * （2027-01-01 事故的第二天就是这样被二次锁死的）。旧格式（无 dayStart）一律丢弃。
+ * @returns {Promise<void>}
+ */
+function loadStamp() {
+  return Promise.resolve()
+    .then(function () {
+      return storage.data.get(STAMP_KEY);
+    })
+    .then(function (v) {
+      var ts = Number(v && v.resetTs) || 0;
+      var stampDay = Number(v && v.dayStart) || 0;
+      var now = serverNow();
+      var today = dayStartOf(now);
+      if (!(ts > 0 && now > 0 && now < ts)) return;
+      if (!stampDay) {
+        log.debug('stamp without dayStart discarded. resetTs=%d', ts);
+        return;
+      }
+      if (!today || stampDay !== today) {
+        log.debug(
+          'stamp from another day discarded. stampDay=%d;today=%d;claimed=%s',
+          stampDay,
+          today,
+          !!(v && v.claimed),
+        );
+        return;
+      }
+      resolvedResetTs = ts;
+      claimedToday = !!(v && v.claimed);
+      log.debug('restored resolved stamp. resetTs=%d;claimed=%s', ts, claimedToday);
+      bus.emit(EVT.UI_REFRESH);
+    })
+    .catch(function (err) {
+      log.warn('stamp load failed: %s', err && err.message);
+    });
+}
+
+/**
+ * 落盘「今日已解决」日戳（兑换成功 claimed=true；被拒/配额耗尽 claimed=false），刷新后同日零发包。
+ * dayStart 随戳落盘，跨日/换设备恢复时用来校验归属日。
+ * @param {number} nowSec 当前服务器秒
+ * @param {boolean} claimed 今日是否真正兑成
+ */
+function markResolved(nowSec, claimed) {
+  var next = nextResetOf(nowSec);
+  resolvedResetTs = next || nowSec + 86400;
+  claimedToday = !!claimed;
+  var stampDay = dayStartOf(nowSec);
+  try {
+    var op = storage.data.set(STAMP_KEY, {
+      resetTs: resolvedResetTs,
+      claimed: claimedToday,
+      dayStart: stampDay,
+    });
+    if (op && typeof op.catch === 'function') {
+      op.catch(function (err) {
+        log.warn('stamp persist failed: %s', err && err.message);
+      });
+    }
+  } catch (err) {
+    log.warn('stamp persist threw: %s', err && err.message);
+  }
+  bus.emit(EVT.UI_REFRESH);
+}
+
+/**
+ * 取当前在期的英雄大满贯活动（hub 841 快照 + 自身 begintime/endtime；时间不可用放行）。
+ * @param {number} nowSec 当前服务器秒
+ * @returns {object|null}
+ */
+function currentActivity(nowSec) {
+  var activity = activityHub.getByUiType(SHOW_UI_TYPE);
+  if (!activity) return null;
+  if (!activityWindowOpen(activity, nowSec)) return null;
+  return activity;
+}
+
+/**
+ * 活跃期控制器闸门（供面板置灰/状态判定）：controller 未就绪回 null（按可用放行，不误灰）。
+ * @returns {boolean|null}
+ */
+function controllerActivityOpen() {
+  try {
+    return gameData.activityIsOpen('showUiType', SHOW_UI_TYPE);
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
+ * 活动快照 → 命中的 100 钻石日限条目（无则 null）。
+ * @param {object|null} activity 活动快照
+ * @returns {object|null}
+ */
+function dailyEntryOf(activity) {
+  if (!activity) return null;
+  return pickDailyGiftEntry(activity.para4);
+}
+
+/**
+ * 当前可用钻石余额（优先钻石货币余额 `base`，缺失退回 total）；读不到返回 null（放行，由服务器裁决）。
+ * @returns {number|null}
+ */
+function diamondBalance() {
+  try {
+    var r = gameData.diamondTotal();
+    if (!r) return null;
+    if (typeof r.base === 'number' && Number.isFinite(r.base)) return r.base;
+    return typeof r.total === 'number' && Number.isFinite(r.total) ? r.total : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
+ * 应答奖励摘要：items 的 itemId×itemCount（最多 4 项），取不到回空串。
+ * @param {*} data 9849 应答 data（pbAckV2.data，可能含 reward）
+ * @returns {string}
+ */
+function rewardBrief(data) {
+  var d = parseData(data);
+  if (!d || typeof d !== 'object') return '';
+  var reward = d.reward && typeof d.reward === 'object' ? d.reward : d;
+  var items = Array.isArray(reward.items) ? reward.items : [];
+  var parts = [];
+  for (var i = 0; i < items.length && i < 4; i++) {
+    var it = items[i];
+    if (!it || typeof it !== 'object') continue;
+    var id = it.itemId != null ? it.itemId : it.id;
+    if (id == null) continue;
+    var cnt = Number(it.itemCount != null ? it.itemCount : it.count);
+    parts.push(String(id) + '×' + (cnt > 0 ? cnt : 1));
+  }
+  if (!parts.length && Array.isArray(reward.resource)) {
+    for (var j = 0; j < reward.resource.length && j < 4; j++) {
+      var r = reward.resource[j];
+      if (r && r.id != null) parts.push(String(r.id) + '×' + (Number(r.count) || 1));
+    }
+  }
+  return parts.join('、');
+}
+
+/**
+ * 面板只读状态（inlineStatus）：
+ *   活动未开启/不在期 → ''（配合 available 整行置灰）；已解决或配额=0 → '已兑'；可兑 → '可兑'；
+ *   快照未就绪/条目未命中/配额未知 → ''。
+ * @returns {string}
+ */
+export function statusText() {
+  try {
+    if (controllerActivityOpen() === false) return '';
+    var now = serverNow();
+    var activity = currentActivity(now);
+    if (!activity) return '';
+    if (resolvedResetTs && now && now < resolvedResetTs) return '已兑';
+    var entry = dailyEntryOf(activity);
+    if (!entry) return '';
+    var rem = readRemaining(activity, entry.index);
+    if (!rem.known) return '';
+    if (rem.count > 0) return '可兑';
+    // 次数=0 但字段是日界前的旧值时不显示「已兑」——那正是 0 点竞态最容易误报的时刻
+    if (!quotaEvidenceFresh(activity, rem.field, dayStartOf(now), now)) return '';
+    return '已兑';
+  } catch (e) {
+    return '';
+  }
+}
+
+/**
+ * 发 9849 购买 100 钻石礼包（PBV2，{activityId, index}），永不 reject；在途/异常回落 CODE_NOT_SENT 哨兵。
+ * @param {object} activity 活动快照
+ * @param {object} entry 日限条目（含 index）
+ * @returns {Promise<object>} Ret {ok, code, data, reason?}
+ */
+async function buyDailyGift(activity, entry) {
+  if (!net) return { ok: false, code: CODE_NOT_SENT, data: null };
+  return net.sendGuarded(
+    CMD_ACTIVITY_GOLD_BUY_ITEM,
+    { activityId: activity.id, index: entry.index },
+    {
+      protocol: 'sendPBV2',
+      onError: function (err) {
+        log.warn(
+          'cmd %d send threw. activityId=%s;index=%d;err=%s',
+          CMD_ACTIVITY_GOLD_BUY_ITEM,
+          activity && activity.id,
+          entry && entry.index,
+          err && err.message,
+        );
+      },
+    },
+  );
+}
+
+/**
+ * cycle 单轮：日戳/活动窗口/条目/配额 → 购一次 → 落日戳并按结果择时。
+ * @returns {Promise<number>} 下一次唤醒毫秒
+ */
+export async function cycleRun() {
+  if (stampLoad) await stampLoad;
+  if (!aliveFn()) return 0;
+  var now = serverNow();
+  if (!now) return IDLE_TICK_MS;
+  clearExpiredDay(now);
+
+  var activity = currentActivity(now);
+  if (!activity) {
+    log.debug('skip: aureole activity not open.');
+    return IDLE_TICK_MS;
+  }
+  var entry = dailyEntryOf(activity);
+  if (!entry) {
+    log.debug(
+      'skip: daily gift entry not found. activityId=%s;para4=%s',
+      activity.id,
+      activity.para4,
+    );
+    return IDLE_TICK_MS;
+  }
+  if (resolvedResetTs && now < resolvedResetTs) {
+    // 兑成的日戳睡到下一日界；只有「被拒/放弃」的日戳才低频复核——
+    // 否则一次 0 点瞬态拒绝会把当天白白锁死（审计：拒绝即锁整天不可撤销）。
+    if (claimedToday || rejectStreak >= REJECT_LATCH_MAX) return sleepToReset(now);
+    return QUOTA_REEVAL_MS;
+  }
+
+  // 日界结算窗：窗内快照里的次数很可能还是昨天的（dashcam 实证 841 回 0、267ms 后 10912 回 1），
+  // 一律不据此下结论，先拉一次权威重查，睡到窗末再判。
+  var dayStart = dayStartOf(now);
+  if (inSettleWindow(now, dayStart)) {
+    var settleLeft = msUntilSettled(now, dayStart);
+    log.debug(
+      'skip: day settle window, pull authoritative. activityId=%s;left=%dms',
+      activity.id,
+      Math.round(settleLeft),
+    );
+    pullActivity(activity);
+    return settleLeft + SETTLE_JITTER_MS;
+  }
+
+  var rem = readRemaining(activity, entry.index);
+  if (!rem.known) {
+    log.debug('skip: quota not synced yet. activityId=%s;index=%d', activity.id, entry.index);
+    return IDLE_TICK_MS;
+  }
+  if (!quotaEvidenceFresh(activity, rem.field, dayStart, now)) {
+    // 证据是日界前的旧字段（值可能是昨天的 0 或昨日余量）：窗内继续探证，绝不据此锁天。
+    staleTries++;
+    log.debug(
+      'skip: quota evidence stale. activityId=%s;field=%s;count=%d;try=%d',
+      activity.id,
+      rem.field,
+      rem.count,
+      staleTries,
+    );
+    pullActivity(activity);
+    if (staleTries <= SETTLE_RETRY_MAX) return SETTLE_RETRY_MS;
+    if (rem.count <= 0) {
+      // 迟迟拿不到当日权威次数：不锁天，转低频巡检等推送/兜底扫描。
+      log.warn(
+        'quota evidence still stale after %d tries; keep polling, do not latch. activityId=%s',
+        staleTries,
+        activity.id,
+      );
+      return IDLE_TICK_MS;
+    }
+    log.warn(
+      'quota evidence stale but count>0 after %d tries; proceed on server verdict. activityId=%s',
+      staleTries,
+      activity.id,
+    );
+  } else {
+    staleTries = 0;
+  }
+  if (rem.count <= 0) {
+    log.info(
+      'daily gift quota exhausted (authoritative), mark done for today. activityId=%s;index=%d;field=%s',
+      activity.id,
+      entry.index,
+      rem.field,
+    );
+    markResolved(now, true);
+    return sleepToReset(now);
+  }
+  if (rejectStreak > 0 && now < rejectRetryAt) {
+    return Math.max(0, (rejectRetryAt - now) * 1000);
+  }
+  var balance = diamondBalance();
+  if (balance != null && balance < GIFT_DIAMOND_PRICE) {
+    log.debug(
+      'skip: diamond insufficient. activityId=%s;index=%d;need=%d;have=%d',
+      activity.id,
+      entry.index,
+      GIFT_DIAMOND_PRICE,
+      balance,
+    );
+    return IDLE_TICK_MS;
+  }
+
+  log.debug(
+    'cmd %d buy daily gift. activityId=%s;index=%d;price=%d;remaining=%d',
+    CMD_ACTIVITY_GOLD_BUY_ITEM,
+    activity.id,
+    entry.index,
+    entry.diamondPrice,
+    rem.count,
+  );
+  var ret = await buyDailyGift(activity, entry);
+  if (!aliveFn()) return 0;
+
+  if (ret && ret.ok) {
+    var afterNow = serverNow() || now;
+    rejectStreak = 0;
+    rejectRetryAt = 0;
+    staleTries = 0;
+    // 以「发起购买那一刻」的日界锚定：应答若跨过 0 点，用应答时刻会把戳记到再下一天，
+    // 白锁一整天（审计向量二）。跨日时应答的这笔算发起当日，新一日交给下一拍重判。
+    markResolved(now, true);
+    var items = rewardBrief(ret.data);
+    log.info(
+      'cmd %d buy ok. activityId=%s;index=%d;price=%d;reward=%s',
+      CMD_ACTIVITY_GOLD_BUY_ITEM,
+      activity.id,
+      entry.index,
+      entry.diamondPrice,
+      items || '-',
+    );
+    behavior.ok(items ? '已兑换英雄大满贯礼包：' + items : '已兑换英雄大满贯礼包');
+    if (dayStartOf(afterNow) !== dayStart) {
+      log.debug('buy ack crossed day boundary; re-evaluate new day shortly.');
+      return SETTLE_RETRY_MS;
+    }
+    return sleepToReset(afterNow);
+  }
+
+  if (!ret || ret.code === CODE_NOT_SENT) {
+    log.debug(
+      'cmd %d not sent, retry later. activityId=%s;index=%d',
+      CMD_ACTIVITY_GOLD_BUY_ITEM,
+      activity.id,
+      entry.index,
+    );
+    return TRANSIENT_RETRY_MS;
+  }
+
+  rejectStreak++;
+  rejectRetryAt = now + Math.ceil(REJECT_RETRY_MS / 1000);
+  log.info(
+    'cmd %d rejected. activityId=%s;index=%d;code=%s;data=%s;try=%d',
+    CMD_ACTIVITY_GOLD_BUY_ITEM,
+    activity.id,
+    entry.index,
+    ret.code,
+    rejectText(ret) || '-',
+    rejectStreak,
+  );
+  if (rejectStreak >= REJECT_LATCH_COUNT) {
+    behavior.fail('英雄大满贯礼包兑换失败');
+    markResolved(now, false);
+    return sleepToReset(now);
+  }
+  return REJECT_RETRY_MS;
+}
+
+/** @type {{kick: function(), pending: boolean}} 调和循环驱动器（fallback 取短重试，防异常停摆） */
+const cycle = createCycle({
+  log: log,
+  alive: aliveFn,
+  run: cycleRun,
+  fallback: TRANSIENT_RETRY_MS,
+});
+
+/**
+ * hub 订阅回调：英雄大满贯活动出现/消失/extra 变化（含配额重置）或兜底扫描即唤醒重判。
+ * @param {object} activity 变化的活动
+ * @param {string} reason 变化来源（scan/watch/push-activity/push-extra/refresh）
+ */
+function onActivityChange(activity, reason) {
+  if (!aliveFn()) return;
+  if (reason !== 'scan' && reason !== 'watch') {
+    log.debug(
+      'activity changed, trigger check. activityId=%s;reason=%s',
+      activity && activity.id != null ? activity.id : '-',
+      reason || '-',
+    );
+  }
+  cycle.kick();
+}
+
+/**
+ * 安装：只验证网络底座可用（活动快照归 activity-hub，游戏侧符号依赖由 symbols 在 install 前自检）。
+ * @param {object} ctx reactor 上下文
+ * @returns {boolean}
+ */
+function install(ctx) {
+  ctxRef = ctx;
+  if (installed) return true;
+
+  net = ctx.net;
+  if (!net || !net.install()) {
+    net = null;
+    log.warn('install failed: pocketcc.net unavailable.');
+    return false;
+  }
+  installed = true;
+  log.info('installed.');
+  return true;
+}
+
+/**
+ * 运行：复位在飞态 → 回读日戳 → attach hub + watch 英雄大满贯活动 → 立即判一拍。
+ * pause 置 alive=false 后 cycle 自然停摆，并在 spec.pause 里释放 hub 引用与 watch。
+ * @param {object} ctx reactor 上下文
+ */
+function run(ctx) {
+  ctxRef = ctx;
+  resolvedResetTs = 0;
+  claimedToday = false;
+  rejectStreak = 0;
+  rejectRetryAt = 0;
+  staleTries = 0;
+  stampLoad = loadStamp();
+  if (unwatchHub) unwatchHub();
+  if (detachHub) detachHub();
+  detachHub = activityHub.attach({ label: 'aureole-gift', scanIntervalMs: SCAN_TICK_MS });
+  unwatchHub = activityHub.watch(
+    function (activity) {
+      return activity && activity.showUiType === SHOW_UI_TYPE;
+    },
+    onActivityChange,
+    { label: 'aureole-gift' },
+  );
+  log.info('started; hub attached.');
+  cycle.kick();
+}
+
+/**
+ * 暂停：释放 hub 引用与活动订阅（reactor 的 triggers 管不到 hub 的内部订阅）。
+ */
+function pause() {
+  if (unwatchHub) {
+    unwatchHub();
+    unwatchHub = null;
+  }
+  if (detachHub) {
+    detachHub();
+    detachHub = null;
+  }
+  log.info('paused.');
+}
+
+/**
+ * 向 reactor 注册本功能说明书：活动设置 → 基础设置组内子项；
+ * 地图限定 base/world（Home/NWorldMap），常态本服（homeland）；活动不在期时整行置灰（available）。
+ */
+reactor.register({
+  id: 'aureoleGift',
+  label: '英雄大满贯礼包',
+  storageKey: 'pocketcc.feat.aureoleGift',
+  symbols: ['activityController', 'dataCenter?'],
+  places: ['base', 'world'],
+  // KVK 开放：9849 是账号级活动协议，不依赖本服世界图；活动在期由 available 兜底
+  kinds: ['homeland', 'kvk'],
+  offInCombat: false,
+  // 面板可用性：活动不在期时整行置灰（null=控制器未就绪无从判定，按可用放行，不误灰）
+  available: function () {
+    return controllerActivityOpen() === false
+      ? { ok: false, reason: '英雄大满贯活动未开启' }
+      : true;
+  },
+  defaults: { enabled: false },
+  fields: [
+    {
+      key: '_giftInfo',
+      type: 'text',
+      label: '今日',
+      get: statusText,
+    },
+  ],
+  toModuleCfg: function (c) {
+    return { enabled: !!(c && c.enabled) };
+  },
+  install: install,
+  run: run,
+  pause: pause,
+});
+
+/** 单测专用：复位在飞/日戳状态（不启动 cycle，不回读存储）。 */
+export function resetForTest() {
+  resolvedResetTs = 0;
+  claimedToday = false;
+  rejectStreak = 0;
+  rejectRetryAt = 0;
+  stampLoad = null;
+}
+
+/** 单测专用：模拟刷新后的日戳回读（等价 run() 的 stampLoad 发起段）。 */
+export function loadStampForTest() {
+  stampLoad = loadStamp();
+  return stampLoad;
+}
+
+export { install as installForTest };

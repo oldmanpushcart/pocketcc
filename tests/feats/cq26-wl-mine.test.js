@@ -504,6 +504,24 @@ test('scanZone: 单区精扫恰为 1×2120 + 2×901，两窗重叠点去重，�
   assert.equal(survey.memoGet(r.key, NOW_MS), null, 'reset 丢全部读通道缓存');
 });
 
+test('memoGet/scanZone: notBefore 早于扫描时刻的缓存不认（跨日界快照作废，协助腿 0 点后不吃旧空位）', async () => {
+  survey.reset();
+  const zone = { sid: ORIGIN_SID, showNum: 9, wkid: 140155, type: 3, status: 4 };
+  const net = stubNet({
+    anchor: { pos: { x: 713, y: 356, k: 14011512 } },
+    windows: [[tileRow(100, 200)], [tileRow(101, 201)]],
+  });
+  const r = await survey.scanZone(net, zone, { nowMs: NOW_MS });
+  const at = r.entry.scannedAt;
+  assert.equal(survey.memoGet(r.key, NOW_MS + 1000), r.entry, '无下限：TTL 内照常命中');
+  assert.equal(survey.memoGet(r.key, NOW_MS + 1000, at), r.entry, '下限等于扫描时刻：仍命中');
+  assert.equal(survey.memoGet(r.key, NOW_MS + 1000, at + 1), null, '下限晚于扫描时刻：不认');
+  const sent = net.calls.send.length;
+  const again = await survey.scanZone(net, zone, { nowMs: NOW_MS + 1000, notBefore: at + 1 });
+  assert.equal(again.fromMemo, false, 'scanZone 同口径，不吃旧缓存');
+  assert.ok(net.calls.send.length > sent, '真去重扫');
+});
+
 test('scanZone: 2120 无应答即整区失败且不写 memo（不把「扫不动」伪装成「没有点」）', async () => {
   survey.reset();
   const net = stubNet({ anchor: { pos: null } });
@@ -702,6 +720,52 @@ test('march-loop 状态机: 派兵→GATHERING；异目标推送不改态；stat
   marchLoop.reset('test end');
 });
 
+test('onMarch 归属校验：同格点上别人的 315 回城不得收尾本轮；本人 10007/10019 两形态都认', () => {
+  marchLoop.setMatureSec(MATURE_SEC);
+  marchLoop.reset('test init');
+  const P = { x: 682, y: 384, k: 14011512, specIndex: 9 };
+  const self = { me: ME, homeX: 700, homeY: 400 };
+  const home = march.State.ARRIVED_HOME;
+  marchLoop.beginRound(P, NOW_SEC, MATURE_SEC, '', 0);
+  assert.equal(
+    marchLoop.onMarch(
+      march.decode(
+        marchRaw({ uid: '15977110573362', begin: { bx: 401, by: 423 }, marchState: home }),
+      ),
+      self,
+    ),
+    false,
+    '同格点上别人的回城不得把本轮清成 IDLE（实录 12-31 13:07 / 17:29 两次误判）',
+  );
+  assert.equal(marchLoop.isBusy(), true, '本轮仍在途');
+  assert.equal(marchLoop.snapshot().marchId, '', '别人的 marchId 也不得写进本轮');
+  assert.equal(
+    marchLoop.onMarch(march.decode(marchRaw({ marchState: home })), self),
+    true,
+    '本人 10007（摊平形态）照常收尾',
+  );
+  assert.equal(marchLoop.isBusy(), false);
+  // 10019 把字段嵌在 marchInfo 下，归属判据必须同样生效（否则可靠的那条边沿会被静默废掉）
+  marchLoop.beginRound(P, NOW_SEC, MATURE_SEC, '', 0);
+  const p10019 = {
+    marchInfo: {
+      marchId: '1234567890123456789',
+      marchType: C.MARCH_TYPE_GATHER,
+      state: home,
+      target: { tx: 682, ty: 384 },
+      uid: ME,
+      begin: { bx: 700, by: 400 },
+      marchArrive: NOW_SEC + 600,
+    },
+  };
+  assert.equal(
+    marchLoop.onMarch(march.decode(p10019), self),
+    true,
+    '本人 10019（marchInfo 嵌套）同样认得出',
+  );
+  marchLoop.reset('test end');
+});
+
 test('advance: 召回失败留退避，连续 RECALL_FAIL_MAX 次即放弃本轮（不逐拍重发废券）', async () => {
   marchLoop.setMatureSec(MATURE_SEC);
   marchLoop.reset('test init');
@@ -816,6 +880,72 @@ test('零额度认领下发的窗长 = RECALL_MARGIN_SEC：recallAt 落在过去
     marchLoop.computeRecallAt(fresh, C.TAIL_MIN_SEC) > NOW_SEC,
     '旧口径：召回被排到未来（本例 +7min）',
   );
+  marchLoop.reset('test end');
+});
+
+// ── 长采模式（面板关掉「安全期到点撤回」）─────────────────────────────
+
+/** 逐拍入参（长采测试共用；`probe` 齐备才能证明「连 901 探针都不发」） */
+function tickArgs(ms) {
+  return {
+    alive: () => true,
+    nowSec: NOW_SEC,
+    nowMs: ms,
+    probe: { me: ME, homeX: null, homeY: null, gapMs: 60 * 1000, nowMs: ms },
+  };
+}
+
+test('长采模式：召回点已过也不发 2121 与 901 探针；模式是配置，reset 不清', async () => {
+  marchLoop.setMatureSec(MATURE_SEC);
+  marchLoop.reset('test init');
+  const net = stubNet({ recallOk: true });
+  // arrive 取过去时刻 ⇒ recallAt 早已过（召回模式下本拍必发 2121）
+  const arrive = NOW_SEC - MATURE_SEC;
+  marchLoop.beginRound(
+    { x: 682, y: 384, k: 14011512, specIndex: 9 },
+    arrive,
+    MATURE_SEC,
+    '',
+    arrive,
+  );
+  marchLoop.setRecallEnabled(false);
+  assert.equal(marchLoop.snapshot().recallEnabled, false, '面板按快照显示采法');
+  assert.equal(await marchLoop.advance(net, tickArgs(NOW_MS)), 'gathering', '到点也不召回');
+  assert.equal(net.calls.guarded.filter((c) => c.cmd === C.CMD_RECALL).length, 0);
+  assert.equal(net.calls.send.length, 0, '长采不需要 marchId，连 901 探针都不发');
+  assert.equal(marchLoop.snapshot().phase, marchLoop.PHASE_GATHERING);
+  // 回城推送仍是唯一收尾源
+  assert.equal(
+    marchLoop.onMarch(march.decode(marchRaw({ marchState: march.State.ARRIVED_HOME }))),
+    true,
+  );
+  assert.equal(marchLoop.isBusy(), false);
+  // 过一轮后模式不丢：reset 只清本轮状态
+  marchLoop.setRecallEnabled(false);
+  marchLoop.reset('round end');
+  assert.equal(marchLoop.snapshot().recallEnabled, false, 'reset 不清 recallEnabled');
+  assert.equal(marchLoop.snapshot().recallAtSec, 0);
+  marchLoop.setRecallEnabled(true);
+  marchLoop.reset('test end');
+});
+
+test('长采→重新开启：同一轮召回点已过则下一拍立刻 2121（止损）', async () => {
+  marchLoop.setMatureSec(MATURE_SEC);
+  marchLoop.reset('test init');
+  const net = stubNet({ recallOk: true });
+  const arrive = NOW_SEC - MATURE_SEC;
+  marchLoop.beginRound(
+    { x: 682, y: 384, k: 14011512, specIndex: 9 },
+    arrive,
+    MATURE_SEC,
+    '12345',
+    arrive,
+  );
+  marchLoop.setRecallEnabled(false);
+  assert.equal(await marchLoop.advance(net, tickArgs(NOW_MS)), 'gathering');
+  marchLoop.setRecallEnabled(true);
+  assert.equal(await marchLoop.advance(net, tickArgs(NOW_MS)), 'recalled', '下一拍立刻收兵');
+  assert.equal(net.calls.guarded.filter((c) => c.cmd === C.CMD_RECALL).length, 1);
   marchLoop.reset('test end');
 });
 

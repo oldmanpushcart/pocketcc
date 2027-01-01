@@ -20,6 +20,7 @@ export const CHANNEL_LABEL = {
   repairGold: '维修 · 钻石加速',
   armyBox: '背包/兵卡',
   armyBoxMerge: '背包/兵卡',
+  armyCardLimit: '背包/兵卡 · 限时',
   trainFree: '训练 · 道具加速',
   // 下级训练链由 merge 试算出派生量，但练兵/加速属于训练渠道：
   // 顺序执行时由训练渠道承接（合兵渠道只做既有同仓对，不再替玩家造完整缺口）
@@ -43,6 +44,7 @@ export const CHANNEL_GROUP = {
   repairGold: 'repairGold',
   armyBox: 'armyCard',
   armyBoxMerge: 'armyCard',
+  armyCardLimit: 'armyCard',
   trainFree: 'trainItem',
   trainLower: 'trainItem',
   trainLowerItem: 'trainItem',
@@ -205,6 +207,9 @@ export function groupChannels(channels, routes) {
       g = {
         key: gk,
         label: ch.label || gk,
+        // 同一渠道内各动作展示名可以不同（如兵卡有「限时」细分）：
+        // 取名以实际执行的那行为准，没有可执行行才退回首位行的名字
+        named: ch.status === 'use',
         used: false,
         defer: false,
         deferReason: '',
@@ -215,6 +220,9 @@ export function groupChannels(channels, routes) {
       };
       groups[gk] = g;
       seen.push(gk);
+    } else if (ch.status === 'use' && !g.named) {
+      g.label = ch.label || gk;
+      g.named = true;
     }
     if (ch.status === 'use') {
       g.used = true;

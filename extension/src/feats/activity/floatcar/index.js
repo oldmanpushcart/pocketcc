@@ -42,14 +42,17 @@
  *   覆盖种子表到不了的盲区（发卡时功能未启用/盘读回失败/换设备首开）；与种子表互补：断线时历史拉不动靠种子，
  *   无盘冷启时种子空靠历史。每页只扫一次，socket 未就绪托管延时重试（限额 6 次）。
  * 类型级当日熔断：某类花车的 902 回 `mysterioustriangle_10`（今日剩余次数不足）即记该类"今日已满"，
- *   当场收掉同类型全部流程 + 滤掉同类型待派项，后续该类型的发车卡不再建流程（跨类型互不影响，跨日自动失效）。
+ *   当场收掉同类型全部流程 + 滤掉同类型待派项，后续该类型的发车卡不再建流程（跨类型互不影响，
+ *   跨日按**游戏日界**失效，且归属日锚在发起 902 的时刻；日界后 90s 结算窗内的分歧结论不作数，
+ *   口径见 core/day-window.js）。
  * 被拒退避："目标被占/限流"类拒绝按指数退避再试（队满与上限各有专路、不走这里），否则会被拒的坐标每秒重派一遍。
  *
  * 当日次数口径（定稿）：到账面板读游戏权威日计数 UserData.getItemDropReceivedNumData()（经 gameData.itemDropReceivedNum，
  *   登录全量 + 10053 增量、含手动/跨页/前序领取；与 WorldItemDropPop.getInfoLimit 同源），逐类型读、任一读不到整组回退本地日账；
  *   本地到账账仍由 21653 FLOAT_PARADE_REWARD_LUCKY_BAG 维护（只认 synType=2 增量，synType=1 登录全量避开；
  *   num 是数组须逐元素按 marchId+箱序号去重，归属表反查分类型），作权威不可读时的回退与日志对账；
- *   派遣计 902 受理分类型（仅内部对账不上面板）；加速消耗取本地日账（maybeAccelerate 920 受理即 bump accel520001/accel520002）；
+ *   派遣计 902 受理分类型（仅内部对账不上面板）；加速消耗取本地日账（maybeAccelerate 920 受理即按实际 itemId bump：
+ *   本服图 accel520001/accel520002，KVK 图 accel140005 池解析出的专属 id）；
  *   core/daily-stats 日账跨页持久；面板「今日」为单行 text 标准格式 `芯10/弹0 · 加速 普0/高1`
  *   （规范见 extension/docs/daily-status.md），未读回前显示 '—'。
  *   实证来源：dashcam store 全量扫描（.reviewtmp/daily-mail-probe.mjs / daily-float-probe.mjs）。
@@ -67,8 +70,10 @@ import { reactor } from '../../../core/reactor.js';
 import { storage } from '../../../core/storage.js';
 import { chatApi } from '../../../core/chat.js';
 import { gameData, gameConf, l10n } from '../../../core/game-api.js';
+import { dayStartOf, inSettleWindow, msUntilSettled } from '../../../core/day-window.js';
 import { payloadOf } from '../../../core/net-payload.js';
 import { march } from '../../../core/march.js';
+import { speedUpItems, speedUpLedgerIds } from '../../../core/speed-up.js';
 import { item } from '../../../core/item.js';
 import { createDailyLedger } from '../../../core/daily-stats.js';
 
@@ -161,7 +166,7 @@ for (var fidx = 0; fidx < FLOATS.length; fidx++) FLOAT_BY_ID[FLOATS[fidx].id] = 
 var GET_TYPE_FALLBACK = {};
 for (var g = 0; g < FLOATS.length; g++) GET_TYPE_FALLBACK[FLOATS[g].getType] = true;
 
-/** @type {import('../../../core/daily-stats.js').DailyLedger} 当日日账（arrive=21653 到账按 marchId+箱序号逐箱去重 / arrive_<floatId>=同事件分类型到账（两者均为权威不可读时的回退与日志对账） / send_<floatId>=902 受理分类型（仅内部对账） / accel520001、accel520002=扩展自动加速 920 受理逐道具） */
+/** @type {import('../../../core/daily-stats.js').DailyLedger} 当日日账（arrive=21653 到账按 marchId+箱序号逐箱去重 / arrive_<floatId>=同事件分类型到账（两者均为权威不可读时的回退与日志对账） / send_<floatId>=902 受理分类型（仅内部对账） / accel<itemId>=扩展自动加速 920 受理逐道具（本服 520001/520002；KVK 图按 140005 专属 id 记，面板求和读）） */
 const dailyLedger = createDailyLedger('pocketcc.daily.floatCar');
 
 /** @type {Map<string,string>} 到账归属表：聊天卡 marchIdStr → floatId（21653 rewardedLuckyBags 的 key 与 8852 marchIdStr 同源）；
@@ -320,8 +325,9 @@ var FLOW_UID_SEQ = 0;
 var seenEmptyKeys = new Set();
 
 /**
- * @type {Map<string,string>} floatId → 被服务器判为"今日已满"的日期。
+ * @type {Map<string,string|number>} floatId → 被服务器判为"今日已满"的**游戏日**（见 capDayKeyOf）。
  * 上限是**按花车类型各自计**的（现每类 10 次），跨类型不共用，故按类型记账。
+ * 归属日锚在**发起 902 的那一刻**：应答跨过 0 点回来时记旧日，新的一日不被上一日的余账锁死。
  * 故意不落盘（口径同 alliance-help）：刷新页面后同类型第一台车会再撞一次（约 12 次查询 + 1 支必被拒的行军），
  * 换来的是"绝不因为一条脏记录整天停摆"
  */
@@ -962,12 +968,26 @@ function restoreSeeds() {
 }
 
 /**
+ * 类型级熔断的归属日键（纯时钟，导出供单测）。
+ * 优先用**游戏日界**（`gameData.nextDailyResetTs` 带 UTC 偏移，本机日历日不等于游戏日：跨时区的浏览器
+ * 用 todayStr() 会在错误的时刻换日，要么早放要么晚放）；日界不可用（登录未就绪/符号漂移）时回退本机日历日，
+ * 保住熔断本身不失效。
+ * @param {number} [nowSec] 服务器秒；缺省现取
+ * @returns {string|number} 游戏日界秒（数字）或本机日历日字符串
+ */
+export function capDayKeyOf(nowSec) {
+  var sec = Number(nowSec) || Number(gameData.serverTime()) || 0;
+  var day = sec ? dayStartOf(gameData.nextDailyResetTs(sec)) : 0;
+  return day > 0 ? day : todayStr(sec || undefined);
+}
+
+/**
  * 该花车类型今天是否已被服务器判满（只能由 902 的显式文案键置位，不会因空查/收摊而误判）
  * @param {string} floatId 花车类型 id
  * @returns {boolean}
  */
 function isCapReached(floatId) {
-  return capReachedOn.get(floatId) === todayStr();
+  return capReachedOn.get(floatId) === capDayKeyOf();
 }
 
 /**
@@ -1033,12 +1053,33 @@ function floatProgress(floatId) {
 /**
  * 记下"该类型今日已满"，并当场收掉同类型的全部在飞流程与待派项：
  * 上限是类型级的，再探下去每台车只会得到同一个拒绝，纯属空转。
- * 只动同类型——其他花车类型的上限各自独立
+ * 只动同类型——其他花车类型的上限各自独立。
+ * 两条时序纪律（同 core/day-window.js 的日界结算窗口径）：
+ *   ① 归属日锚在**发起 902 的时刻**（atSec），不锚应答时刻：请求跨 0 点发出、应答在新的一日回来时，
+ *     若按应答时刻记账，会把上一日的"次数不足"记成新的一日的满额，整天不再领——正是英雄大满贯漏领那类事故；
+ *   ② 日界后 DAY_SETTLE_SEC 秒内到手的分歧结论一律不采信：服务器可能还没轮换每日配额，
+ *     此刻的"次数不足"是上一日的余账，据此熔断同样锁天。
  * @param {object} flow 触发本次判定的流程
  * @param {*} data 902 拒绝载荷原文
+ * @param {number} [atSec] 发起该 902 的服务器秒（缺省现取）
+ * @returns {number} 0=已熔断；否则为「结算窗内不作数」的复查间隔毫秒（调用方须让该箱退回重试）
  */
-function markCapReached(flow, data) {
-  capReachedOn.set(flow.floatId, todayStr());
+function markCapReached(flow, data, atSec) {
+  var sec = Number(atSec) || Number(gameData.serverTime()) || 0;
+  var dayStart = sec ? dayStartOf(gameData.nextDailyResetTs(sec)) : 0;
+  if (dayStart && inSettleWindow(sec, dayStart)) {
+    var waitMs = msUntilSettled(sec, dayStart) + 5000; // +5s 抖动：让服务端配额轮换先落地
+    log.info(
+      'float type cap verdict inside day settle window, not latched. float=%s;resp=%s;why=%s;retryInMs=%d',
+      flow.floatId,
+      respText(data),
+      whyText(data),
+      waitMs,
+    );
+    return waitMs;
+  }
+  var dayKey = capDayKeyOf(sec);
+  capReachedOn.set(flow.floatId, dayKey);
   pendingPickups = pendingPickups.filter(function (it) {
     return it.flow.floatId !== flow.floatId;
   });
@@ -1053,7 +1094,7 @@ function markCapReached(flow, data) {
   log.info(
     'float type daily pickup limit reached. float=%s;date=%s;resp=%s;why=%s;today=%d;remain=%d;flows closed=%d;pending left=%d',
     flow.floatId,
-    todayStr(),
+    dayKey,
     respText(data),
     whyText(data),
     prog.today,
@@ -1061,6 +1102,7 @@ function markCapReached(flow, data) {
     closed,
     pendingPickups.length,
   );
+  return 0;
 }
 
 /**
@@ -1648,6 +1690,8 @@ async function onPickup(item) {
   }
   lastPickupAt = now;
 
+  // 归属日/结算窗的锚点取**发起时刻**：应答跨 0 点回来时按旧日记账（否则新的一日被上一日的余账锁死）
+  var reqSec = Number(gameData.serverTime()) || 0;
   var ret = await marchPickUp(item);
   if (!aliveFn() || flows.get(item.marchId) !== flow) return;
 
@@ -1734,7 +1778,10 @@ async function onPickup(item) {
       releaseBox(flow, item.key, item.claim);
       item.claim = null;
     }
-    markCapReached(flow, ret.data);
+    var retryMs = markCapReached(flow, ret.data, reqSec);
+    if (!retryMs) return;
+    // 结算窗内不作数：本箱原样退回待派，等窗后再试（此刻的"次数不足"是上一日的余账，不是今日的结论）
+    pushEvent(Date.now() + retryMs, 'pickup', item.marchId, { item: item });
     return;
   }
   if (errKey === ERR_QUEUE_FULL) {
@@ -2022,8 +2069,12 @@ async function maybeAccelerate(marchIdStr, arriveSec, getType, floatId) {
   if (!accelEnabled) return; // 面板未勾选「启用行军加速」：不消耗任何道具
   var target = accelTargetSec | 0;
   if (target <= 0) return;
-  var normal = march.ITEM_SPEED_UP_NORMAL,
-    advanced = march.ITEM_SPEED_UP_ADVANCED;
+  // 道具按当前地图选池（core/speed-up.js）：本服图 520001/520002，KVK 图读 140005 专属池。
+  // KVK 图上池子读不出时两支皆 0 → 整轮不发，不回落本服池（拿本服道具打 KVK 行军必错）。
+  var sel = speedUpItems();
+  var normal = sel.normal,
+    advanced = sel.advanced;
+  if (!normal && !advanced) return;
   var arrive = arriveSec;
   var applied = 0;
   var MAX_SHOTS = 15;
@@ -2228,6 +2279,19 @@ export function todayText(snap) {
 }
 
 /**
+ * 当日某档加速已消耗枚数：日账按 `accel<itemId>` 逐道具记，本服池与本季 KVK 池（140005）都要汇总，
+ * 否则赛季里换图跑一天，面板只显示其中一套池子的消耗。
+ * @param {'normal'|'advanced'} kind 加速档
+ * @returns {number}
+ */
+function accelCount(kind) {
+  var ids = speedUpLedgerIds(kind);
+  var sum = 0;
+  for (var i = 0; i < ids.length; i++) sum += Number(dailyLedger.get('accel' + ids[i])) || 0;
+  return sum;
+}
+
+/**
  * 采集今日状态快照：先踢日账懒加载（读回成功会 poke 面板），未读回返回 null（面板各行显示 '—'）；
  * 读回后权威到账逐类型采集（gameData.itemDropReceivedNum）并配本地加速账交给 todaySnapshot。
  * @returns {{byId:Object<string,number>, normal:number, advanced:number}|null}
@@ -2243,8 +2307,8 @@ function todaySnap() {
   }
   return todaySnapshot(auth, {
     arriveBy: arriveBy,
-    normal: dailyLedger.get('accel' + march.ITEM_SPEED_UP_NORMAL),
-    advanced: dailyLedger.get('accel' + march.ITEM_SPEED_UP_ADVANCED),
+    normal: accelCount('normal'),
+    advanced: accelCount('advanced'),
   });
 }
 

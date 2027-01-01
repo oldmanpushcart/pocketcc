@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 globalThis.window = globalThis.window || {};
 const { createActivityHub } = await import('../../extension/src/core/activity-hub.js');
 
-const quiet = { debug() {}, info() {}, warn() {}, error() {} };
+const quiet = { debug() {}, info() {}, warn() {}, error() {}, throttled() {} };
 
 /**
  * 假事件总线：记录订阅并在 emit 时同步派发。

@@ -184,8 +184,42 @@ export function arkWindow(match, stageStart, stageEnd, nowSec, advanceSec) {
   };
 }
 
-/** 秒 → HH:MM:SS（负/非法归 00:00:00） */
-export function hhmmss(sec) {
+/**
+ * 单轮时长（秒）= `prepare_time + battle_time`：客户端字典 `fr_ark28`「每场次分别由备战阶段和战斗阶段组成，
+ * 战斗开始前抵达的部队参与当前场次」⇒ 一轮 = 备战 + 战斗。两条场次族都能整除 `fight_duration`（实数核对）：
+ * 主场次 290+10=300 → 3600/300=12 轮；小场次 120+10=130 → 650/130=5 轮。
+ * 缺列/非正 → null（调用方 fail closed，不猜轮长）。
+ * @param {object} match fr_kvk_ark_match 行
+ * @returns {number|null}
+ */
+export function roundLen(match) {
+  if (!match || typeof match !== 'object') return null;
+  var p = num(match.prepare_time);
+  var b = num(match.battle_time);
+  if (p == null || b == null) return null;
+  var len = p + b;
+  return len > 0 ? len : null;
+}
+
+/**
+ * 时刻 atSec 所在轮的轮界（= 该轮战斗结算时刻，也是下一轮起点）：`start + (floor((at-start)/len)+1) × len`。
+ * 轮网格锚在场次争夺起点 `arkWindow().start`（本季与 epoch 300s 整点重合，但不要依赖这点）。
+ * @param {number} startSec 争夺起点 win.start
+ * @param {number} len roundLen 结果
+ * @param {number} atSec 服务器时刻（秒）
+ * @returns {number|null}
+ */
+export function roundEndAt(startSec, len, atSec) {
+  var s = num(startSec);
+  var l = num(len);
+  var t = num(atSec);
+  if (s == null || l == null || !(l > 0) || t == null) return null;
+  var off = t - s;
+  if (!(off >= 0)) return null;
+  return s + (Math.floor(off / l) + 1) * l;
+}
+
+/** 秒 → HH:MM:SS（负/非法归 00:00:00） */ export function hhmmss(sec) {
   var n = num(sec);
   if (n == null || n < 0) n = 0;
   n = Math.floor(n);
@@ -439,6 +473,8 @@ var REASON_TEXT = {
   'wait-window': '等待争夺开启',
   occupied: '驻守中',
   recalling: '撤回中 · 等回城',
+  'wait-round': '等到点出阵 · 下轮开战前抵达',
+  'round-unreadable': '场次轮次表未就绪 · 不轮换',
   'recall-farm': '名额不足 · 已撤普通田',
   'no-free-slot': '名额不足 · 等待空位',
   'march-sending': '出征在途',
@@ -467,7 +503,7 @@ export function formatRunStatus(opt) {
   if (!o.liveReady) return '待实机校准 · 不发包';
   var text = REASON_TEXT[o.reason] || '运行中';
   if (
-    (o.reason === 'wait-window' || !o.reason) &&
+    (o.reason === 'wait-window' || o.reason === 'wait-round' || !o.reason) &&
     Number.isFinite(o.wakeAt) &&
     Number.isFinite(o.now) &&
     o.wakeAt > o.now

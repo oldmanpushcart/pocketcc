@@ -18,6 +18,12 @@ export const CMD_GET_TOWER_LIST = 1031;
 export const CMD_GET_TOWERINFO = 1034;
 /** @type {number} RequestId.MARCH_WORLD_Build：建塔行军（V1 net.send，非 PB） */
 export const CMD_MARCH_WORLD_BUILD = 1033;
+/**
+ * @type {number} push PUSH_TERRITORY_INFO：领地变化推送 {t:2,infos:[{owner,x,y,w,h,buildId}]}——
+ * mech-build 只当「联盟领地可能变了」的脏标记唤醒（视口相关、不全，不作数据源；KVK 选地的锚点真相走
+ * feats/player/auto-farm/kvk-anchor.js 的 1453 全量列表）。
+ */
+export const PUSH_TERRITORY_INFO = 10020;
 /** @type {number} RequestId.TOWER_REMOVE：销毁塔（{id:"塔实例id 字符串"}，应答 {}）——本引擎只用它取消**在建**（st=2）的塔 */
 export const CMD_TOWER_REMOVE = 1032;
 /** @type {number} push PUSH_MY_PROFESSIONAL_TOWERS：本人塔对象整份推送（派建即 st=2，入塔转 st=3） */

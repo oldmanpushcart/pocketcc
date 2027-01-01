@@ -43,13 +43,16 @@
  *     **窗未过**（主体车在窗止后仍可能报 state=30，只看枚举会成 20s 一次的 2373 空转）。
  *     基础奖励闸 `baseRewardGet!==1`，翻卡闸 `shareRewardHaveNum>保留数`（实测每日 3 次，2386 应答自带权威剩余次数，以其回填内存值）。
  *   - 翻卡是**盲翻**：实证 2385 的 cardInfoList 里未翻位**只有 {index}**（reward/userView 整个缺失），已翻位才带奖品与翻卡人，
- *     故「未翻位判据」取 `!reward.itemId`；挑哪一个在期望值上等价（奖池按车随机分配、270 张全服共享），实现按 index 升序取，
- *     且未翻位列表按**列车 uuid + TTL** 缓存复用（每翻一张重拉 1~9 页属纯浪费），被抢时靠 2386 被拒后摘掉该位自愈。
+ *     故「未翻位判据」取 `!reward.itemId`；挑哪一个在期望值上等价（奖池按车随机分配、全服共享，张数随期次变：20261111 为 270 张，20261229 为 1536 张），实现按 index 升序取，
+ *     且未翻位列表按**列车 uuid + TTL** 缓存复用（每翻一张重拉整本分页属纯浪费），被抢时靠 2386 被拒后摘掉该位自愈；
+ *     连续 `FLIP_STALE_MAX` 次 159995 拒即判定整表陈旧，作废缓存下拍重拉（实证 20261229：到站 6 分钟内浅位被全服抢光，旧口径逐位试错撞了 17 次拒）。
  *   - 2373 连续被拒 `REWARD_FAIL_MAX` 次即睡到窗末：这是「自己的车」，没有可拉黑的目标，只能靠次数闸止住空发
  *     （记账按列车 uuid，换车归零，否则上一车的失败会永久抵住后面的每一车）。
  *   - 2367 被拒按 `header.d` 的**原始多语言 key** 分三档（`rejectText()` 给的是 key 原文不是译文，按文案子串匹配会恒不命中）：
- *     1) `common_159995` 在本 cmd 语境 = **编队/参数类确定性拒绝**（实证：三连发同 key、逐字节相同，面板把战斗预设换一支即通过）。
- *        同窗重试无意义 → 按列车 uuid 记账，连续达 BOARD_FAIL_MAX 即停发本窗；只短歇**不睡窗末**，用户改面板预设后重启即生效。
+ *     1) `common_159995` 在本 cmd 语境 = **编队/参数类确定性拒绝**。已知主因是「本车奖池格未生成」：
+ *        2026-12-31 实证（dashcam-rec-20261231T001442）新一期车 spec 1002、pool=[] 时 6 连拒，
+ *        01:14:28 面板免费 2384 刷出 4+4 后**同一份 troop** 01:20:04 isOk=1——故上车前先补空池（ensurePoolBeforeBoard）。
+ *        其余编队/配置类拒绝仍走本条兜底：按列车 uuid 记账，连续达 BOARD_FAIL_MAX 停发本窗；只短歇**不睡窗末**，改预设重启即生效。
  *     2) `world_130516`（行军队列已满）与 CODE_NOT_SENT（在途去重/投递抖动）= **分钟级自愈的可重试态** → 短歇重试；
  *        睡到窗末等于用一个瞬态排队问题烧掉整个 18h 上车窗。
  *     3) 其余/未知 key（窗已过、已在车上等本窗终结态）→ 睡到窗末，并留 reason 供日后录制再分档。
@@ -90,6 +93,9 @@
  *   即除首刷免费外每刷固定 100 钻，最坏路径 500 钻封顶。奖励弹窗实证 baseReward 与 shareReward 同池两份，
  *   目标物品按 itemId 聚合判「任一命中」即可，不必分必得/战区两套。
  *   刷奖只在 state=10 且 selfOn=1 后进行（用户决策：先上车锁名额，再窗内刷，18:00 前留边即停）。
+ *   **例外·空池补贴**：本车 selfBaseReward 为空时 2367 必被判 common_159995（实证见 ensurePoolBeforeBoard），
+ *   故上车前若 pool 空且 refreshNum===0 先发一次免费 2384（id0 cost 0，不占刷奖预算/不受刷奖开关闸），
+ *   refreshNum>0 后不再补（要花 100 钻，绝不代花）。
  *
  * 合规：只读游戏数据（经 game-api ACL）+ 直发协议；troop 走 core/battle.js 从预设实时算，不 OpenUI、不碰游戏本地态。
  *   2367/2370 均派真实部队 → 受战斗模式门控 offInCombat:true。
@@ -107,6 +113,11 @@ import { bits, gameData, gameConf, l10n } from '../../../core/game-api.js';
 import { item } from '../../../core/item.js';
 import { createCycle } from '../../../core/cycle.js';
 import { battlePresetOptions } from '../../../core/preset-label.js';
+import {
+  dayStartOf as dayStartOfReset,
+  msUntilSettled,
+  DAY_SETTLE_SEC,
+} from '../../../core/day-window.js';
 
 import {
   CMD_OPEN,
@@ -159,15 +170,18 @@ const REWARD_FAIL_MAX = 3;
 /** @type {number} 2367 同一列车 param 类（确定性预设配置）连续被拒上限：达阈停发本窗，换车/重启用归零 */
 const BOARD_FAIL_MAX = 3;
 /**
- * @type {string} 2367「编队/参数类」拒绝 key（header.d 原文；同一 key 在别的 cmd 语境语义不同，此处只按 2367 的实证处置）
- * 实证 dashcam 20261111：三连发逐字节相同皆吃它，换一支战斗预设即通过 → 判为配置/编队超库存的确定性拒绝。
+ * @type {string} 通用 param 拒绝 key（header.d 原文；同一 key 随 cmd 语境多义）：
+ *   2367 = 编队/参数类确定性拒绝（实证 dashcam 20261111：三连发逐字节相同皆吃它，换一支战斗预设即通过）；
+ *   2386 = 该卡位已被他人翻走（未翻位列表是缓存值，到站即全服抢翻，实证 dashcam 20261229）。
  */
-const ERR_BOARD_PARAM = 'common_159995';
+const ERR_COMMON_PARAM = 'common_159995';
 /** @type {string} 「行军队列已满」全局通用拒绝 key（实证真人手动 2367 也吃它；队列分钟级回收 → 可重试） */
 const ERR_QUEUE_FULL = 'world_130516';
-/** @type {number} 未翻卡位列表缓存 TTL（毫秒）：全服都在翻，陈旧列表只会多挨几次 2386 被拒，但重拉 9 页代价更高 */
+/** @type {number} 未翻卡位列表缓存 TTL（毫秒）：全服都在翻，陈旧列表多挨几次 2386 被拒可接受，每翻一张就重拉代价更高 */
 const CARD_CACHE_TTL_MS = 10 * 60 * 1000;
-/** @type {number} 2385 每页卡位数（实测应答 pageSize=32、allRewardNum=270 即 9 页） */
+/** @type {number} 2386 连续 159995 被拒达此数即视整表卡位陈旧：作废缓存，下拍重拉分页（实证 20261229：一份死列表 17 位逐位撞拒，白耗 5.7 分钟） */
+const FLIP_STALE_MAX = 3;
+/** @type {number} 2385 每页卡位数（实测应答 pageSize=32；卡池张数随期次变：20261111 为 270 张/9 页，20261229 为 1536 张/48 页） */
 const CARD_PAGE_SIZE = 32;
 /**
  * @type {number} 雪原列车「奖励预览」配置 id：data_config[此值] → REWARD 表行键，该行 item/num 列即列车可掠奖池物品清单。
@@ -261,19 +275,28 @@ var blocked = { day: '', uuids: [] };
 /** @type {{day:string, list:object[]}} 攻打决策样本 */
 var samples = { day: '', list: [] };
 /**
- * 当日攻打次数的**内存计数**（与 2369/2370 的权威 lootNum 取小使用，作第二道闸）。
- * 必要性：若碰上「打了但不烧配额」这一未实证分支（ack.lootNum 不推进），
- *   仅靠权威配额会形成 HIT_GAP_MS 死循环；自计数不依赖服务器就能封顶。
+ * 当日「服务器未入账」攻打次数的**内存计数**（配额闸的第二只眼）。
+ * 只统计打完 2370 后 lootNum 相比攻打前基线没有推进的攻打——服务器正常入账时恒为 0，
+ *   不与权威 lootNum 双计同一次攻打；若碰上「打了但不烧配额」这一未实证分支，
+ *   仅靠权威配额会形成 HIT_GAP_MS 死循环，该计数不依赖服务器就能封顶。
  * @type {number}
  */
-var hitsToday = 0;
-/** @type {string} hitsToday 所属日子（与 ensureDay 同口径重置）*/
-var hitsDay = '';
+var uncreditedHits = 0;
+/** @type {string} uncreditedHits 所属日子（与 ensureDay 同口径重置）*/
+var uncreditedDay = '';
+/**
+ * 当日「配额已耗尽」latch（按游戏日失效，与 sleepToDailyReset 的「配额跨日刷新」实证同源）。
+ * 拦截 lane 每拍第一件事就是 2365/2369，而 22010 红点推送每变一次就 kick 一次；配额耗尽后这一拍
+ *   必然又得到「耗尽」结论，于是每来一个推送就白打一次 2365+2369（实证 20261231：单账号 458 发 2369
+ *   + 203 发 2365，只换来 2 次 2370，当天 22010 推送 713 条）。latch 让「已判耗尽」的当日不再出网。
+ * @type {{day:string, exhausted:boolean}}
+ */
+var lootGate = { day: '', exhausted: false };
 /** @type {number} 2373 连续被拒次数（成功归零；按列车 uuid 重置，防上一车的失败记账抵住下一车） */
 var rewardFails = 0;
 /** @type {string} rewardFails 所属列车（bits.int64Key） */
 var rewardFailKey = '';
-/** @type {number} 2367 ERR_BOARD_PARAM 类（确定性预设配置）连续被拒次数，同窗重试无意义；按列车 uuid 记账 */
+/** @type {number} 2367 ERR_COMMON_PARAM 类（确定性预设配置）连续被拒次数，同窗重试无意义；按列车 uuid 记账 */
 var boardParamFails = 0;
 /** @type {string} boardParamFails 所属列车（bits.int64Key） */
 var boardParamKey = '';
@@ -283,6 +306,8 @@ var boardParamKey = '';
  * @type {string}
  */
 var boardSentKey = '';
+/** @type {string} 「空池但已计过次」告警所属列车（bits.int64Key）：同一辆车只告警一次，防 20s 一拍刷屏 */
+var poolWarnKey = '';
 /**
  * 当日刷奖记账（钻石上限是**累计**口径，必须跨 reload 续得上）：spend=今日已耗钻，count=今日已刷次数。
  * loaded=false 时任何写盘/判定前必须先回读（防用内存 0 覆盖盘上历史）。
@@ -294,6 +319,10 @@ var refreshDaily = { day: '', spend: 0, count: 0, loaded: false };
  * @type {{localMs:number, uuidKey:string, list:number[]}|null}
  */
 var cardCache = null;
+/** @type {number} 2386 连续 159995 被拒次数（翻成功/换车/重启归零）：达 FLIP_STALE_MAX 作废卡位缓存重拉分页 */
+var flipRejects = 0;
+/** @type {string} flipRejects 所属列车（bits.int64Key）：上一车的拒账不抵下一车 */
+var flipRejectKey = '';
 /**
  * 当日持久化回读闸门：写盘（拉黑/样本）前必须 await 它。
  * 必要性：run() 的回读是异步的，而 cycle 可能当场就打完一次 2370 并 set；
@@ -390,8 +419,11 @@ function run(ctx) {
   boardParamFails = 0; // 同上：重启后允许用新配置再试本窗
   boardParamKey = '';
   boardSentKey = ''; // 受理锁属本窗事实：重启后允许按新配置重新上车
+  poolWarnKey = ''; // 空池告警去抖属本次运行，重启即允许再告警一次
   refreshDaily = { day: '', spend: 0, count: 0, loaded: false }; // 强制走 startLoads 回读，防用内存 0 放行累计上限
   cardCache = null; // 未翻卡位不得跳运行复用（上一场可能已被人翻空）
+  flipRejects = 0; // 连拒记账属本次运行的局部事实，重启即归零
+  flipRejectKey = '';
   ctx.on.push(PUSH_TRAIN_INFO, onTrainInfoPush);
   ctx.on.push(PUSH_TRAIN_DATA, onTrainDataPush);
   ctx.on.push(PUSH_RED_POINTS, onRedPointsPush);
@@ -699,11 +731,12 @@ function sleepToWindowEnd(s, fallbackMs) {
 
 /**
  * 睡到「下一个游戏日 0 点」（配额耗尽后的休眠，实证配额跨日刷新）。
+ * 缓冲取 DAY_SETTLE_SEC 而不是固定 60s：醒来那一刻的 2369 应答必须已经是新日权威。
  * @returns {number}
  */
 function sleepToDailyReset() {
   var ts = gameData.nextDailyResetTs();
-  var d = ts ? msUntilSec(ts + 60) : 0;
+  var d = ts ? msUntilSec(ts + DAY_SETTLE_SEC) : 0;
   return d > 0 ? Math.min(d, MAX_SLEEP_MS) : cfg.idleMs;
 }
 
@@ -944,6 +977,72 @@ async function runRefreshLoop(s) {
   }
 }
 
+// ── 上车前置：空池补贴（2384）─────────────────────────────────────────
+/**
+ * 保证本车奖池格已生成再上车（selfBaseReward 非空），否则 2367 必被服务器判参数错误。
+ * 根因实证 dashcam-rec-20261231T001442：该车 spec 1002 本次会话 pool=[] 时 6 连拒（code=3/common_159995），
+ *   01:14:28 游戏面板免费 2384 刷出 baseReward 4 + shareReward 4 后，**同一份 2367**（同 uuid/英雄/9 格/formationV2=1003）
+ *   于 01:20:04 isOk=1。游侧同口径：面板 onShow 在 selfBaseReward 为空时先发一次免费 2384（freeNode 分支）。
+ * 免费判据：pool 空 + refreshNum===0（费用表 id0 cost 0）；refreshNum>0 后每刷 100 钻，**绝不替用户花**。
+ * 该步不占刷奖预算、不计钻石、不受刷奖开关闸（它是上车前提，不是重刷功能）。
+ * @param {object} s 当前快照（state=GET_ON、uuid 有效）
+ * @returns {Promise<boolean>} true=可以继续发 2367；false=本拍不上车（调用方短歇重试）
+ */
+async function ensurePoolBeforeBoard(s) {
+  if (!s || !s.uuid) return false;
+  if ((s.pool || []).length > 0) return true;
+  var num = Number(s.refreshNum) || 0;
+  if (num > 0) {
+    // 空池但已计过次：再刷要花钻。不代花，也不拿 2367 去撞（必拒），交下一拍 2365 权威回读再判。
+    var wk = bits.int64Key(s.uuid);
+    if (poolWarnKey !== wk) {
+      poolWarnKey = wk;
+      log.warn(
+        'pre-board pool empty with refreshNum=%d (>0), paid refresh refused, board deferred.',
+        num,
+      );
+    }
+    return false;
+  }
+  var ret = await send(CMD_REFRESH, { uuid: s.uuid });
+  if (ret.code === CODE_NOT_SENT) {
+    log.debug('pre-board 2384 in-flight dedupe, retry next round.');
+    return false;
+  }
+  if (!ret.ok) {
+    log.info('pre-board 2384 rejected. code=%s reason=%s', ret.code, rejectText(ret));
+    return false;
+  }
+  var d = ret.data || {};
+  if (Number(d.isOk) !== 1) {
+    log.warn('pre-board 2384 ack isOk=%s (not 1), board deferred.', d.isOk);
+    return false;
+  }
+  // 游侧成功即覆写 curTrain 四字段，本 feat 同口径并入快照（与窗内刷奖一致）
+  s.rewardGrade = Number(d.rewardGrade) || s.rewardGrade;
+  var rn = Number(d.selfRewardRefreshNum);
+  s.refreshNum = Number.isFinite(rn) && rn >= 0 ? rn : s.refreshNum + 1;
+  s.pool = readPool(d.baseReward);
+  if (snap && snap !== s) {
+    snap.rewardGrade = s.rewardGrade;
+    snap.refreshNum = s.refreshNum;
+    snap.pool = s.pool;
+  }
+  log.info(
+    'pre-board 2384 ok (free). num=%d grade=%d(%s) pool=%d items=%s',
+    s.refreshNum,
+    s.rewardGrade,
+    GRADE_LABELS[s.rewardGrade] || '?',
+    (s.pool || []).length,
+    (s.pool || [])
+      .map(function (p) {
+        return p.itemId + 'x' + p.itemCount;
+      })
+      .join(','),
+  );
+  return true;
+}
+
 // ── lane 1：自动上车 ───────────────────────────────────────────────────
 /**
  * 上车一拍：前置闸 → 2365 权威 → state/窗/selfOn 判 → 2367 派兵。
@@ -1022,6 +1121,9 @@ async function boardPass() {
     return cfg.backoffMs;
   }
   if (!aliveFn()) return pausedExit('board'); // 派真兵前最后一道复查（troop 组装不跨帧，守的是上面几次 await 的窗口）
+  // 空池必拒（实证见 ensurePoolBeforeBoard）：先把本车奖池格刷出来，再派兵；刷不出就本拍不上车
+  if (!(await ensurePoolBeforeBoard(s))) return cfg.backoffMs;
+  if (!aliveFn()) return pausedExit('board'); // 2384 已是一次 await，派兵前再复查
   var ret = await send(CMD_MARCH, { uuid: s.uuid, troop: troop });
   if (ret.code === CODE_NOT_SENT) {
     log.debug('2367 in-flight dedupe (preset=%d), retry next round.', MCFG.boardPreset);
@@ -1029,7 +1131,7 @@ async function boardPass() {
   }
   if (!ret.ok) {
     var rej = rejectText(ret); // header.d 的**原始多语言 key**（不是译文），必须同帧取
-    var isParam = rej === ERR_BOARD_PARAM;
+    var isParam = rej === ERR_COMMON_PARAM;
     if (isParam) boardParamFails++;
     // 可预期业务拒绝走 info（判据第 3 条），不升 warn
     log.info('2367 rejected. code=%s reason=%s paramFails=%d', ret.code, rej, boardParamFails);
@@ -1085,7 +1187,7 @@ var rewardNameCache = null;
  * 从游戏「奖励列表」提取雪原列车可掠物品（itemId 有序去重）：
  *   data_config[REWARD_PREVIEW_CFG] → REWARD 行键 → gameData.rewardItems(id) 的道具清单（.id=itemId、.name=未译 loc 键）。
  *   口径同游戏侧 CQ26TransportData.getPreviewRewardItems（面板奖励预览同源）。表读不到则回 TRAIN_ITEM_POOL 兑底。
- *   顺带回填 rewardNameCache（itemId→展示名），供面板 sortlist resolve 使用。
+ *   顺带回填 rewardNameCache（itemId→展示名），供面板清单 resolve 使用。
  * @returns {number[]} 可掠奖池的 itemId 列表（读不到时回录兑底池）
  */
 function rewardPoolIds() {
@@ -1114,7 +1216,7 @@ function rewardPoolIds() {
 }
 
 /**
- * 面板 sortlist resolve：优先用奖励列表解析出的名称（可展示 ITEM_NAMES 未登记项），回退 item.sortResolve。
+ * 面板清单 resolve：优先用奖励列表解析出的名称（可展示 ITEM_NAMES 未登记项），回退 item.sortResolve。
  * @param {number|string} itemId 道具 id
  * @returns {Array<{id:number,name:string}>|null}
  */
@@ -1155,6 +1257,12 @@ async function lootPass() {
     log.debug('cq26 activity not open, loot lane idle.');
     return cfg.idleMs;
   }
+  // 日界对齐放在最前：latch 判据按游戏日，且下面的「今日」口径都要先与服务器对齐
+  ensureDay();
+  if (lootGate.exhausted) {
+    log.debug('loot quota already exhausted today, skip 2365/2369 and sleep to day boundary.');
+    return sleepToDailyReset();
+  }
   var s = await refreshSnapshot(false);
   if (!aliveFn()) return pausedExit('loot');
   if (!s) return snapshotMissSleep('loot');
@@ -1182,16 +1290,35 @@ async function lootPass() {
   var used = Number(d.lootNum) || 0;
   s.dailyMax = cap;
   s.dailyUsed = used; // 2369 自带权威配额，就地并入快照
-  ensureDay(); // 先对齐日界（hitsToday/拉黑/样本同一口径），再读配额闸
   var left = cap > 0 ? Math.max(0, cap - used) : 0;
   // 配额缺失（cap<=0）与配额耗尽同向处理：宁可不掠，也不能把「没读到上限」判成「无限可掠」而空烧 2375/2370；
-  //   再加一道自计数闸 hitsToday>=left，防「打了不烧 lootNum」的未实证分支形成 5s 死循环。
-  if (!(cap > 0) || left <= 0 || hitsToday >= left) {
+  //   再加一道未入账自计数闸 uncreditedHits>=left，防「打了不烧 lootNum」的未实证分支形成 5s 死循环；
+  //   服务器已入账的攻打不在此计数里，不会与权威 lootNum 双计同一次而把日配额误砍半。
+  // latch 只认「读到上限且确实用完」这一种真耗尽：cap<=0 是读不到（可能本拍畸形，下拍还要再看），
+  //   uncreditedHits 是本地自保计数（不是服务器真相），两者都不得把整日封死。
+  if (!(cap > 0) || left <= 0 || uncreditedHits >= left) {
+    // 日界结算窗（core/day-window.js）：日界刚过的 2369 应答可能还带着上一日的 lootNum，
+    //   「读到耗尽」在窗内正是最典型的假警。窗内既不落 latch 也不睡到日界（那会把这条 lane 封到第二天），
+    //   睡出窗后重发 2369 取证。
+    var settleLeft = msUntilSettled(
+      gameData.serverTime() | 0,
+      dayStartOfReset(gameData.nextDailyResetTs()),
+    );
+    if (settleLeft > 0) {
+      log.info(
+        'quota gate hit inside day settle window (server %d/%d), re-judge. waitMs=%d',
+        used,
+        cap,
+        settleLeft,
+      );
+      return settleLeft;
+    }
+    if (cap > 0 && left <= 0) lootGate.exhausted = true;
     log.debug(
-      'daily loot quota unavailable or exhausted (server %d/%d, hits %d), sleep to day boundary.',
+      'daily loot quota unavailable or exhausted (server %d/%d, uncredited %d), sleep to day boundary.',
       used,
       cap,
-      hitsToday,
+      uncreditedHits,
     );
     return sleepToDailyReset();
   }
@@ -1335,7 +1462,10 @@ async function lootPass() {
     reportId: ack.reportId ? bits.int64Decimal(ack.reportId) : '',
   };
   s.dailyUsed = res.lootToday || s.dailyUsed + 1; // lootNum = 今日已用（权威，胜负都会 +1）
-  hitsToday++; // 自计数不依赖服务器，作为上面那道配额闸的第二只眼
+  // 自计数只记「服务器未入账」的攻打（基线=本轮 2369 的 used）：推进即归零、未推进才 +1。
+  //   入账过的攻打权威 left 已体现，再计一次就是双计，会把日配额 2 误砍成 1。
+  if (res.lootToday > used) uncreditedHits = 0;
+  else uncreditedHits++;
   log.info(
     '2370 result. S%s win=%s winNum=%d lootNum=%d today=%d/%d percent=%d->%d',
     target.sid,
@@ -1363,7 +1493,8 @@ var lootCycle = createCycle({
  * 拉未翻卡位（2385 分页，只取标量 index，按列车 uuid + TTL 缓存）。
  * 未翻位判据（报文实证）：cardInfoList 里已翻项带 reward{itemId,itemCount}+userView，
  *   未翻项**只有 {index}**；盲翻下挑哪个 index 期望值等价，故只关心「哪些位还没人翻」。
- * 缓存必要性：奖池实测 270 张/9 页，每翻一张重拉分页属纯浪费；列表陈旧只会让 2386 被拒一次（被拒后该位已摘掉，下拍自然换下一个）。
+ * 缓存必要性：卡池最多上千张、几十页，每翻一张重拉分页属纯浪费；列表陈旧单点被拒靠摘位自愈，
+ *   连续 159995 达 `FLIP_STALE_MAX` 则由 settlePass 作废缓存立即重拉（不等 TTL）。
  * @param {object} s 快照（用 uuid 发包、shareHave 决定够用即止）
  * @returns {Promise<number[]>} 升序未翻 index；空数组 = 本轮没读到可用卡位（不写缓存）
  */
@@ -1550,8 +1681,28 @@ async function settlePass() {
     return cfg.backoffMs;
   }
   if (!fr.ok) {
+    var frej = rejectText(fr); // 同帧取 key 原文（rejectText 可能回落读池化 data）
     // 极可能是该位刚被全服其他人翻走（未翻位列表是缓存值）：可预期业务拒绝走 info，位已摘掉，下拍换下一个
-    log.info('2386 rejected. index=%d code=%s reason=%s', idx, fr.code, rejectText(fr));
+    log.info('2386 rejected. index=%d code=%s reason=%s', idx, fr.code, frej);
+    var fkey = bits.int64Key(s.settleUuid);
+    if (flipRejectKey !== fkey) {
+      flipRejectKey = fkey; // 换车即新一窗记账
+      flipRejects = 0;
+    }
+    if (frej === ERR_COMMON_PARAM) {
+      // 连拒达阈 = 整份列表已过期（实证 20261229：一份死列表 17 位逐位撞拒，20s/位白耗 5.7 分钟）：
+      //   作废缓存，下拍 loadUnflipped 重拉分页拿新鲜快照，把试错噪音压到阈内
+      if (++flipRejects >= FLIP_STALE_MAX) {
+        cardCache = null;
+        flipRejects = 0;
+        log.info(
+          '2386 param-rejected %d in a row, slot list deemed stale, re-paging next tick.',
+          FLIP_STALE_MAX,
+        );
+      }
+    } else {
+      flipRejects = 0; // 非 159995 的拒因不作列表过期证据
+    }
     return cfg.backoffMs;
   }
   var fd = fr.data || {};
@@ -1566,6 +1717,7 @@ async function settlePass() {
         ? Number(ritems[0].itemId) + 'x' + (Number(ritems[0].itemCount) || 0)
         : '-';
   s.shareHave = Number.isFinite(left) && left >= 0 ? left : Math.max(0, s.shareHave - 1);
+  flipRejects = 0; // 服务器受理即列表仍可信，连拒记账归零
   log.info('2386 flipped. index=%d reward=%s left=%d', idx, got, s.shareHave);
   return HIT_GAP_MS;
 }
@@ -1589,10 +1741,11 @@ function ensureDay() {
   if (blocked.day !== day) blocked = { day: day, uuids: [] };
   if (samples.day !== day) samples = { day: day, list: [] };
   if (refreshDaily.day !== day) refreshDaily = { day: day, spend: 0, count: 0, loaded: false };
-  if (hitsDay !== day) {
-    hitsDay = day;
-    hitsToday = 0;
+  if (uncreditedDay !== day) {
+    uncreditedDay = day;
+    uncreditedHits = 0;
   }
+  if (lootGate.day !== day) lootGate = { day: day, exhausted: false };
   return day;
 }
 
@@ -1900,6 +2053,7 @@ function buildFields() {
       type: 'checkbox',
       section: '自动上车',
       label: '窗内自动上车',
+      hint: '开=上车窗口内自动按下方预设派兵上车；上车后驻留到窗口结束',
       secCollapsible: true,
       secCollapsed: true,
       secSummary: function (c) {
@@ -1920,6 +2074,7 @@ function buildFields() {
       type: 'checkbox',
       section: '窗内刷奖',
       label: '上车后窗内自动刷奖',
+      hint: '首刷免费，其后每次 100 钻，第 6 刷必出传奇；命中或触顶即停。',
       secCollapsible: true,
       secCollapsed: true,
       secSummary: function (c) {
@@ -1928,11 +2083,14 @@ function buildFields() {
         return (GRADE_LABELS[c.refreshGrade] || '不限') + ' · 物品' + n + ' · 开';
       },
     },
+    // 折叠体内按「命中条件 / 停止条件」两个语义块重排（原 _refreshNote 长段拆散各归其主），
+    // 小标题走 note+cls:'pc-fsubhead'（虚线分隔+字阶 base，见 panel-css .pc-fnote.pc-fsubhead）
     {
-      key: '_refreshNote',
+      key: '_refreshHitHead',
       type: 'note',
+      cls: 'pc-fsubhead',
       section: '窗内刷奖',
-      text: '首刷免费，其后每次 100 钻，第 6 刷必出传奇；命中即停。目标=品级与关键物品「且」关系（只设一条则只判该条；全空=不刷）。18:00 发车前 1 分钟留边即停。「关键物品」清单不依赖开关，可随时用「＋添加物品」预先配置。',
+      text: '命中条件',
     },
     {
       key: 'refreshGrade',
@@ -1946,30 +2104,39 @@ function buildFields() {
     },
     {
       key: 'refreshItems',
-      type: 'picklist',
+      type: 'dynlist',
       section: '窗内刷奖',
-      label: '关键物品（池内含任一即命中）',
-      hint: '候选取自奖励预览 ∪ 游戏配置实证全集；与拦截「关注物品」各自独立。清单为空=只按品级判定。',
+      label: '关键物品',
+      addNoun: '物品',
+      hint: '池内含任一即命中；与品级为「且」：只设一条则只判该条，全空=不刷。候选取自奖励预览 ∪ 游戏配置实证全集，与拦截「关注物品」各自独立；清单不依赖开关，可随时预先配置。',
       resolve: lootItemResolve,
       all: refreshCandidateIds,
+      common: TRAIN_ITEM_POOL,
+    },
+    {
+      key: '_refreshStopHead',
+      type: 'note',
+      cls: 'pc-fsubhead',
+      section: '窗内刷奖',
+      text: '停止条件',
     },
     {
       key: 'refreshDiamondCap',
       type: 'number',
       section: '窗内刷奖',
-      label: '今日耗钻上限（累计）',
+      label: '耗钻上限',
       min: 0,
       step: 50,
-      topHint: '跨页面重载累计；余额闸只看钻石本体（背包未开封的钻石道具不算）',
     },
     {
       key: 'refreshMax',
       type: 'number',
       section: '窗内刷奖',
-      label: '今日刷新次数上限',
+      label: '刷新上限',
       min: 1,
       max: 30,
       step: 1,
+      hint: '两项上限均按今日计；耗钻跨页面重载累计，余额闸只看钻石本体（背包未开封道具不算）；18:00 发车前 1 分钟留边即停。',
     },
     {
       key: 'lootEnabled',
@@ -2005,7 +2172,7 @@ function buildFields() {
       min: 1,
       max: 100,
       step: 1,
-      topHint: '只打已被推进过的车',
+      hint: '只打已被推进过的车（防抢别人正在打的头车）',
     },
     {
       key: 'lootPollSec',
@@ -2015,14 +2182,16 @@ function buildFields() {
       min: 15,
       max: 600,
       step: 5,
-      topHint: '行驶段重扫可掠列表的节奏，默认 90',
+      hint: '行驶段重扫可掠列表的节奏，默认 90',
     },
     {
       key: 'lootItems',
-      type: 'picklist',
+      type: 'dynlist',
       section: '自动拦截',
-      label: '关注物品（池内含这些才打）',
-      hint: '候选取自游戏奖励预览；用「＋添加物品」加入关注，奖池命中任一即打；清单为空=不拦。',
+      label: '关注物品',
+      addNoun: '物品',
+      hint: '候选取自游戏奖励预览；池内含关注物品任一则打；清单为空=不拦。',
+      common: TRAIN_ITEM_POOL,
       resolve: lootItemResolve,
       all: rewardPoolIds,
     },
@@ -2047,7 +2216,7 @@ function buildFields() {
 }
 
 /**
- * picklist id 数组归一：只留正整数、保序去重；非数组回 []。
+ * dynlist id 数组归一：只留正整数、保序去重；非数组回 []。
  * @param {Array<string|number>} arr cfg 中的原始 id 数组
  * @returns {number[]}
  */
@@ -2074,11 +2243,11 @@ function normalizeCfg(c) {
     lootEnabled: !!c.lootEnabled,
     lootPreset: Math.min(8, Math.max(1, Number(c.lootPreset) || 1)),
     maxPercent: Math.min(100, Math.max(1, Number(c.maxPercent) || 95)),
-    // picklist：cfg.lootItems 即「已添加」id 数组，MCFG 只做正整数去重保序（供 matchWatchedItem 直接消费）
+    // dynlist：cfg.lootItems 即「已添加」id 数组，MCFG 只做正整数去重保序（供 matchWatchedItem 直接消费）
     lootItems: dedupeIds(c.lootItems),
     settleEnabled: c.settleEnabled !== false,
     lootPollMs: Math.min(600, Math.max(15, Number(c.lootPollSec) || 90)) * 1000,
-    // 窗内刷奖：与 lootItems 同套 picklist 归一，两份清单互相独立
+    // 窗内刷奖：与 lootItems 同套 dynlist 归一，两份清单互相独立
     refreshEnabled: !!c.refreshEnabled,
     refreshGrade: Math.min(5, Math.max(0, Number(c.refreshGrade) || 0)),
     refreshItems: dedupeIds(c.refreshItems),

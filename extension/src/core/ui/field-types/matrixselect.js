@@ -3,7 +3,9 @@
  *
  * 渲染为带行列头的 <table>，每格一枚 <select>；配置值 = {code: mode}（对象）。
  * fd.codes 按行优先排列（每行 cols.length 项），fd.matrix = {cols, rows}，
- * fd.cellOptions = [{value,label}]（每格下拉选项，默认四档）。
+ * fd.cellOptions = [{value,label}]（每格下拉选项，默认四档）；
+ * fd.rowOptions = 按行覆盖的选项数组（可选，缺省回退 cellOptions）；
+ * fd.onCellChange(map, code, mode) = 逐格改值后的可选联动钩子（存在时刷新 DOM 以体现联动/回退）。
  * 全选 → 所有格 mode=1（普通维修），清空 → 所有格 mode=0（不维修）。
  *
  * 依赖面 = dom.js（escAttr）+ ctx；不反查 fields.js/wire.js。
@@ -31,6 +33,7 @@ function render(val, fd, cfg) {
   const matrix = fd.matrix;
   const codes = fd.codes || [];
   const cellOpts = fd.cellOptions || DEFAULT_CELL_OPTS;
+  const rowOpts = Array.isArray(fd.rowOptions) ? fd.rowOptions : null;
   const colCount = matrix.cols.length;
 
   // 标题行
@@ -52,14 +55,20 @@ function render(val, fd, cfg) {
   // 数据行
   const rowCount = matrix.rows.length;
   for (let r = 0; r < rowCount; r++) {
+    const opts = rowOpts && Array.isArray(rowOpts[r]) ? rowOpts[r] : cellOpts;
     html += `<tr><td class="pc-mmtx-row">${escAttr(matrix.rows[r])}</td>`;
     for (let c = 0; c < colCount; c++) {
       const idx = r * colCount + c;
       const code = codes[idx];
       const cur = map[code] != null ? map[code] : 0;
-      // select
-      html += '<td class="pc-mmtx-cell"><select class="pc-mmtx-sel" data-code="' + code + '">';
-      for (const o of cellOpts) {
+      // select：行列头拼无障碍名（批次D-1：矩阵每格 select 原本完全无名）
+      html +=
+        '<td class="pc-mmtx-cell"><select class="pc-mmtx-sel" data-code="' +
+        code +
+        '" aria-label="' +
+        escAttr(matrix.rows[r] + '·' + matrix.cols[c]) +
+        '">';
+      for (const o of opts) {
         html += `<option value="${o.value}"${o.value === cur ? ' selected' : ''}>${escAttr(o.label)}</option>`;
       }
       html += '</select></td>';
@@ -97,6 +106,10 @@ export const matrixselectType = {
         if (!code || isNaN(mode)) return;
         const map = mapOf(ctx);
         map[code] = mode;
+        if (typeof ctx.fd.onCellChange === 'function') {
+          ctx.fd.onCellChange(map, code, mode);
+          ctx.refresh();
+        }
         ctx.commit();
       },
     },

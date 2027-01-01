@@ -341,8 +341,8 @@ test('特惠：0 点字段=1 无今日新鲜凭证 → 照发 9884 由服务器�
   const delay = await deal.cycleRun();
   assert.equal(sent.length, 1);
   assert.equal(sent[0].cmd, 9884);
-  // 领成功后睡到次日日界 + 60s 缓冲
-  assert.equal(delay, (DAY_START + 86400 - NOW) * 1000 + 60000);
+  // 领成功后睡到次日日界 + 结算窗缓冲
+  assert.equal(delay, (DAY_START + 86400 - NOW) * 1000 + 95000);
 });
 
 test('特惠：日戳未过 → 零发包睡到日界（当日不重发）', async () => {
@@ -384,7 +384,7 @@ test('特惠：服务器真拒绝 → 落日戳睡到次日，不逐拍重发', 
   respond = () => ({ ok: false, code: 4, reason: 'already received' });
   const delay = await deal.cycleRun();
   assert.equal(sent.length, 1);
-  assert.equal(delay, (DAY_START + 86400 - NOW) * 1000 + 60000);
+  assert.equal(delay, (DAY_START + 86400 - NOW) * 1000 + 95000);
   sent.length = 0;
   await deal.cycleRun();
   assert.equal(sent.length, 0);
@@ -399,6 +399,16 @@ test('特惠：瞬态未发出（CODE_NOT_SENT）→ 20s 短重试，不落日�
   respond = () => ({ ok: true, code: 0, data: { reward: { items: [] } } });
   await deal.cycleRun();
   assert.equal(sent.length, 2);
+});
+
+test('特惠：日界结算窗内不发 9884，睡到窗末再判', async () => {
+  stub.received = 1; // 昨日 stale「已领」
+  stub.serverTime = DAY_START + 5; // 刚过日界：服务器可能还按昨日额度裁决
+  assert.equal(await deal.cycleRun(), (DAY_START + 90 - (DAY_START + 5)) * 1000);
+  assert.equal(sent.length, 0, '窗内不敲门，免得把昨日拒绝落成今日日戳');
+  stub.serverTime = DAY_START + 100; // 出窗后才发
+  await deal.cycleRun();
+  assert.equal(sent.length, 1);
 });
 
 test('特惠：字段 null/-1（数据未同步/玩法未开）→ 巡检不敲门', async () => {
@@ -429,8 +439,8 @@ test('特惠：落盘日戳同日恢复 → 刷新首拍零发包（「奖励已
     const delay = await deal.cycleRun();
     assert.equal(sent.length, 0);
     assert.ok(delay > 0);
-    // 跨日戳过期 → 新日照旧探测（0 点漏领防护不回退）
-    stub.serverTime = saved.resetTs + 60;
+    // 跨日戳过期 → 新日照旧探测（0 点漏领防护不回退）；睡出结算窗后才发
+    stub.serverTime = saved.resetTs + 120;
     deal.resetForTest();
     sent.length = 0;
     await deal.loadStampForTest();

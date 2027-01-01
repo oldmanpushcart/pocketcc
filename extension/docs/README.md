@@ -20,6 +20,7 @@
 | [core/activity-hub.md](core/activity-hub.md)   | `src/core/activity-hub.js`  | B 原语：活动感知总线（841 快照 + 10904/10912 合并 + 3103 重查），已收口 7 feat + city-award |
 | [core/claim-runner.md](core/claim-runner.md)   | `src/core/claim-runner.js`  | C 原语：活动领取执行器（协议分派/节奏/退避/回执分类），收口 feat 自建退避                   |
 | [core/snapshot-pool.md](core/snapshot-pool.md) | `src/core/snapshot-pool.js` | D 原语：快照观测池（边沿推送即事实、无重放读通道时的入池/键控去重/延迟消耗）                |
+| [core/day-window.md](core/day-window.md)       | `src/core/day-window.js`    | 游戏日「日界结算窗」口径（0 点后 90s 内数据不作数）+ 已接入链台账 + 反模式                |
 | [core/resource.md](core/resource.md)           | `src/core/resource.js`      | 资源田编号真相+只读查询薄底座（groupType/族级天花板/`RESOURCE_MAX_LEVEL`）                  |
 | [core/world-state.md](core/world-state.md)     | `src/core/world/state.js`   | 世界态归一层（Kind/Place/Phase/Gen），为 `world` 门控与跨服图降级提供单一真相               |
 | [core/reactor.md](core/reactor.md)             | `src/core/reactor.js`       | 功能调度中枢：spec 说明书驱动的生命周期装配、门控重算、`ctx.on.*` 退订托管                  |
@@ -51,10 +52,12 @@
 > [`feat-假面舞会.md`](feat-假面舞会.md)（`src/feats/activity/mask-dance/`，2026 万圣节基地宝箱领取，含「协议已实证 + 运行时缺口待探针」的取证状态表）、
 > [`feat-夺宝奇兵.md`](feat-夺宝奇兵.md)（`src/feats/activity/cs-hunt/`，事件/技能/组队/战斗装配四面板的逐行源码核验与方案定稿）、
 > [`feat-领域寻宝礼包.md`](feat-领域寻宝礼包.md)（`src/feats/activity/domain-treasure-gift/`，领域寻宝限购礼包的每日 200 钻石免费礼包自动兑换：9849 PBV2、type_para3 条目与 extra 配额口径、日戳防重与置灰规则）、
+> [`feat-英雄大满贯礼包.md`](feat-英雄大满贯礼包.md)（`src/feats/activity/aureole-gift/`，英雄大满贯「100 钻石特惠礼包」每日兑换：9849 PBV2、para4 条目与 extra 配额口径、截图文案与商店弹层 9623 的区分、日戳防重与置灰规则）、
 > [`快捷攻击-XL2钢铁战车.md`](快捷攻击-XL2钢铁战车.md)（`src/feats/battle/quick-attack/index.js` 注册表 `xl2` 场景，**不是独立 feat**：我方/敌方两个钢铁战车面板按 `_isEnemy` 分流 267/268，含录制逐键对过的载荷表与「未实证项」清单）、
-> [`feat-夺宝飞船轮次.md`](feat-夺宝飞船轮次.md)（`src/feats/system/map/` 夺宝飞船 tab 轮次列，三级时间锚点 139 arrive / 21380 entry / 雪花 t0 + 38/50/61s 区间推算，含外来船锚点覆盖率实测与降级链）。
+> [`feat-夺宝飞船轮次.md`](feat-夺宝飞船轮次.md)（`src/feats/system/map/` 夺宝飞船 tab 轮次列，三级时间锚点 139 arrive / 21380 entry / 雪花 t0 + 38/50/61s 区间推算，含外来船锚点覆盖率实测与降级链）、
+> [`feat-卡车争夺-补打.md`](feat-卡车争夺-补打.md)（`src/feats/player/truck-intercept/index.js` 补打清单增量：与主清单双向互斥的**次优先级清单**，列表命中就地打（rank 排主清单后吃剩余配额）；含 dashcam 实证「6476 只认当前随机列表内 truckId、列表外直发一律 `mail_title10011` 你来晚了」，故原「攒车入池 + 窗口直发」机制已删除（v6 迁移丢弃 `makeupStart`））。
 >
-> [`荒芜冰原-巨熊盛宴.md`](荒芜冰原-巨熊盛宴.md)（CQ26 **BWL 线**「巨熊盛宴」玩法说明，**纯逆向 + 录制实证、未实现 feat**）—— 阶段机（GATHER→FEED→SHOW，22032）+ 融冰 2103 / 小游戏 2129 / 礼盒 2106 / 密礼 2108·22064 / 能量喂养 22044 / **巨熊宝藏**（奖励宝箱 实体 315·2104/2105）逐条协议与实录数值；与采集线（NWL）互斥独立。
+> [`荒芜冰原-巨熊盛宴.md`](荒芜冰原-巨熊盛宴.md)（CQ26 **BWL 线**「巨兽盛宴」玩法说明，feat `cq26Feast` 两腿：礼盒 2106 / 巨熊宝藏 2108）—— 阶段机（GATHER→FEED→SHOW，22032）+ 融冰 2103 / 小游戏 2129 / 能量喂养 22044 / **奖励宝箱**（实体 315；2104/2105 自 2026-12 并入 `cq26WlChest`）逐条协议与实录数值；与采集线（NWL）互斥独立。
 >
 > [`acl-cq26-荒芜冰原.md`](acl-cq26-荒芜冰原.md)（`src/core/acl/game-data.js` 的 NWL 区段，**待实现**）—— 荒芜冰原 2111~2130 / 22071~22077 字段字典与投影契约，含「一个分区只有一种玩法」「`k` 就是 `wkid`」「`todayCanGatherTime` 是剩余、`todayCollectDuration` 是已用」等判据。
 >

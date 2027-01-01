@@ -62,6 +62,8 @@ const IDLE_TICK_MS = 1000 * 60 * 15;
 const RESCAN_MS = 1000;
 /** @type {number} 自动奖励面板展示时长；连续领取 debounce，最后一张展示后再关闭（毫秒） */
 const REWARD_DISMISS_MS = 1200;
+/** @type {number} 「无可领」出口留痕窗口（毫秒）：同一判据在此窗口内只打一条并附被压条数 */
+const SKIP_LOG_MS = 1000 * 60 * 10;
 
 /** @type {object|null} pocketcc.net 网络底座 */
 var net = null;
@@ -585,7 +587,13 @@ async function cycleRun() {
   }
 
   if (!tasks.length && !boxes.length) {
-    log.debug('cmd 315/316 skipped: no claimable daily quest or box.');
+    // 每拍都命中同一判据（无任务无箱），逐拍打是纯回声；档位不变即折叠
+    log.throttled(
+      '315/316:no-claimable',
+      SKIP_LOG_MS,
+      'debug',
+      'cmd 315/316 skipped: no claimable daily quest or box.',
+    );
     return SCAN_TICK_MS;
   }
   if (didClaim) return RESCAN_MS;

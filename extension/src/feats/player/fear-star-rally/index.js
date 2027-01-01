@@ -8,6 +8,8 @@
  *     WorldMapMonsterSearchComponentNew：_residueThorSearchNum 同口径）。计数落 data blob（按日期跳日归零），
  *     面板重载先显示盘上值；激活/重载/跨日各补一次 1026 校正（体力不足也发这一次），
  *     其余运行期仅体力充足、真正要判定余量时才重同步，等待期不发包。
+ *     服务器日切晚于本地 0 点落定（真机实证：00:00:00.001 发起的 1026 仍回昨日 10/10，00:00:04 前后才归零），
+ *     故「睡向下个 0 点」的复检点后移 30s，且 0 点后 10 分钟窗口内的「已满」按 30s 短复检，不锁成今日满额。
  *   战斗预设 —— 单选一个出兵预设 preset（1~8，下拉单选；内部归一化为 0/1 长度池）；该预设本轮无兵则不出兵、等其回城再派。
  *   面板排版 —— 上述四项排成一张表（type:'ctrlrow' + table），与自动打野怪物清单同外观：表头行说明各列含义 + 一行数据（无逐行 checkbox）。
  *
@@ -15,7 +17,8 @@
  *   ① 每日攻打上限 —— 1026 req {} → resp d 含 {thorSearchNum}（今日已搜惧星次数，实录报文实证）；
  *      剩余 = DataConfig 941300 - thorSearchNum（源码 WorldMapMonsterSearchComponentNew：_residueThorSearchNum 同口径）。
  *      剩余≤0 即今日打完、停手等次日。
- *      次数每日 0 点（本地墙钟午夜）刷新：打完即睡向下个 0 点（msToNextMidnight，分块封顶 6h 防漂移），不整夜按 idle 空轮询。
+ *      次数每日 0 点（本地墙钟午夜）刷新：打完即睡向下个 0 点 + 结算余量（msToNextMidnight，分块封顶 6h 防漂移），
+ *      不整夜按 idle 空轮询；0 点后结算窗口内读到满额只当「未确认」，短复检等服务器日切落定。
  *      惧星只能「搜到才能打」，且 906 每搜一次即 +1 thorSearchNum（服务端计数），故本 feat 严格「先判可派再搜」，不为打不掉的点白烧配额。
  *   ② 同一时间只允许一个「我发起的」惧星在集结+行军（直到打完当前这只，游戏才派下一只）：按发起应答的 marchId 认领在途锁 fearStarOut，
  *      打完/从 856 行军列表消失即解锁；加入别人的惧星集结（成员行军）不计入、不受此限（行军队列不限制），故不认领、不阻塞。
@@ -152,6 +155,12 @@ const cfg = {
   dailyCapSleepMaxMs: 1000 * 60 * 60 * 6,
   /** 睡向下个 0 点的单拍下限（毫秒）：临近 0 点时的地板，防紧贴空转（10 秒） */
   dailyCapSleepMinMs: 1000 * 10,
+  /** 0 点日界的结算余量（毫秒）：睡向下个 0 点时把复检点整体后移到「0 点 + 余量」，避开服务器日切尚未落定的窗口（30 秒） */
+  midnightSettleMs: 1000 * 30,
+  /** 0 点后的满额复检窗口（毫秒）：窗口内读到的「次数已满」不可信（可能是昨日计数），按 capSettleRecheckMs 复检（10 分钟） */
+  capSettleWindowMs: 1000 * 60 * 10,
+  /** 0 点后满额复检的间隔（毫秒）：窗口内每次醒来先补一笔 1026 再判（30 秒） */
+  capSettleRecheckMs: 1000 * 30,
 };
 
 /** @type {object|null} 网络底座（promise 封装 pocketcc.net） */
@@ -265,7 +274,7 @@ function normalize(raw) {
  */
 function buildPlanFromPool(presets) {
   for (var i = 0; i < presets.length; i++) {
-    var plan = new Battle().plan().preset(presets[i]).adjust({ autoFill: false }).build();
+    var plan = new Battle().plan().preset(presets[i]).adjust().build();
     if (!plan.armyListNew.length) continue; // 该部队兵已全在外
     if (plan.presetHasHeroes && !plan.heroList.length) continue; // 英雄未释放
     return plan;
@@ -309,6 +318,39 @@ function rollDailyIfNeeded() {
   startupSynced = false; // 跨日归零是本地推断，服务端真值未取过：下一拍补一次 1026 校正
   persistDaily();
   pokePanel();
+}
+
+/**
+ * 本地今日 0 点时刻（毫秒；与 todayKey 的本地日界同源）。
+ * @param {number} [nowMs] 参考时刻（毫秒，缺省当前）
+ * @returns {number}
+ */
+function localDayStartMs(nowMs) {
+  var d = new Date(nowMs == null ? Date.now() : nowMs);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+}
+
+/**
+ * 是否处于 0 点后的结算窗口。服务器日切晚于本地 0 点才落定（真机实证：00:00:00.001 发起的 1026 仍回
+ * thorSearchNum=10，00:00:04 前后才归零），窗口内读到的「次数已满」不可信，须复检而非直接锁到次日。
+ * @returns {boolean}
+ */
+function inDaySettleWindow() {
+  return Date.now() - localDayStartMs() < cfg.capSettleWindowMs;
+}
+
+/**
+ * 内存态是否已有「今日次数耗尽」的结论。日键必须对上今天：1026 应答可能跨 0 点（reqDay 早于今天），
+ * 那一笔是昨日计数，不能拿来判今日满额。
+ * @returns {boolean}
+ */
+function capReached() {
+  return (
+    fearStar.loaded &&
+    fearStar.date === todayKey() &&
+    fearStar.cap > 0 &&
+    fearStar.searchNum >= fearStar.cap
+  );
 }
 
 /**
@@ -402,6 +444,8 @@ function refreshFearStarCount() {
  */
 async function fetchFearStarCount() {
   if (!net) return;
+  // 应答可能跨 0 点（如 23:59:59 发起的启动校正）：计数归属发起时刻的日键，别把昨日计数记成今日
+  var reqDay = todayKey();
   var ret = await net.sendGuarded(
     CMD_GET_JION_ALL_RCTIME,
     {},
@@ -417,7 +461,7 @@ async function fetchFearStarCount() {
   fearStar.searchNum = Number(d.thorSearchNum) | 0;
   var cap = dailyCap();
   if (cap > 0) fearStar.cap = cap;
-  fearStar.date = todayKey();
+  fearStar.date = reqDay;
   fearStar.loaded = true;
   persistDaily();
   pokePanel();
@@ -479,13 +523,30 @@ var cappedToday = false;
 
 /**
  * 距下个本地 0 点（游戏每日刷新惧星攻打次数的时刻）还有多少毫秒。
- * 用本地墙钟（国服=用户本地钟）的次日 00:00:00.000 与当前时刻之差；恒 >0（恰在 0 点时≈24h）。
+ * 用本地墙钟（国服=用户本地钟）的次日 00:00:00.000 与参考时刻之差；恒 >0（恰在 0 点时≈24h）。
+ * @param {number} [fromMs] 参考时刻（毫秒，缺省当前）
  * @returns {number} 毫秒
  */
-function msToNextMidnight() {
-  var d = new Date();
+function msToNextMidnight(fromMs) {
+  var d = new Date(fromMs == null ? Date.now() : fromMs);
   var next = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, 0, 0, 0, 0);
   return next.getTime() - d.getTime();
+}
+
+/**
+ * 满额态（今日次数耗尽）下一次醒来的延迟（毫秒）。
+ * 0 点后的结算窗口内满额只当「未确认」（服务器日切尚未落定，那笔多半还是昨日计数）→ 短间隔复检；
+ * 窗口外睡向下个 0 点 + 结算余量，分块封顶防超长定时器漂移。
+ * @param {number} [nowMs] 参考时刻（毫秒，缺省当前）
+ * @returns {number} 毫秒
+ */
+export function capSleepDelay(nowMs) {
+  var now = nowMs == null ? Date.now() : nowMs;
+  if (now - localDayStartMs(now) < cfg.capSettleWindowMs) return cfg.capSettleRecheckMs;
+  return Math.max(
+    cfg.dailyCapSleepMinMs,
+    Math.min(msToNextMidnight(now) + cfg.midnightSettleMs, cfg.dailyCapSleepMaxMs),
+  );
 }
 
 // ── 候选与派发 ──────────────────────────────────────────────────────
@@ -504,7 +565,12 @@ async function searchPoint(minLevel, maxLevel) {
     pointType: POINT_TYPE,
   });
   var pt = r.point;
-  if (!pt) return null;
+  if (!pt) {
+    // 906 的投递失败/超时在 map.searchPoint 里被吞成 sent:false（骨架永不 reject），此处必须留痕，
+    // 否则「拍子空转」与「确实没怪」在日志里长得一模一样（实证：一周 320 发无应答、零日志线索）。
+    if (r.err) log.warn('906 search failed. lv=%d-%d;err=%s', minLevel, maxLevel, r.err.message);
+    return null;
+  }
   return { x: pt.x | 0, y: pt.y | 0 };
 }
 
@@ -559,19 +625,29 @@ async function createRally(coord, plan) {
  */
 async function cyclePass() {
   cappedToday = false;
+  var settleSynced = false;
   rollDailyIfNeeded();
   if (!dailyHydrated) ensureDailyHydrated();
   maybeStartupSync();
   // 盘上/上次同步已确认今日次数耗尽：直接睡到 0 点，不再发 856/1026（体力不足时也不空转）
-  if (fearStar.loaded && fearStar.cap > 0 && fearStar.searchNum >= fearStar.cap) {
-    backlogActive = false;
-    cappedToday = true;
-    log.debug(
-      'fear-star daily cap reached, idle till midnight. %d/%d',
-      fearStar.searchNum,
-      fearStar.cap,
-    );
-    return;
+  if (capReached()) {
+    // 0 点后的结算窗口里，满额多半是服务端尚未滚完的昨日计数（真机实证：0 点整那笔 1026 仍回 10/10，
+    //   锁成今日满额后会一整天显示「0 次」直到刷新页面）→ 先复检一笔再定，别信窗口内的内存值
+    if (inDaySettleWindow()) {
+      await refreshFearStarCount();
+      settleSynced = true;
+      if (!aliveFn()) return;
+    }
+    if (capReached()) {
+      backlogActive = false;
+      cappedToday = true;
+      log.debug(
+        'fear-star daily cap reached, idle till midnight. %d/%d',
+        fearStar.searchNum,
+        fearStar.cap,
+      );
+      return;
+    }
   }
   if (!MCFG.presets.length) {
     backlogActive = false;
@@ -579,7 +655,7 @@ async function cyclePass() {
     return;
   }
   // 体力闸：读不到（未就绪）本轮不动；不足一次攻打成本则不搜（搜一次烧一次配额）。
-  //   等待期除启动/跨日那一次 1026 校正外，856/1026/906/902/1201 全不发；保持 active 档 30 秒轮询，回体/用药后最迟下一拍接上。
+  //   等待期除启动/跨日 1026 校正与 0 点后满额复检外，856/1026/906/902/1201 全不发；保持 active 档 30 秒轮询，回体/用药后最迟下一拍接上。
   var en = gameData.energy(STAMINA_TYPE);
   var stamina = en ? en.point : null;
   if (stamina == null) {
@@ -604,12 +680,14 @@ async function cyclePass() {
   }
 
   // 游戏侧当日计数/上限：真正要判定余量时才同步（体力不足/在途等待已提前返回，运行期不重复发；
-  //   启动校正那笔单独由 maybeStartupSync 触发，单飞合并）
-  await refreshFearStarCount();
-  if (!aliveFn()) return;
-  if (fearStar.loaded && fearStar.cap > 0 && fearStar.searchNum >= fearStar.cap) {
+  //   启动校正那笔单独由 maybeStartupSync 触发，单飞合并；0 点结算窗口刚复检过就复用那笔）
+  if (!settleSynced) {
+    await refreshFearStarCount();
+    if (!aliveFn()) return;
+  }
+  if (capReached()) {
     backlogActive = false;
-    cappedToday = true; // 交 cycleRun 睡向下个 0 点（游戏每日 0 点刷新次数）
+    cappedToday = true; // 交 cycleRun 睡向下个 0 点（游戏每日 0 点刷新次数；0 点后结算窗口内改短复检）
     log.debug(
       'fear-star daily cap reached, idle till midnight. %d/%d',
       fearStar.searchNum,
@@ -701,8 +779,9 @@ async function cycleRun() {
   //   避免整夜按 idle 每 10 分钟空轮询。此分支优先于 pending/退避（配额未刷新前任何唤醒都是空跑；
   //   但 run/configure 的 cycle.kick 仍会强制跑一轮重判，不受此长睡影响）。
   if (cappedToday) {
-    var toMid = msToNextMidnight();
-    return Math.max(cfg.dailyCapSleepMinMs, Math.min(toMid, cfg.dailyCapSleepMaxMs));
+    // 0 点后的结算窗口内不睡大觉：这一窗的满额可能还是昨日计数，短间隔复检直到服务器归零；
+    //   窗口外睡向下个 0 点 + 结算余量，避开服务器日切尚未落定的瞬时（判据收口 capSleepDelay）
+    return capSleepDelay(Date.now());
   }
   if (rateLimitStreak > 0) {
     return Math.min(

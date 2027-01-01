@@ -68,7 +68,7 @@ const MARCH_TYPE_ATTACK_PLAYER = 13;
  * @type {{shield:number, attack:number, relocate:number, counter:number}}
  */
 const SID = { shield: 1, attack: 2, relocate: 3, counter: 4 };
-/** @type {Object<number,string>} 数字 id → 中文标签（面板 sortlist resolve + 决策日志 decision 名） */
+/** @type {Object<number,string>} 数字 id → 中文标签（面板 dynlist·sortable resolve + 决策日志 decision 名） */
 const STRATEGY_LABEL = { 1: '自动开盾', 2: '绕后攻击', 3: '迁城逃避', 4: '原地反击' };
 /** 全量策略 id（order 规整时的补全基准） */
 const ALL_SIDS = [SID.shield, SID.attack, SID.relocate, SID.counter];
@@ -510,8 +510,9 @@ async function strategyAttack(snap) {
         'enemy base in zone ' + offz + ', not current zone, cross-zone unreachable, defer flank',
       stop: false,
     };
-  // 显式 autoFill:false：满编闸要识别残阵（补位会把残阵补成满编而绕过闸门）
-  var marchData = new Battle().plan().preset(cfg.preset).adjust({ autoFill: false }).build();
+  // 缺格补同军种低级兵（core/battle.js 缺省口径）：残阵用同军种低级兵补满再反击，
+  // 满编闸就按「补位后会不会满编」判——补得出满编才动手
+  var marchData = new Battle().plan().preset(cfg.preset).adjust().build();
   if (!marchData.armyListNew.length)
     return {
       result: 'fail',
@@ -664,8 +665,9 @@ async function strategyCounter(snap) {
         'enemy base in zone ' + offz + ', not current zone, cross-zone unreachable, defer counter',
       stop: false,
     };
-  // 显式 autoFill:false：满编闸要识别残阵（补位会把残阵补成满编而绕过闸门）
-  var marchData = new Battle().plan().preset(cfg.preset).adjust({ autoFill: false }).build();
+  // 缺格补同军种低级兵（core/battle.js 缺省口径）：残阵用同军种低级兵补满再反击，
+  // 满编闸就按「补位后会不会满编」判——补得出满编才动手
+  var marchData = new Battle().plan().preset(cfg.preset).adjust().build();
   if (!marchData.armyListNew.length)
     return {
       result: 'fail',
@@ -896,13 +898,13 @@ function run(ctx) {
   );
 }
 
-/** multiopts / sortlist 的策略选项（数值 id ↔ 中文名） */
+/** multiopts / dynlist·sortable 的策略选项（数值 id ↔ 中文名） */
 const STRATEGY_OPTIONS = ALL_SIDS.map(function (id) {
   return { value: id, label: STRATEGY_LABEL[id] };
 });
 /** 绕后攻击 / 原地反击 战斗预设下拉（1..8） */
 const PRESET_OPTIONS = battlePresetOptions();
-/** sortlist 行标签解析：id → [{id,name}] */
+/** dynlist·sortable 行标签解析：id → [{id,name}] */
 function strategyResolve(id) {
   var n = Number(id);
   return [{ id: n, name: STRATEGY_LABEL[n] || String(id) }];
@@ -952,7 +954,8 @@ reactor.register({
     },
     {
       key: 'order',
-      type: 'sortlist',
+      type: 'dynlist',
+      sortable: true,
       label: '生效顺序',
       resolve: strategyResolve,
       all: function () {

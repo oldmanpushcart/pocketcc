@@ -67,6 +67,12 @@ const TASK_RECEIVE = 'RECEIVE';
 const TASK_APPLY = 'APPLY';
 
 /**
+ * @type {number} 「循环态不动作」出口留痕窗口（毫秒）：同一判据在此窗口内只打一条并附被压条数。
+ *   本 feat 每拍都会撞上「还在帮」「已入队」这类稳定判据，逐拍打就是纯回声。
+ */
+const SKIP_LOG_MS = 10 * 60 * 1000;
+
+/**
  * 配置项
  * @type {object}
  */
@@ -227,7 +233,10 @@ function produce() {
       }
     } else {
       var inflight = selfHelpList[0];
-      log.debug(
+      log.throttled(
+        'self-progress:' + inflight.HelpCount + '/' + inflight.MaxCount,
+        SKIP_LOG_MS,
+        'debug',
         'self help in progress, wait next tick. progress=%s/%s',
         inflight.HelpCount,
         inflight.MaxCount,
@@ -265,7 +274,13 @@ function produce() {
  */
 function enqueue(task) {
   if (hasQueued(task.kind)) {
-    log.debug('task already queued, skip. kind=%s', task.kind);
+    log.throttled(
+      'queued:' + task.kind,
+      SKIP_LOG_MS,
+      'debug',
+      'task already queued, skip. kind=%s',
+      task.kind,
+    );
     return;
   }
   queue.push(task);
@@ -723,10 +738,20 @@ function install(ctx) {
  */
 function onHelpUpdate() {
   if (isIdleNow()) {
-    log.debug('help push in idle window, skip kick.');
+    noteIdleSkip();
     return;
   }
   cycle.kick();
+}
+
+/**
+ * idle 窗口跳过 kick 的留痕：逐 push 打一行（实录 12/26-1/1 单账号 3,200~3,700 行/天）既无信息量，
+ *   又与其它模块交错导致 log-collect 的连续折叠完全失效；改由 log.throttled 按窗口聚合，
+ *   跨窗口首条附上被压条数。
+ * @returns {void}
+ */
+function noteIdleSkip() {
+  log.throttled('idle-kick', SKIP_LOG_MS, 'debug', 'help push in idle window, skip kick.');
 }
 
 /**

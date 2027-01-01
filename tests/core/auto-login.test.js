@@ -25,7 +25,8 @@ function replyBridge(msg, result) {
 
 /**
  * 构造无浏览器环境下的最小全局桩；window.location.search 决定 auto-login 的 LOGIN_MODE。
- * @param {{search?: string}} [opt]
+ * opt.require 为真时接管 __require（模拟游戏更新后模块缺失/晚注册），签名 (name, mods)。
+ * @param {{search?: string, require?: function(string, object):*}} [opt]
  * @returns {{localStore: object, core: object}}
  */
 function installEnv(opt) {
@@ -73,8 +74,10 @@ function installEnv(opt) {
       Utf8: { stringify: (buf) => buf.toString('utf8') },
     },
   };
-  globalThis.__require = (name) =>
-    ({ PlatformCore: { instance: core }, LocalStorageUtils: localStore })[name] || null;
+  globalThis.__require = (name) => {
+    const mods = { PlatformCore: { instance: core }, LocalStorageUtils: localStore };
+    return o.require ? o.require(name, mods) : mods[name] || null;
+  };
   return { localStore, core };
 }
 
@@ -139,6 +142,38 @@ test('cred-refresh：QQ 登录带 webgameqqCode，非 QQ 新鲜登录清空旧 c
   } finally {
     onPostMessage = null;
   }
+});
+
+test('符号未就绪：安装不抛错，定时重试后补装入口', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let ready = false;
+  const env = installEnv({
+    search: '',
+    require: (name, mods) => (ready ? mods[name] || null : null),
+  });
+  const mod = await import('../../extension/src/core/auto-login.js?case=symbol-retry');
+  assert.doesNotThrow(() => mod.installAutoLogin(), '符号缺失不得把启动链带走');
+  const token = Buffer.from('30201,webgame,acct,issued', 'utf8').toString('base64');
+
+  // 未就绪期间不得安装任何入口
+  env.core.saveServerToken(token);
+  assert.equal(env.localStore.get('app_serverToken'), undefined);
+
+  // 模块晚注册后自动重试补装
+  ready = true;
+  t.mock.timers.tick(2000);
+  env.core.saveServerToken(token);
+  assert.equal(env.localStore.get('app_serverToken'), token);
+});
+
+test('单个入口缺失只降级该项：其余入口照常安装', async () => {
+  const env = installEnv({ search: '' });
+  delete env.core.setServerListParam;
+  const mod = await import('../../extension/src/core/auto-login.js?case=partial-hook');
+  assert.doesNotThrow(() => mod.installAutoLogin());
+  const token = Buffer.from('30201,webgame,acct,issued', 'utf8').toString('base64');
+  env.core.saveServerToken(token);
+  assert.equal(env.localStore.get('app_serverToken'), token, 'saveServerToken 镜像必须仍然生效');
 });
 
 test('cred-refresh：正常回放带上缓存 code， replay 读不到 code 时不携带旧快照', async () => {

@@ -8,9 +8,12 @@
  *      npm run verify:hero-recruit
  *
  * 校验维度（真人录制对齐 feat 同一份协议字典）：
- *   D1 写请求载荷逐键形态（HARD）：862 req = {extractId,num:1,useDiamond:false,isFree,useHaveNum:false}，两形态皆合法——
- *      免费单抽 isFree:true 且 extractId ∈ 支持池 {1,2,4}；券消耗单抽 isFree:false 且 extractId=2（高级池券补，
- *      报文实证 rec/14179309129759/dashcam-rec-20261227T222810-…part.ndjson）。逐键核对录制，杜绝误发钻石/连抽/非支持池。
+ *   D1 写请求载荷逐键形态（HARD）：862 req 三形态皆合法——
+ *      免费单抽 {extractId,num:1,useDiamond:false,isFree:true,useHaveNum:false}，extractId ∈ 支持池 {1,2,4}；
+ *      军级免费五连 num:5（isFree:true、useDiamond/useHaveNum:false），仅 extractId ∈ {1,4}——游戏
+ *        getIsCanHeroFreeRecuitSweep 只把「剩余免费恰 5」的单抽改写成 num:5，分支集合 [1,4,200] 中 200 不在支持池；
+ *      高级池券消耗单抽 isFree:false 且 extractId=2（报文实证 rec/14179309129759/dashcam-rec-20261227T222810-…part.ndjson）。
+ *      逐键核对录制，杜绝误发钻石/非支持池/其他连抽档。
  *   D2 发送通道（HARD）：861/862 req 的 dir 恒 = 'req:send'（V1 旧 JSON 链路，对齐 feat net.send 直发）
  *   D3 861 免费态可读（HARD）：861 应答体直含 hero1FreeTodayNum / hero2FreeEndTime / heroSkillFreeEndTime /
  *      hero2Today 四键（免费判据 + 券补日计判据的输入源）；缺任一即判负。
@@ -19,6 +22,7 @@
  *   D5 池覆盖（观察）：本录制实领到的 extractId 集，验证普通(1)/高级(2)/技能研究(4) 三池均被覆盖（用户诉求）。
  *   D6 领取时机复核（观察·SOFT）：对免费形态且 extractId∈{1,2}，回溯「该笔之前最近一次 861 快照」，
  *      用与 feat 同构的可领判据（now≈请求 ts/1000）复核是否确有免费；券消耗抽不受免费冷却约束，单独计数跳过；
+ *      军级五连（num=5）绕过 `*FreeEndTime` 且资格是客户端态，单独计数跳过（不拿旧镜像冒充判据）；
  *      技能(4) 的每日上限来自 DATACONFIG(20009)、
  *      录制不含→无法判定。只报量级不判负（客户端 ms 与服务端秒有漂移，且真人可能在同快照上多点一次）。
  *
@@ -43,6 +47,7 @@ const EXTRACT_NORMAL = C.EXTRACT_NORMAL; // 1
 const EXTRACT_ADVANCED = C.EXTRACT_ADVANCED; // 2
 const EXTRACT_SKILL = C.EXTRACT_SKILL; // 4
 const SUPPORTED_EXTRACTS = new Set(C.SUPPORTED_EXTRACTS); // {1,2,4}
+const FREE_SWEEP_DRAWS = C.FREE_SWEEP_DRAWS; // 5：军级免费五连的 num 值
 
 /** 862 req 期望键集（排序） */
 const EXPECT_KEYS = ['extractId', 'isFree', 'num', 'useDiamond', 'useHaveNum'];
@@ -58,6 +63,8 @@ function keysOf(o) {
 /**
  * 可领判据镜像（与 feat index.js 同源，now=客户端秒近似）：
  *   普通=剩余次数>0 且免费时刻已过；高级=hero2FreeEndTime 落在过去（epoch 秒，>0）；技能=已用<上限（上限不可得→交调用方判无法判定）。
+ *   军级免费五连（num=5）不受此镜像约束：游戏该分支绕过 `*FreeEndTime`，且资格（task_relax_recruit + 军级门槛）
+ *   是客户端 UserData 态、录制里没有，故由调用方单独跳过，不拿旧镜像冒充判据。
  * @param {number} extractId 池号
  * @param {object} snap 861 应答体
  * @param {number} nowSec 秒
@@ -164,6 +171,7 @@ export default {
     {
       let pass = 0;
       let fail = 0;
+      let sweep = 0;
       const samples = [];
       for (const w of S.claims) {
         const keyOk =
@@ -181,24 +189,36 @@ export default {
           );
           continue;
         }
-        const singleNoExtra = w.num === 1 && w.useDiamond === false && w.useHaveNum === false;
-        if (w.isFree === true && singleNoExtra) {
+        const noExtra = w.useDiamond === false && w.useHaveNum === false;
+        if (w.isFree === true && noExtra && w.num === 1) {
           pass++;
           continue;
         }
-        if (w.isFree === false && singleNoExtra && w.extractId === EXTRACT_ADVANCED) {
+        // 军级免费五连：同一条 862 只把 num 改 FREE_SWEEP_DRAWS，且只有 doRecruit 分支集合 [1,4,200]
+        //  里、本 feat 支持的普通(1)/技能(4) 能触发（200 不在支持池，不在此放行）。
+        if (
+          w.isFree === true &&
+          noExtra &&
+          w.num === FREE_SWEEP_DRAWS &&
+          (w.extractId === EXTRACT_NORMAL || w.extractId === EXTRACT_SKILL)
+        ) {
+          sweep++;
+          pass++;
+          continue;
+        }
+        if (w.isFree === false && noExtra && w.num === 1 && w.extractId === EXTRACT_ADVANCED) {
           pass++; // 券消耗单抽：仅高级池合法（feat topUpAdvanced 唯一券路径）
           continue;
         }
         fail++;
         samples.push(
-          `ts=${w.t} extractId=${w.extractId} 非「免费单抽/高级券单抽」形态 num=${w.num} useDiamond=${w.useDiamond} isFree=${w.isFree} useHaveNum=${w.useHaveNum}`,
+          `ts=${w.t} extractId=${w.extractId} 非「免费单抽/军级免费五连/高级券单抽」形态 num=${w.num} useDiamond=${w.useDiamond} isFree=${w.isFree} useHaveNum=${w.useHaveNum}`,
         );
       }
       if (!S.claims.length) rep.check('本场无 862 写样本，不判定载荷形态', D1, 0, 0, 1, []);
       else
         rep.check(
-          '862 req={extractId,num:1,useDiamond:false,isFree,useHaveNum:false}：isFree:true 任意支持池 / isFree:false 仅 extractId=2（券补）',
+          `862 req={extractId,num,useDiamond:false,isFree,useHaveNum:false}：免费 num∈{1,${FREE_SWEEP_DRAWS}}（num=${FREE_SWEEP_DRAWS} 仅 extractId∈{${EXTRACT_NORMAL},${EXTRACT_SKILL}}）/ isFree:false 仅 extractId=2 单抽（券补）；军级五连 ${sweep} 笔`,
           D1,
           pass,
           fail,
@@ -293,6 +313,7 @@ export default {
       let mismatch = 0;
       let unknown = 0;
       let ticket = 0;
+      let sweepSkip = 0;
       const samples = [];
       for (const w of S.claims) {
         if (w.extractId === EXTRACT_SKILL) {
@@ -301,6 +322,10 @@ export default {
         }
         if (w.isFree !== true) {
           ticket++; // 券消耗抽不占免费冷却，免费时机复核不适用
+          continue;
+        }
+        if (w.num === FREE_SWEEP_DRAWS) {
+          sweepSkip++; // 军级五连绕过 *FreeEndTime，旧镜像判不了
           continue;
         }
         const nowSec = Math.floor(w.t / 1000);
@@ -318,7 +343,7 @@ export default {
           );
         }
       }
-      if (!judged && !unknown) {
+      if (!judged && !unknown && !sweepSkip) {
         rep.check(
           ticket ? `本场仅券抽 ${ticket} 笔，免费时机复核不适用` : '无可判时机的 862 写样本',
           D6,
@@ -329,11 +354,11 @@ export default {
         );
       } else {
         rep.check(
-          `可复核时机 ${judged} 笔，时机不符 ${mismatch}、无法判定(技能缺上限/无前置 861) ${unknown}、券抽跳过 ${ticket}`,
+          `可复核时机 ${judged} 笔，时机不符 ${mismatch}、无法判定(技能缺上限/无前置 861) ${unknown}、券抽跳过 ${ticket}、军级五连跳过 ${sweepSkip}`,
           D6,
           0,
           0,
-          judged + unknown,
+          judged + unknown + sweepSkip,
           samples.length ? samples : ['now 取请求 ts/1000 近似；与服务端秒存在漂移，仅作量级参考'],
         );
       }

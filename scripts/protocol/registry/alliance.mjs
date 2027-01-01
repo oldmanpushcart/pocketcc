@@ -325,6 +325,50 @@ export default [
     ],
   },
   {
+    cmd: 12000,
+    dir: 'S2C',
+    note: 'push 集结成员/实占更新（整行载荷，与成员加入 1:1；游戏 UpdateSingleAlliacneAssemlyData 整行替换，延迟加入的余位账本更新源）',
+    src: '逆向源码 ResponseRegister.AddFunc(PUSH_ALLIANCE_Assembly, PushAllianceAssemblyChange) → UserData.UpdateSingleAlliacneAssemlyData；dashcam 20261107 实证 marchState=0、members 递增',
+    fields:
+      'teamId,itemId,pointType,marchType,marchState,members[],rallySize,rallyCapacity,expireTime',
+    usages: [
+      {
+        name: 'CMD_PUSH_ASSEMBLY',
+        feat: 'alliance-rally',
+        file: 'feats/alliance/alliance-rally/constants.js',
+      },
+    ],
+  },
+  {
+    cmd: 12001,
+    dir: 'S2C',
+    note: 'push 集结删除（载荷只有 teamId；游戏 DelSingleAlliacneAssemlyData 从列表剔除，余位账本留墓碑）',
+    src: '逆向源码 ResponseRegister.AddFunc(PUSH_ALLIANCE_Assembly_DEL, PushAllianceAssemblyDel) → UserData.DelSingleAlliacneAssemlyData(t.teamId)',
+    fields: 'teamId',
+    usages: [
+      {
+        name: 'CMD_PUSH_ASSEMBLY_DEL',
+        feat: 'alliance-rally',
+        file: 'feats/alliance/alliance-rally/constants.js',
+      },
+    ],
+  },
+  {
+    cmd: 12002,
+    dir: 'S2C',
+    note: 'push 集结发车（整行载荷 + arriveTime，marchState 转 1；余位账本的「已发车」判据源）',
+    src: '逆向源码 ResponseRegister.AddFunc(PUSH_ALLIANCE_Assembly_Success, PushAllianceAssemblyArrival) → UserData.UpdateSingleAlliacneAssemlyData；dashcam 20261107 实证 marchState=1、members=5 满员',
+    fields:
+      'teamId,itemId,pointType,marchType,marchState,arriveTime,members[],rallySize,rallyCapacity,expireTime',
+    usages: [
+      {
+        name: 'CMD_PUSH_ASSEMBLY_STARTED',
+        feat: 'alliance-rally',
+        file: 'feats/alliance/alliance-rally/constants.js',
+      },
+    ],
+  },
+  {
     cmd: 12003,
     dir: 'S2C',
     note: 'push 联盟集结创建（快照池 offer 的触发源）',

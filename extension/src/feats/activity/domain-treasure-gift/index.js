@@ -38,6 +38,13 @@ import { bus, EVT } from '../../../core/bus.js';
 
 import { ACTIVITY_TYPE_DOMAIN_TREASURE, CMD_ACTIVITY_GOLD_BUY_ITEM } from './constants.js';
 import { activityWindowOpen, pickFreeGiftEntry, readRemaining } from './model.js';
+import {
+  DAY_SETTLE_SEC,
+  authoritySinceMs,
+  dayStartOf as dayStartOfReset,
+  inSettleWindow,
+  msUntilSettled,
+} from '../../../core/day-window.js';
 
 /** @type {ReturnType<createLog>} 模块日志器（tag=DOMAIN-TREASURE-GIFT） */
 const log = createLog('DOMAIN-TREASURE-GIFT');
@@ -48,8 +55,17 @@ const behavior = createBehaviorLog('domainTreasureGift');
 /** @type {number} 数据未就绪/活动不在期时的巡检间隔（毫秒） */
 const IDLE_TICK_MS = 1000 * 60 * 15;
 
-/** @type {number} 0 点日界后的结算抖动余量（毫秒），让当日配额重置先落定 */
-const RESET_BUFFER_MS = 1000 * 60;
+/** @type {number} 日界结算窗（毫秒）：日界后这么久内到手的次数不作数（口径见 core/day-window.js） */
+const RESET_SETTLE_MS = DAY_SETTLE_SEC * 1000;
+
+/** @type {number} 结算窗外的额外抖动（毫秒），错开各 feat 同时唤醒 */
+const SETTLE_JITTER_MS = 1000 * 5;
+
+/** @type {number} 证据陈旧时的探证间隔（毫秒）：拉一次 3103 后再判 */
+const SETTLE_RETRY_MS = 1000 * 30;
+
+/** @type {number} 证据陈旧时的探证次数上限，超过则按「不锁天」降级处理 */
+const SETTLE_RETRY_MAX = 8;
 
 /** @type {number} 瞬态未发出（CODE_NOT_SENT：同 cmd 在途/超时）的短重试间隔（毫秒） */
 const TRANSIENT_RETRY_MS = 1000 * 20;
@@ -59,6 +75,12 @@ const REJECT_RETRY_MS = 1000 * 60 * 5;
 
 /** @type {number} 同一日连续业务拒绝达到该次数才落日戳（防瞬态拒绝白丢一天，也不会每日反复弹提示） */
 const REJECT_LATCH_COUNT = 2;
+
+/** @type {number} 被拒日戳后的当日复核上限：超过则彻底放弃当天，不再自行尝试 */
+const REJECT_LATCH_MAX = 4;
+
+/** @type {number} 被拒日戳后的复核间隔（毫秒）：只在拿到当日权威次数>0 时才再试一次 */
+const QUOTA_REEVAL_MS = 1000 * 60 * 30;
 
 /** @type {number} hub 兜底全量扫描档位（毫秒）：推送为主，扫描为兜底对账 */
 const SCAN_TICK_MS = 1000 * 60 * 5;
@@ -92,6 +114,9 @@ var rejectStreak = 0;
 
 /** @type {number} 业务拒绝后的最早重试服务器秒（0=无等待） */
 var rejectRetryAt = 0;
+
+/** @type {number} 日界后「次数证据陈旧」的连续探证次数（跨日/拿到权威证据清零） */
+var staleTries = 0;
 
 /** @type {Promise<void>|null} run() 发起的日戳回读（cycle 每拍先 await，防首拍抢跑发包） */
 var stampLoad = null;
@@ -130,15 +155,59 @@ function nextResetOf(nowSec) {
 }
 
 /**
- * 睡到下一个服务器 0 点日界 + 结算缓冲。
+ * 当前所在游戏日的日界秒（服务器秒；不可用返回 0）。
+ * @param {number} nowSec 当前服务器秒
+ * @returns {number}
+ */
+function dayStartOf(nowSec) {
+  return dayStartOfReset(nextResetOf(nowSec));
+}
+
+/**
+ * 睡到下一个服务器 0 点日界 + 结算窗（数据落定后再动，见 core/day-window.js）。
  * @param {number} nowSec 当前服务器秒
  * @returns {number} 毫秒
  */
 function sleepToReset(nowSec) {
   var next = nextResetOf(nowSec);
   if (!next) return IDLE_TICK_MS;
-  var left = (next - nowSec) * 1000 + RESET_BUFFER_MS;
+  var left = (next - nowSec) * 1000 + RESET_SETTLE_MS + SETTLE_JITTER_MS;
   return left > 0 ? left : IDLE_TICK_MS;
+}
+
+/**
+ * 配额证据是否为「当日权威」：该 extra 字段的取数时刻必须落在日界结算窗之后。
+ * 日界刚过时快照里的次数往往是昨天的（dashcam 实证：841 回 0、267ms 后 10912 回 1），
+ * 这种陈旧证据既不能判「已兑」，也不该拿来下单。
+ * @param {object} activity 活动快照
+ * @param {string} field 判据所用 extra 字段名（readRemaining 回填）
+ * @param {number} dayStart 本日日界（服务器秒）
+ * @param {number} nowSec 当前服务器秒
+ * @returns {boolean}
+ */
+function quotaEvidenceFresh(activity, field, dayStart, nowSec) {
+  var since = authoritySinceMs(dayStart, nowSec);
+  if (!isFinite(since)) return false;
+  var at = activityHub.extraFieldAt(activity.id, field);
+  return at > 0 && at >= since;
+}
+
+/**
+ * 主动拉一次权威快照（推拉结合的「拉」）：3103 单活动重查，失败不影响本轮结论。
+ * @param {object} activity 活动快照
+ */
+function pullActivity(activity) {
+  if (!activity) return;
+  try {
+    var p = activityHub.refresh(activity.id);
+    if (p && typeof p.catch === 'function') {
+      p.catch(function () {
+        /* 拉失败留给下一拍/兜底扫描 */
+      });
+    }
+  } catch (e) {
+    /* 拉取异常不阻断调度 */
+  }
 }
 
 /**
@@ -151,12 +220,15 @@ function clearExpiredDay(nowSec) {
     claimedToday = false;
     rejectStreak = 0;
     rejectRetryAt = 0;
+    staleTries = 0;
     log.debug('new server day; resolved stamp expired.');
   }
 }
 
 /**
- * 回读落盘日戳（run() 发起；仅未过期才恢复，跨日自动作废；读失败按无日戳尽力而为）。
+ * 回读落盘日戳（run() 发起；仅「同一天且未过期」才恢复，跨日自动作废；读失败按无日戳尽力而为）。
+ * dayStart 是日戳的归属日：0 点竞态误落的戳不会被恢复，否则一次误判会跨重启锁死一整天。
+ * 旧格式（无 dayStart）一律丢弃。
  * @returns {Promise<void>}
  */
 function loadStamp() {
@@ -166,13 +238,27 @@ function loadStamp() {
     })
     .then(function (v) {
       var ts = Number(v && v.resetTs) || 0;
+      var stampDay = Number(v && v.dayStart) || 0;
       var now = serverNow();
-      if (ts > 0 && now > 0 && now < ts) {
-        resolvedResetTs = ts;
-        claimedToday = !!(v && v.claimed);
-        log.debug('restored resolved stamp. resetTs=%d;claimed=%s', ts, claimedToday);
-        bus.emit(EVT.UI_REFRESH);
+      var today = dayStartOf(now);
+      if (!(ts > 0 && now > 0 && now < ts)) return;
+      if (!stampDay) {
+        log.debug('stamp without dayStart discarded. resetTs=%d', ts);
+        return;
       }
+      if (!today || stampDay !== today) {
+        log.debug(
+          'stamp from another day discarded. stampDay=%d;today=%d;claimed=%s',
+          stampDay,
+          today,
+          !!(v && v.claimed),
+        );
+        return;
+      }
+      resolvedResetTs = ts;
+      claimedToday = !!(v && v.claimed);
+      log.debug('restored resolved stamp. resetTs=%d;claimed=%s', ts, claimedToday);
+      bus.emit(EVT.UI_REFRESH);
     })
     .catch(function (err) {
       log.warn('stamp load failed: %s', err && err.message);
@@ -181,6 +267,7 @@ function loadStamp() {
 
 /**
  * 落盘「今日已解决」日戳（兑换成功 claimed=true；被拒/配额耗尽 claimed=false），刷新后同日零发包。
+ * dayStart 随戳落盘，跨日/换设备恢复时用来校验归属日。
  * @param {number} nowSec 当前服务器秒
  * @param {boolean} claimed 今日是否真正兑成
  */
@@ -188,8 +275,13 @@ function markResolved(nowSec, claimed) {
   var next = nextResetOf(nowSec);
   resolvedResetTs = next || nowSec + 86400;
   claimedToday = !!claimed;
+  var stampDay = dayStartOf(nowSec);
   try {
-    var op = storage.data.set(STAMP_KEY, { resetTs: resolvedResetTs, claimed: claimedToday });
+    var op = storage.data.set(STAMP_KEY, {
+      resetTs: resolvedResetTs,
+      claimed: claimedToday,
+      dayStart: stampDay,
+    });
     if (op && typeof op.catch === 'function') {
       op.catch(function (err) {
         log.warn('stamp persist failed: %s', err && err.message);
@@ -308,7 +400,10 @@ export function statusText() {
     if (!entry) return '';
     var rem = readRemaining(activity, entry.index);
     if (!rem.known) return '';
-    return rem.count > 0 ? '可兑' : '已兑';
+    if (rem.count > 0) return '可兑';
+    // 次数=0 但字段是日界前的旧值时不显示「已兑」——那正是 0 点竞态最容易误报的时刻
+    if (!quotaEvidenceFresh(activity, rem.field, dayStartOf(now), now)) return '';
+    return '已兑';
   } catch (e) {
     return '';
   }
@@ -366,18 +461,65 @@ export async function cycleRun() {
     return IDLE_TICK_MS;
   }
   if (resolvedResetTs && now < resolvedResetTs) {
-    return sleepToReset(now);
+    // 兑成的日戳睡到下一日界；只有「被拒/放弃」的日戳才低频复核——
+    // 否则一次 0 点瞬态拒绝会把当天白白锁死。
+    if (claimedToday || rejectStreak >= REJECT_LATCH_MAX) return sleepToReset(now);
+    return QUOTA_REEVAL_MS;
   }
+
+  // 日界结算窗：窗内快照里的次数很可能还是昨天的（dashcam 实证 841 回 0、267ms 后 10912 回 1），
+  // 一律不据此下结论，先拉一次权威重查，睡到窗末再判。
+  var dayStart = dayStartOf(now);
+  if (inSettleWindow(now, dayStart)) {
+    var settleLeft = msUntilSettled(now, dayStart);
+    log.debug(
+      'skip: day settle window, pull authoritative. activityId=%s;left=%dms',
+      activity.id,
+      Math.round(settleLeft),
+    );
+    pullActivity(activity);
+    return settleLeft + SETTLE_JITTER_MS;
+  }
+
   var rem = readRemaining(activity, entry.index);
   if (!rem.known) {
     log.debug('skip: quota not synced yet. activityId=%s;index=%d', activity.id, entry.index);
     return IDLE_TICK_MS;
   }
+  if (!quotaEvidenceFresh(activity, rem.field, dayStart, now)) {
+    // 证据是日界前的旧字段（值可能是昨天的 0 或昨日余量）：继续探证，绝不据此锁天。
+    staleTries++;
+    log.debug(
+      'skip: quota evidence stale. activityId=%s;field=%s;count=%d;try=%d',
+      activity.id,
+      rem.field,
+      rem.count,
+      staleTries,
+    );
+    pullActivity(activity);
+    if (staleTries <= SETTLE_RETRY_MAX) return SETTLE_RETRY_MS;
+    if (rem.count <= 0) {
+      log.warn(
+        'quota evidence still stale after %d tries; keep polling, do not latch. activityId=%s',
+        staleTries,
+        activity.id,
+      );
+      return IDLE_TICK_MS;
+    }
+    log.warn(
+      'quota evidence stale but count>0 after %d tries; proceed on server verdict. activityId=%s',
+      staleTries,
+      activity.id,
+    );
+  } else {
+    staleTries = 0;
+  }
   if (rem.count <= 0) {
     log.info(
-      'free gift quota exhausted, mark done for today. activityId=%s;index=%d',
+      'free gift quota exhausted (authoritative), mark done for today. activityId=%s;index=%d;field=%s',
       activity.id,
       entry.index,
+      rem.field,
     );
     markResolved(now, true);
     return sleepToReset(now);
@@ -412,7 +554,9 @@ export async function cycleRun() {
     var afterNow = serverNow() || now;
     rejectStreak = 0;
     rejectRetryAt = 0;
-    markResolved(afterNow, true);
+    staleTries = 0;
+    // 以「发起购买那一刻」的日界锚定：应答若跨过 0 点，用应答时刻会把戳记到再下一天，白锁一整天
+    markResolved(now, true);
     var items = rewardBrief(ret.data);
     log.info(
       'cmd %d buy ok. activityId=%s;index=%d;price=%d;reward=%s',
@@ -423,6 +567,10 @@ export async function cycleRun() {
       items || '-',
     );
     behavior.ok(items ? '已兑换领域寻宝免费礼包：' + items : '已兑换领域寻宝免费礼包');
+    if (dayStartOf(afterNow) !== dayStart) {
+      log.debug('buy ack crossed day boundary; re-evaluate new day shortly.');
+      return SETTLE_RETRY_MS;
+    }
     return sleepToReset(afterNow);
   }
 
@@ -511,6 +659,7 @@ function run(ctx) {
   claimedToday = false;
   rejectStreak = 0;
   rejectRetryAt = 0;
+  staleTries = 0;
   stampLoad = loadStamp();
   if (unwatchHub) unwatchHub();
   if (detachHub) detachHub();
@@ -551,7 +700,8 @@ reactor.register({
   storageKey: 'pocketcc.feat.domainTreasureGift',
   symbols: ['activityController', 'dataCenter?'],
   places: ['base', 'world'],
-  kinds: ['homeland'],
+  // KVK 开放：礼包兑换（9849）是账号级活动协议，不依赖本服世界图；活动在期由 available 兜底
+  kinds: ['homeland', 'kvk'],
   offInCombat: false,
   // 面板可用性：活动不在期时整行置灰（null=控制器未就绪无从判定，按可用放行，不误灰）
   available: function () {

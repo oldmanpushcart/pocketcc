@@ -169,6 +169,20 @@ test('time=0 且 attempts=0：短重查 3 次（约 90s）仍为 0 才判已满'
   assert.equal(sent.length, 0);
 });
 
+test('日界结算窗内不查 1661：窗内的 time=0 可能是昨日的余账', async () => {
+  const dayStart = nextReset() - 86400;
+  now = dayStart + 5;
+  respond = () => ({ ok: true, code: 0, data: { time: 0 } });
+  assert.equal(await feat.cycleRun(), 85000);
+  assert.equal(sent.length, 0, '窗内连查询都省掉，更不判今日已满');
+  now = dayStart + 100; // 出窗后照常判定
+  assert.equal(await feat.cycleRun(), 30000);
+  assert.deepEqual(
+    sent.map((s) => s.cmd),
+    [1661],
+  );
+});
+
 test('time=0 且 attempts=0：滞后恢复后正常挑战、不判已满', async () => {
   respond = () => ({ ok: true, code: 0, data: { time: 0 } });
   assert.equal(await feat.cycleRun(), 30000);

@@ -13,12 +13,14 @@
  * 完成以服务器剩余次数为准：接受（应答 s=0）计一次；业务拒绝不计数；
  *   请求已发但应答未知时只重查 1661 核对余额，余额未下降绝不重发。
  * 日戳只由服务器 time=0 落定，且 attempts=0 时先 30s 短重查 3 次再判已满（服务器跨日刷新可能滞后）；
+ *   日界结算窗（90s，core/day-window.js）内连查都不发：窗内的 time=0 可能是昨日的余账。
  *   日戳只存内存，刷新后重新查 1661 拿权威余额。本地发包数只作保险（上限读 DataConfig 930004，缺失回退 5）。
  */
 import { CODE_NOT_SENT, parseData, rejectText } from '../../../core/util.js';
 import { createLog } from '../../../core/log.js';
 import { createBehaviorLog } from '../../../core/behavior-log.js';
 import { gameData, gameConf } from '../../../core/game-api.js';
+import { dayStartOf, msUntilSettled } from '../../../core/day-window.js';
 import { reactor } from '../../../core/reactor.js';
 import { createCycle } from '../../../core/cycle.js';
 import { storage } from '../../../core/storage.js';
@@ -249,6 +251,12 @@ async function cycleRun() {
   if (resolvedResetTs > now) {
     log.debug('cmd 1661 skipped: today resolved until resetTs=%d.', resolvedResetTs);
     return sleepToReset(resolvedResetTs);
+  }
+  // 日界结算窗（core/day-window.js）：服务器跨日余额可能还没轮换，窗内的 time=0 不作今日已满
+  var settleLeft = msUntilSettled(now, dayStartOf(roundResetTs));
+  if (settleLeft > 0) {
+    log.debug('cmd 1661 inside day settle window, defer. waitMs=%d', settleLeft);
+    return settleLeft;
   }
   if (net && (net.isSending(CMD_SANDBOX_FIGHT) || net.isSending(CMD_SANDBOX_FIGHT_NEW))) {
     log.info('sandbox waiting: challenge request still in flight, no duplicate send.');

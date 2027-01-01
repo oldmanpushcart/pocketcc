@@ -46,6 +46,8 @@
  * @property {function(string, ...*):void} info 生命周期/关键动作 + 可预期业务拒绝（带 code/reason）
  * @property {function(string, ...*):void} debug 调度细节 + 循环态不可动作（skip/abort 出口必带决策上下文）
  * @property {function(string, ...*):void} warn 真异常但可恢复/已降级（抛错/未发出/畸形/未知枚举首遇）
+ * @property {function(string, number, 'debug'|'info'|'warn'|'error', string, ...*):void} throttled
+ *   档位节流出口：同 key 在窗口内只留第一条，被压下条数并入下一次留痕；用于循环态反复命中同一判据的 skip 出口
  */
 
 // ── 外运 sink（dashcam 日志上送的唯一 tee 点）───────────────────────
@@ -107,27 +109,86 @@ function printf(fmt, args) {
  * @param {string} module 模块标记（如 NET / BUS），输出为 [POCKETCC://<module>]
  * @param {{quiet?:boolean}} [opts] quiet=true：只进 console 不进 sink——录制基础设施自身的日志
  *   必须豁免（flush 时记的 debug 若再进缓冲，会形成自录回声）
- * @returns {Logger} 四级日志器（error/warn/info/debug）
+ * @returns {Logger} 四级日志器（error/warn/info/debug）+ 档位节流器 throttled
  */
 export function createLog(module, opts) {
   const prefix = `[POCKETCC://${module}]`;
   const quiet = !!(opts && opts.quiet);
-  function emit(lvl, sinkFn, fmt, args) {
-    const line = printf(fmt, args);
-    if (line.rest.length) sinkFn.call(console, `${prefix} ${line.msg}`, ...line.rest);
-    else sinkFn.call(console, `${prefix} ${line.msg}`);
+  /** @type {Map<string, {at:number, n:number}>} 节流记账：key → 上次留痕时刻与窗口内被压下的条数 */
+  const thr = new Map();
+  /**
+   * 落一行（console + sink）。text/rest 已定型，不再走 printf——printf 只负责把模板与位置参数合成 text；
+   * 拆开是为了让节流路径能在合成好的文本后追加「被压下条数」而不与位置参数抢占位。
+   * @param {'debug'|'info'|'warn'|'error'} lvl 等级
+   * @param {function} sinkFn console 的某一级
+   * @param {string} text 已成型的整行（不含模块前缀）
+   * @param {Array} rest 未消费的尾参（交给 console，落盘侧不带）
+   * @returns {void}
+   */
+  function write(lvl, sinkFn, text, rest) {
+    if (rest && rest.length) sinkFn.call(console, `${prefix} ${text}`, ...rest);
+    else sinkFn.call(console, `${prefix} ${text}`);
     if (sink && !quiet) {
       try {
-        sink({ ts: Date.now(), lvl, mod: module, msg: line.msg, rest: line.rest });
+        sink({ ts: Date.now(), lvl, mod: module, msg: text, rest: rest || [] });
       } catch (e) {
         /* 外运失败不打扰 console（此处再 log 会递归，静默即可） */
       }
     }
+  }
+
+  /**
+   * 模板 + 位置参数 → 落一行。
+   * @param {'debug'|'info'|'warn'|'error'} lvl 等级
+   * @param {function} sinkFn console 的某一级
+   * @param {string} fmt 模板
+   * @param {Array} args 位置参数
+   * @returns {void}
+   */
+  function emit(lvl, sinkFn, fmt, args) {
+    const line = printf(fmt, args);
+    write(lvl, sinkFn, line.msg, line.rest);
   }
   return {
     error: (fmt, ...args) => emit('error', console.error, fmt, args),
     info: (fmt, ...args) => emit('info', console.info, fmt, args),
     debug: (fmt, ...args) => emit('debug', console.debug, fmt, args),
     warn: (fmt, ...args) => emit('warn', console.warn, fmt, args),
+    /**
+     * 档位节流：同一 key 在 windowMs 内只留第一条，窗口内被压下的条数并入下一次留痕。
+     * 用于「循环态反复命中同一判据」的出口（no claimable / nothing under repair / already queued）——
+     * 这些出口不携带决策变化，逐拍打印会让日志流里大半篇幅变成回声；而 skip/abort 出口按规范仍须留痕，
+     * 故节流而非删除。key 应包含该出口的判据成分（cmd/kind/段位），判据一变即立即留痕，不吃窗口。
+     * @param {string} key 判据键（同 key 才折叠；不同 key 各自独立窗口）
+     * @param {number} windowMs 窗口毫秒（典型 5~10 分钟）
+     * @param {'debug'|'info'|'warn'|'error'} lvl 等级
+     * @param {string} fmt 模板
+     * @param {...*} args 位置参数
+     * @returns {void}
+     */
+    throttled: function (key, windowMs, lvl, fmt, ...args) {
+      const now = Date.now();
+      const st = thr.get(key);
+      if (st && now - st.at < windowMs) {
+        st.n++;
+        return;
+      }
+      const suppressed = st ? st.n : 0;
+      thr.set(key, { at: now, n: 0 });
+      const sinkFn =
+        lvl === 'error'
+          ? console.error
+          : lvl === 'warn'
+            ? console.warn
+            : lvl === 'info'
+              ? console.info
+              : console.debug;
+      const line = printf(fmt, args);
+      const text =
+        suppressed > 0
+          ? line.msg + ' (+' + suppressed + ' suppressed in ' + Math.round(windowMs / 1000) + 's)'
+          : line.msg;
+      write(lvl, sinkFn, text, line.rest);
+    },
   };
 }

@@ -6,7 +6,7 @@
  */
 import { createLog } from '../../../../core/log.js';
 import { storage } from '../../../../core/storage.js';
-import { mecha, army, camp } from '../../../../core/game-api.js';
+import { mecha, army, armyCard, camp } from '../../../../core/game-api.js';
 import { getRepairCapability } from '../../../../core/repair-capability.js';
 import { buildPlan, planHasGap, repairLanded } from './plan/index.js';
 import { rowsOfRoute } from './plan/shared.js';
@@ -448,6 +448,7 @@ export function createTroop() {
     };
     var PHASE_TEXT = {
       heal: '重伤治疗中',
+      armyCardLimit: '限时兵卡开箱中',
       card: '开箱中',
       train: '训练中',
       thor: '雷神特训中',
@@ -676,6 +677,7 @@ export function createTroop() {
             {
               campApi: camp,
               armyApi: army,
+              cardApi: armyCard,
               now: mecha.serverNow(),
               log: log,
               wait: waitMs,

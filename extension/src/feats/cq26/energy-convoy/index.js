@@ -55,6 +55,9 @@ const log = createLog('CQ26-CONVOY');
 /** 同一「亮灯」连续被拒达此次数即暂缓（awaitPush），只等「重新点灯」边沿自愈，不再重撞（防投影/推送打架时刷屏） */
 const MAX_REJECT = 3;
 
+/** 「灯灭」出口留痕窗口（毫秒）：灯灭是稳定态，每拍都命中同一判据，逐拍打就是纯回声 */
+const SKIP_LOG_MS = 10 * 60 * 1000;
+
 // ── 模块态 ────────────────────────────────────────────────────────────
 /** @type {object} 运行时配置（configure 灌入） */
 var MCFG = buildDefaults();
@@ -262,7 +265,7 @@ async function cyclePass() {
     return false;
   }
   if (!ready) {
-    log.debug('convoy icon off (nothing to claim).');
+    log.throttled('icon-off', SKIP_LOG_MS, 'debug', 'convoy icon off (nothing to claim).');
     return false;
   }
   // 3b. 达帽暂缓闸：连续被拒达 MAX_REJECT 后不再发 2212，等「重新点灯」边沿（22001 push / 投影）或成功受理复位；

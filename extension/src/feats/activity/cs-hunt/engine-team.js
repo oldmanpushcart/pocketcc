@@ -123,6 +123,11 @@ const JOIN_POLL_MS = 5000;
 const JOIN_POLL_CAP_MS = 10000;
 /** @type {number} 被推送早醒时「本档剩余时间」重排的下限（毫秒）：防 gap-sinceLast 接近 0 时退化成紧循环 */
 const JOIN_GAP_FLOOR_MS = 300;
+/**
+ * @type {number} 「本轮按名搜队无果」留痕窗口（毫秒）：无队等待期每拍都搜同一池成员的同一个位次，
+ *   逐拍 info 就是纯回声；同一 (队长名, 池位次) 在此窗口内只留第一条。
+ */
+const SEARCH_LOG_MS = 1000 * 60 * 10;
 /** @type {number} 同一目标定位信标消耗的最小间隔（毫秒）：防 21375 未到时逐拍重复消耗（每次都是真道具） */
 const BEACON_COOLDOWN_MS = 20000;
 /** @type {number} 终局后等飞船回城散队的兑底超时（毫秒）：主解除靠 10019 到家/21371 散队推送，此仅防漏推死等（实证散队约在 END 后 1-2 分钟，5 分钟富余） */
@@ -160,7 +165,7 @@ const TEAM_STALE_REASONS = new Set(['update_0013', 'ava_team_tips_011']);
  */
 
 /**
- * 归一化 uid 列表 → Set<string>（rolePool 是 uidlist `[{uid,name}]`，也接受裸字符串数组）。
+ * 归一化 uid 列表 → Set<string>（rolePool 是 dynlist uid 档 `[{uid,name,on}]`，也接受裸字符串数组）。
  * @param {*} raw 面板配置原值
  * @returns {Set<string>} 非空 uid 集合
  */
@@ -214,7 +219,7 @@ export function parsePlayerPower(data) {
  */
 function buildPlanFromPool(presets) {
   for (var i = 0; i < presets.length; i++) {
-    var plan = new Battle().plan().preset(presets[i]).adjust({ autoFill: false }).build();
+    var plan = new Battle().plan().preset(presets[i]).adjust().build();
     if (!plan.armyListNew.length) continue;
     if (plan.presetHasHeroes && !plan.heroList.length) continue;
     return plan;
@@ -1364,7 +1369,7 @@ export class TeamEngine {
    *   报文实证实录：630 应答 data.playerInfo(JSON 串).username=昵称；7530 请求 {likeName}，
    *   应答 crossTreasureSearchTeamList.team[]（row.id/uid 为 Long，members/maxMembers/applied）；7522 {teamId:Long,op:1}。
    *   已知局限：likeName 是子串匹配，昵称含 emoji/空格时整串搜可能搜不到（真机手动也常剥字搜），故查无即跳过下一个成员。
-   * @param {object} cfg 模块配置（rolePool: uidlist `[{uid,name}]`）
+   * @param {object} cfg 模块配置（rolePool: dynlist uid 档 `[{uid,name,on}]`）
    * @returns {Promise<number>} 下一拍间隔
    */
   async #joinTeam(cfg) {
@@ -1468,7 +1473,10 @@ export class TeamEngine {
         JOIN_POLL_CAP_MS / 1000,
       );
     }
-    log.info(
+    log.throttled(
+      `search-team-by-name:${name}:${idx}`,
+      SEARCH_LOG_MS,
+      'info',
       `search-team-by-name: searched ${name} this tick (pool ${n} rotating, next tick #${(idx + 1) % n}), no under-full team hit`,
     );
     return this.#joinGap();

@@ -24,6 +24,10 @@
  *   两条都没命中时**不阻塞召回**：仍按 recallAt 发 2121 的前置判断会失败并 debug，下一拍重试；
  *   绝不为「拿到 id」而放大扫描成本。
  *
+ * 长采模式（面板关掉「安全期到点撤回」）：`recallEnabled=false` 时 `advance` 不再评召回时刻、不发 2121、
+ *   也不发 marchId 探针，状态机一路停在 GATHERING，唯一收尾源是回城推送（10007 / 10019 `state=4`）。
+ *   产出过成熟线后裸奔可被盗 —— 这是玩家显式选的采法，不是本模块的退化分支。
+ *
  * 池化对象红线：本模块只存标量（数字/字符串），不持有任何报文对象引用。
  */
 import { createLog } from '../../../core/log.js';
@@ -79,6 +83,11 @@ var recallNextAtMs = 0;
  *   把短窗升级回完整安全期 —— 召回点越过成熟线，这一段的产出正好送给偷的人。
  */
 var roundMatureSec = 0;
+/**
+ * @type {boolean} 到点是否召回（面板「安全期到点撤回」；false = 长采）。
+ * 属于**配置**而不是本轮状态，故 `reset()` 不清它，由 index.js 每拍按现读配置注入。
+ */
+var recallEnabled = true;
 
 /**
  * 纯函数：召回时刻。`matureSec` 不可得（conf 读空）时回 0 ⇒ 调用方视为「无法求值」，整腿停摆而不是拍脑袋召回。
@@ -104,7 +113,16 @@ export function snapshot() {
     y: point ? point.y : 0,
     arriveAtSec: arriveAtSec,
     recallAtSec: recallAtSec,
+    recallEnabled: recallEnabled,
   };
+}
+
+/**
+ * 注入「到点是否召回」（面板配置现读值）。
+ * @param {boolean} v false = 长采，一趟采到自然结束
+ */
+export function setRecallEnabled(v) {
+  recallEnabled = v !== false;
 }
 
 /** 是否处于「有采集行军占用」的态（index.js 用它决定本拍要不要选点派兵）。 */
@@ -204,17 +222,46 @@ function noteRecallFail(g, detail, rejected) {
 }
 
 /**
+ * 纯函数：这条归一 March 是不是本人派出的 —— 采集腿归属判据的**唯一来源**（认领与回城都走它）。
+ * 判据任一成立即本人：`uid/realUid` 等于 `self.me`；或 `begin` 坐标等于本人基地。
+ * 字段位置两态：10007/901 摊平在顶层，10019 嵌在 `marchInfo` 下，故先取 `raw.marchInfo || raw`。
+ * @param {object} m `march.decode` 产出的 March
+ * @param {{me:string, homeX:number|null, homeY:number|null}} self 本人身份（index.js 现读注入）
+ * @returns {boolean}
+ */
+function isOwnMarch(m, self) {
+  var raw = (m && m.raw) || {};
+  var f = raw.marchInfo || raw;
+  var uid = bits.int64Str(f.uid != null ? f.uid : f.realUid);
+  if (uid && uid === self.me) return true;
+  var bg = f.begin || {};
+  var bx = Number(bg.bx != null ? bg.bx : f.begin_x) || 0;
+  var by = Number(bg.by != null ? bg.by : f.begin_y) || 0;
+  return (
+    self.homeX != null &&
+    self.homeY != null &&
+    bx === Number(self.homeX) &&
+    by === Number(self.homeY)
+  );
+}
+
+/**
  * 行军推送入口（10007 / 10019 均由 index.js 先 `march.decode` 再转交）。
  * 本模块只认**已归一化的 March**（`type/state/target.x/marchArrive`）：`decode` 的入参是报文形态
  *   （`marchType`、`target.tx`），把已 decode 的对象再喂一次会把坐标解成 0；反过来把 10007 的 raw
  *   当已 decode 的 March 则 `type/state` 全 undefined，认领与回城判定都会静默失效。
- * 认领规则：`marchType===315` 且目标坐标等于本轮点；`state===4 (ARRIVED_HOME)` 才认定回城收尾，
- *   其余状态只用来补 `marchId` 与更准的 `marchArrive`（计划书原文「只认 state===4，其余状态也推」）。
+ * 认领规则：`marchType===315` **且本人所属**（`isOwnMarch`）且目标坐标等于本轮点；
+ *   `state===4 (ARRIVED_HOME)` 才认定回城收尾，其余状态只用来补 `marchId` 与更准的 `marchArrive`。
+ *   归属校验不得省：同格点上别人的 315 行军收工同样会推 state=4，只比坐标会把本轮凭空收尾
+ *   （实录 12-31 13:07:08 / 17:29:06：`書院💊安乃近`/`15064746299551` 在同一格点回城，本轮被清成 IDLE 空转 5 分钟）。
  * @param {object|null} m `march.decode` 产出的 March
+ * @param {{me:string, homeX:number|null, homeY:number|null}} [self] 本人身份；缺省（读不到）时不作归属过滤
  * @returns {boolean} true = 本轮已收尾（调用方应 kick 下一轮）
  */
-export function onMarch(m) {
+export function onMarch(m, self) {
   if (!m || Number(m.type) !== MARCH_TYPE_GATHER) return false;
+  // 身份读不到时不拦：本轮在途只可能由「已读到 me 的派兵/认领路径」建立，此时必非别人的行军
+  if (self && self.me && !isOwnMarch(m, self)) return false;
   var t = m.target || {};
   if (phase !== PHASE_IDLE && (!point || t.x !== point.x || t.y !== point.y)) return false;
   if (m.id && !marchId) marchId = String(m.id);
@@ -300,8 +347,7 @@ export async function resolveMarchId(net, g) {
 
 /**
  * 纯函数：从 901 `marchList` 里挑出本轮那条本人采集行军。
- * 判据（从严到宽，逐条短路）：`marchType===315` → 目标坐标 == 派兵点 → 本人（三条同序证据任一成立）：
- *   `uid` 等于 `g.me` / `begin` 坐标等于本人基地 / 本轮已有 marchId 且相同。
+ * 判据（从严到宽，逐条短路）：`marchType===315` → 目标坐标 == 派兵点 → 本人（`isOwnMarch` 同一判据）。
  * `m.id` 一律按字符串取（19 位 Int64 走 Number 会丢精度，ACL 坑 9）。
  * @param {Array<object>} list 901 `marchList`（池化报文条目）
  * @param {{x:number,y:number,me:string,homeX:number|null,homeY:number|null}} g
@@ -313,14 +359,7 @@ export function pickGatherMarch(list, g) {
     if (!m || Number(m.type) !== MARCH_TYPE_GATHER) continue;
     if (!m.id) continue;
     if (m.target.x !== g.x || m.target.y !== g.y) continue;
-    var raw = m.raw || {};
-    var uid = bits.int64Str(raw.uid != null ? raw.uid : raw.realUid);
-    var bg = raw.begin || {};
-    var bx = Number(bg.bx != null ? bg.bx : raw.begin_x) || 0;
-    var by = Number(bg.by != null ? bg.by : raw.begin_y) || 0;
-    var homeHit =
-      g.homeX != null && g.homeY != null && bx === Number(g.homeX) && by === Number(g.homeY);
-    if (!(uid && uid === g.me) && !homeHit) continue;
+    if (!isOwnMarch(m, g)) continue;
     return { id: String(m.id), arrive: Number(m.marchArrive) || 0, state: m.state };
   }
   return null;
@@ -342,6 +381,10 @@ export async function advance(net, g) {
     }
     return 'recalling';
   }
+  // 长采：不评召回时刻、不探 marchId、不发 2121，等回城推送收尾。
+  //   必须在 RECALLING 分支之后 —— 中途关开关时若 2121 已发出，超时兜底仍要把状态机收回 IDLE，
+  //   否则换场景丢了回城推送就会永久卡在 RECALLING。
+  if (!recallEnabled) return 'gathering';
   if (!recallAtSec) {
     log.debug(
       'recall time undecidable (conf 52000367 unreadable?), stay GATHERING without a plan.',

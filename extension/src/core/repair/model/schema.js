@@ -1,5 +1,5 @@
 /**
- * quickRepair 配置 schema（v5）：场地 × 军种 × 类型 的每格维修模式 + 钻石日上限。
+ * quickRepair 配置 schema（v6）：场地 × 军种 × 类型 的每格维修模式 + 钻石日上限。
  *
  * 场地（venue）：
  *   base = 基地修理厂（本地医院；普通兵免费额度、雷神吃材料）
@@ -16,8 +16,13 @@
  *
  * 钻石日上限 goldDailyCap：0 = 不限；由 storage.slot 的 {day,spent} 台账在运行期扣减（见 index.js）。
  *
- * 版本迁移：v1→v2→v3→v4→v5：
- *   v4→v5 把 repairX: number[] + speedXxx 合并为每格 mode 对象。
+ * 自动治疗矩阵 autoHealMatrix：复用类型码 1~6，按军种两行联动（244 只带军种，同军种全量治疗）：
+ *   普通行 0=不治疗 / 1=只降级 / 2=降级合成；雷神行仅 0=不治疗 / 1=只降级（雷神不可合兵）。
+ *   合法组合仅 (0,0) / (1,1) / (2,1)，按军种普通格 mode 即该军种自动治疗策略。
+ *
+ * 版本迁移：v1→v2→v3→v4→v5→v6：
+ *   v4→v5 把 repairX: number[] + speedXxx 合并为每格 mode 对象；
+ *   v5→v6 新增 autoHealMatrix（默认全 0=不治疗，不改变旧存档的维修行为）。
  */
 import { ARMS, TIERS, ARM_LABEL, TIER_LABEL } from './classify.js';
 
@@ -50,8 +55,17 @@ for (const c of CLASS_CODES) CODE_BY_UNIT[c.arm + '.' + c.tier] = c.code;
 /** 战场抢修车间只收雷神（源码 csb_hospital_info 条款）：可用类型码 = 雷神（含超级） */
 export const CSB_CODES = CLASS_CODES.filter((c) => c.tier !== 'normal').map((c) => c.code);
 
-/** @type {number[]} 默认修理模式：普通兵三军种 mode=1，其余 mode=0 */
+/** @type {number[]} 普通兵三军种类型码（1/3/5） */
 const NORMAL_CODES = CLASS_CODES.filter((c) => c.tier === 'normal').map((c) => c.code);
+
+/** @type {string} 面板/配置键：自动治疗矩阵（按军种普通/雷神两行联动） */
+export const AUTO_HEAL_KEY = 'autoHealMatrix';
+
+/** @type {number[]} 自动治疗矩阵类型码集（全 6 格，行优先与维修矩阵同构） */
+export const AUTO_HEAL_CODES = CLASS_CODES.map((c) => c.code);
+
+/** @type {Object<number,string>} 自动治疗策略文案（1 只降级 / 2 降级合成） */
+export const AUTO_HEAL_MODE_TEXT = { 1: '只降级', 2: '降级合成' };
 
 /**
  * 默认每格模式对象：普通兵三格 mode=1，其余 mode=0。
@@ -185,6 +199,117 @@ function cap(s) {
 }
 
 /**
+ * 自动治疗矩阵默认值：六格全 0（不治疗）。
+ * @returns {Object<number,number>}
+ */
+export function defaultAutoHealMap() {
+  const map = {};
+  for (const code of AUTO_HEAL_CODES) map[code] = 0;
+  return map;
+}
+
+/**
+ * 自动治疗矩阵归一：同军种普通/雷神联动，仅产出合法组合 (0,0)/(1,1)/(2,1)。
+ * 普通格只认 0/1/2；雷神格只认 0/1（非法回 0，>0 视为 1）。
+ * 普通格 >0 强制雷神=1；普通格=0 而雷神>0 时普通同步为 1（合法化最小改动）。
+ * @param {*} src 面板原始映射
+ * @returns {Object<number,number>}
+ */
+export function normalizeAutoHealMap(src) {
+  const obj = src && typeof src === 'object' && !Array.isArray(src) ? src : {};
+  const map = {};
+  for (const arm of ARMS) {
+    const nc = classCodeOf(arm, 'normal');
+    const tc = classCodeOf(arm, 'thor');
+    const rawN = Math.floor(Number(obj[nc]));
+    let n = rawN === 1 || rawN === 2 ? rawN : 0;
+    const rawT = Math.floor(Number(obj[tc]));
+    const t = rawT > 0 ? 1 : 0;
+    if (n === 0 && t > 0) n = 1;
+    map[nc] = n;
+    map[tc] = n > 0 ? 1 : 0;
+  }
+  return map;
+}
+
+/**
+ * 单格自动治疗选择（面板联动规则，就地改写 map）：
+ *   普通行选 0/1/2 → 同军种雷神同步 0/1；
+ *   雷神行选 1 → 普通为 0 时同步为 1（普通=2 保持降级合成）；雷神选 0 且普通>0 → 非法，保持原值。
+ * @param {object} map autoHealMatrix 映射（就地改写）
+ * @param {number} code 类型码 1~6
+ * @param {number} mode 目标值
+ * @returns {object} 同一个 map
+ */
+export function applyAutoHealCell(map, code, mode) {
+  if (!map || typeof map !== 'object') return map;
+  const entry = CLASS_CODES.find((c) => c.code === code);
+  if (!entry) return map;
+  const nc = classCodeOf(entry.arm, 'normal');
+  const tc = classCodeOf(entry.arm, 'thor');
+  const curN = map[nc] === 1 || map[nc] === 2 ? map[nc] : 0;
+  if (entry.tier === 'normal') {
+    const n = mode === 1 || mode === 2 ? mode : 0;
+    map[nc] = n;
+    map[tc] = n > 0 ? 1 : 0;
+    return map;
+  }
+  if (mode === 1) {
+    map[nc] = curN > 0 ? curN : 1;
+    map[tc] = 1;
+    return map;
+  }
+  if (curN === 0) {
+    map[nc] = 0;
+    map[tc] = 0;
+  } else {
+    // 雷神不能单独设不治疗：恢复合法联动值（矩阵下拉先写了 0，这里改回 1 供 refresh 渲染）
+    map[nc] = curN;
+    map[tc] = 1;
+  }
+  return map;
+}
+
+/**
+ * 某军种自动治疗策略（取普通格 0/1/2；雷神行随普通行联动）。
+ * @param {object} cfg 归一后的配置
+ * @param {string} arm land/navy/air
+ * @returns {number} 0=不治疗 / 1=只降级 / 2=降级合成
+ */
+export function autoHealMode(cfg, arm) {
+  const map = cfg && cfg[AUTO_HEAL_KEY];
+  if (!map || typeof map !== 'object') return 0;
+  const code = classCodeOf(arm, 'normal');
+  const mode = map[code];
+  return mode === 1 || mode === 2 ? mode : 0;
+}
+
+/**
+ * 启用的自动治疗军种列表（按陆海空顺序；mode>0）。
+ * @param {object} cfg 归一后的配置
+ * @returns {Array<{arm:string, code:number, mode:number}>}
+ */
+export function autoHealArms(cfg) {
+  const out = [];
+  for (const arm of ARMS) {
+    const mode = autoHealMode(cfg, arm);
+    if (mode > 0) out.push({ arm: arm, code: classCodeOf(arm, 'normal'), mode: mode });
+  }
+  return out;
+}
+
+/**
+ * 自动治疗摘要（面板折叠标题右侧）：如「陆=只降级 / 海=降级合成」或「未开启」。
+ * @param {object} cfg 配置
+ * @returns {string}
+ */
+export function autoHealSummary(cfg) {
+  const arms = autoHealArms(cfg);
+  if (!arms.length) return '未开启';
+  return arms.map((a) => ARM_LABEL[a.arm] + '=' + AUTO_HEAL_MODE_TEXT[a.mode]).join(' / ');
+}
+
+/**
  * 默认配置（descriptor.defaults）：全部格 mode=0、钻石日上限 0、基地/无双默认修普通兵 mode=1。
  * @returns {object}
  */
@@ -193,6 +318,7 @@ export function defaultConfig() {
     repairBase: defaultModeMap(CLASS_CODES.map((c) => c.code)),
     repairCsb: defaultModeMap(CSB_CODES),
     repairAva: defaultModeMap(CLASS_CODES.map((c) => c.code)),
+    autoHealMatrix: defaultAutoHealMap(),
     goldDailyCap: 0,
     pollIntervalSec: 60,
   };
@@ -263,6 +389,7 @@ export function normalize(raw) {
     }
     out[key] = map;
   }
+  out[AUTO_HEAL_KEY] = normalizeAutoHealMap(raw[AUTO_HEAL_KEY]);
   const cap = Math.floor(Number(raw.goldDailyCap));
   out.goldDailyCap = cap > 0 ? cap : 0;
   let poll = Math.floor(Number(raw.pollIntervalSec));
@@ -311,6 +438,11 @@ function arrToModeMap(c) {
  * @returns {object}
  */
 export function migrateConfig(c, fromVersion) {
+  // v5→v6：新增自动治疗矩阵（旧存档默认全 0，不改维修行为）
+  if (fromVersion === 5) {
+    c[AUTO_HEAL_KEY] = normalizeAutoHealMap(c[AUTO_HEAL_KEY]);
+    return c;
+  }
   // v4→v5：数组 + 速度键 → 每格 mode 对象
   if (fromVersion === 4) {
     arrToModeMap(c);

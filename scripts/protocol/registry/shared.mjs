@@ -31,6 +31,44 @@ export default [
     ],
   },
   {
+    cmd: 205,
+    dir: null,
+    note: '同规格批量合兵 {armyIds}（单批 ≤50，服务器两两配对，无目标字段）',
+    src: '',
+    fields: '',
+    usages: [
+      {
+        name: 'CMD_ARMY_BATCH_MERGE',
+        feat: 'repair/constants',
+        file: 'core/repair/constants.js',
+      },
+      {
+        name: 'CMD_ARMY_BATCH_MERGE',
+        feat: 'war-dock',
+        file: 'feats/battle/war-dock/constants.js',
+      },
+    ],
+  },
+  {
+    cmd: 218,
+    dir: 'C2S',
+    note: '仓库内同规格逐对合兵（WarehouseId 下 delId 被消耗、targetId 升阶保留；资格 CanBattle=State0 且 March0，与仓库内外无关）。批量版另有 219 按仓库 / 224 按兵种全合',
+    src: '逆向源码 WareHouseNPanelCell.onFMessage_MVC_WareHouseCell_Move → SUBPACK_WARE_HOUSE{name:"ARMY_WAREHOUSE_MERGE",args:[WarehouseId,Id,targetId]}；WareHouseController.ARMY_WAREHOUSE_MERGE',
+    fields: 'req {buildId,delId,targetId} → resp {res:"suc",armyId,targetId}',
+    usages: [
+      {
+        name: 'CMD_ARMY_WAREHOUSE_MERGE',
+        feat: 'repair/constants',
+        file: 'core/repair/constants.js',
+      },
+      {
+        name: 'CMD_ARMY_WAREHOUSE_MERGE',
+        feat: 'war-dock',
+        file: 'feats/battle/war-dock/constants.js',
+      },
+    ],
+  },
+  {
     cmd: 220,
     dir: 'C2S',
     note: '本地批量修理（服务器自动优先扣免费额度）',
@@ -41,6 +79,26 @@ export default [
         name: 'CMD_ARMY_HEAL_LIST',
         feat: 'repair/constants',
         file: 'core/repair/constants.js',
+      },
+    ],
+  },
+  {
+    cmd: 244,
+    dir: 'C2S',
+    note: '一键治疗重伤（降级合成）：按军种全量，把该军种全部 State=1 重伤各降 1 级；无 ids/数量参数，客户端弹窗计数也只用于提示。必须走 sendPBV2，V1 send 会被服务器当坏包断链（dashcam 20261213）',
+    src: '逆向源码 HospitalComponentNew.onClickDownBtn → NET.sendPBV2(NRequestIdV2.AUTO_DOWN_ALL_ARMY,{armyType})；可用闸 updateOneClickDownActive（DataConfig 45001004/45001005 等级与区服白名单 + FunctionOn(quick_downgrade_synthesis)）；回执字段对照 dashcam 20261207',
+    fields:
+      'req {armyType}（101/201/301，0=全部）→ resp {downInfos:[…]}（降级明细；HospitalComponentNew 忽略，世界地图回调只判 header.s）',
+    usages: [
+      {
+        name: 'CMD_AUTO_DOWN_ALL_ARMY',
+        feat: 'repair/constants',
+        file: 'core/repair/constants.js',
+      },
+      {
+        name: 'CMD_AUTO_DOWN_ALL_ARMY',
+        feat: 'war-dock',
+        file: 'feats/battle/war-dock/constants.js',
       },
     ],
   },
@@ -149,6 +207,11 @@ export default [
     fields:
       'req {x,y,k,rid,width,height,marchInfo,viewLevel}（x,y=回点区中心，窗口硬上限≈117×78）→ resp {pointList[],iceList[]}（仅 resp 带，req:send 不带）；315/310 行 m.specIndex/leftTimes，iceList[].initSid 老家服，p.shieldTime 秒级',
     usages: [
+      {
+        name: 'CMD_WORLD_INFO',
+        feat: 'cb-chest',
+        file: 'feats/cq26/cb-chest/constants.js',
+      },
       {
         name: 'CMD_WORLD_INFO',
         feat: 'feast',
@@ -429,6 +492,26 @@ export default [
     ],
   },
   {
+    cmd: 1453,
+    dir: 'C2S',
+    note: 'KVK 联盟领地建筑列表（请求空体 {} → 一次全量 {list}，无分页；游戏按 kvk_building.build_type 拆分 2=联盟堡垒 / 1=电力站；只读用于候选，不调用 1454/1455/1456/1457）。auto-farm 用它当 KVK 选地锚点源，kvk-alliance-tower 用它当塔候选源',
+    src: '实机探针 2027-01-01（tools/kvk-cover-probe.devtools.js，aid=400917391 / 服 30639）：resp 102 条 = 100 条 bid=6001901(电力站) + 2 条 bid=6001902(堡垒)，全部 st=3 / st2=0 / pt 齐备，该批**无 b_end**（客户端 cpnUpdate1000MS 只在 st===Building 时读 b_end，故 b_end 应是「建造中才有」而非协议缺字段，待建造中样本校准）；静态源码核对来源 EightCountryAllianceTerritoryData / EightCountryAllianceTerritoryMainPanel / WorldSiteDetailPanel.kvk_Assembly（st2 全 0，无失效站样本，NO_ACTIVE 语义尚未实机校准）',
+    fields:
+      'req {} → resp {list:[{id,bid,st,st2,pt:{x,y},rpt,aid,a_name,a_tag,ct,dur,cd,fix_cd,army_size,march_size,serverId,sid}]}（实机实测字段集；b_end 仅在 st=2 建造中出现）；st 枚举 AllianceTerritoryBuildStatus Locked=0/CanBuild=1/Building=2/CanGarrison=3（建成站实测 st=3=CanGarrison）；st2 枚举 KVKAllianceTerritoryBuildStatus NORMAL=0/FIREING=1/FIXING=2/NO_ACTIVE=3，面板文案依次 正常/燃烧中/维修中/未激活（实测全 0）；容量读 kvk_building.force_capacity（严格 season_id+bid 唯一匹配，缺表/不可读兜底 1200）',
+    usages: [
+      {
+        name: 'CMD_KVK_ALLIANCE_BUILDING',
+        feat: 'auto-farm',
+        file: 'feats/player/auto-farm/kvk-anchor.js',
+      },
+      {
+        name: 'CMD_KVK_ALLIANCE_BUILDING',
+        feat: 'kvk-alliance-tower',
+        file: 'feats/kvk/kvk-alliance-tower/constants.js',
+      },
+    ],
+  },
+  {
     cmd: 1463,
     dir: null,
     note: '',
@@ -506,6 +589,26 @@ export default [
         name: 'CMD_GET_QUICK_REPARE',
         feat: 'repair/constants',
         file: 'core/repair/constants.js',
+      },
+    ],
+  },
+  {
+    cmd: 2125,
+    dir: 'C2S',
+    note: '巨兽攻打——唯一写动作（BEAST_SKILL_ACTIVATE，即时结算）',
+    src: '',
+    fields:
+      'req {wastelandIndex,troop:{armyPosList[],heroList[],formationV2,extraArmyPos}} → resp {isOk,fightValue}（即时结算）',
+    usages: [
+      {
+        name: 'CMD_CQ26_BEAST_ACTIVATE',
+        feat: 'quick-attack',
+        file: 'feats/battle/quick-attack/constants.js',
+      },
+      {
+        name: 'CMD_ATTACK',
+        feat: 'wl-beast',
+        file: 'feats/cq26/wl-beast/constants.js',
       },
     ],
   },
@@ -774,6 +877,11 @@ export default [
       },
       {
         name: 'PUSH_TILE',
+        feat: 'cb-chest',
+        file: 'feats/cq26/cb-chest/constants.js',
+      },
+      {
+        name: 'PUSH_TILE',
         feat: 'feast',
         file: 'feats/cq26/feast/constants.js',
       },
@@ -806,6 +914,11 @@ export default [
     src: '',
     fields: '',
     usages: [
+      {
+        name: 'CMD_USER_MARCH_INFO',
+        feat: 'alliance-rally',
+        file: 'feats/alliance/alliance-rally/constants.js',
+      },
       {
         name: 'CMD_USER_MARCH_INFO',
         feat: 'march',

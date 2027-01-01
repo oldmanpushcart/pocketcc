@@ -22,7 +22,12 @@ globalThis.chrome = globalThis.chrome || {
 
 const { KvkGatherEngine } = await import('../extension/src/feats/kvk/kvk-gather/engine.js');
 const { neutralClaims } = await import('../extension/src/core/neutral-claims.js');
-const { kvkgatherType } = await import('../extension/src/core/ui/field-types/kvkgather.js');
+await import('../extension/src/feats/kvk/kvk-gather/index.js');
+const { reactor } = await import('../extension/src/core/reactor.js');
+const gatherFd = reactor
+  .list()
+  .find((x) => x.id === 'kvkGather')
+  .fields.find((f) => f.key === 'rows');
 
 const NOW = 1000000;
 
@@ -495,7 +500,7 @@ test('完整链路（注入归属解析）：901→1463→902(marchType3)，clai
   assert.equal(atk.marchType, 3);
   assert.deepEqual(atk.target, { x: 1100, y: 400 });
   assert.deepEqual(h.battle.calls.presets[0], { index: 1, type: 1 });
-  assert.deepEqual(h.battle.calls.adjust, { autoFill: false });
+  assert.equal(h.battle.calls.adjust, undefined, '采集派田走缺省 adjust()（统一补同军种低级兵）');
   const claims = neutralClaims.list();
   assert.equal(claims.length, 1);
   assert.equal(claims[0].owner, 'kvkGather');
@@ -599,9 +604,17 @@ test('没有开放区/形态不可辨/自身坐标不可读：不扫描、不发
   neutralClaims.clear();
   let h = makeEngine({ getAreaState: () => ({ state: 0, leastTime: 3600 }) });
   h.engine.start();
-  await h.engine.tickOnce();
+  let delay = await h.engine.tickOnce();
   assert.equal(h.map.calls.length, 0);
   assert.equal(h.engine.getState().reason, 'no-open-area');
+  assert.equal(delay, 300000); // 1 小时外的开区压到 5 分钟封顶复查
+  h.engine.stop();
+
+  // 临近开区：按 leastTime + 2s 缓冲对齐唤醒，不再等满 20s 轮询
+  h = makeEngine({ getAreaState: () => ({ state: 0, leastTime: 5 }) });
+  h.engine.start();
+  delay = await h.engine.tickOnce();
+  assert.equal(delay, 7000);
   h.engine.stop();
 
   // 形态不可辨 → 没有候选区字母，直接待机
@@ -621,30 +634,62 @@ test('没有开放区/形态不可辨/自身坐标不可读：不扫描、不发
   h.engine.stop();
 });
 
-test('UI：队伍可选战斗1–16、加速为固定档位 select、不再有选田地图', () => {
-  const html = kvkgatherType.render(
+test('UI：采集队伍迁 dynlist 复杂档——描述符形状/互斥置灰/固定加速档', () => {
+  assert.equal(gatherFd.type, 'dynlist');
+  assert.equal(gatherFd.addNoun, '队伍');
+  assert.equal(gatherFd.max, 8);
+  assert.deepEqual(
+    gatherFd.form.map((f) => [f.key, f.kind]),
     [
-      { team: 9, types: ['7'], speed: 0 },
-      { team: 1, types: ['5'], speed: 30 },
+      ['team', 'select'],
+      ['types', 'multichips'],
+      ['speed', 'select'],
     ],
-    { key: 'rows' },
   );
-  assert.match(html, /<option value="1"[^>]*>战斗1</);
-  assert.match(html, /<option value="9"[^>]*>采集9</);
-  assert.match(html, /<option value="16"[^>]*>采集16</);
-  // 加速：五档 select（不加速/5 秒/15 秒/30 秒/1 分钟），默认不加速
-  const sels = html.match(/<select class="kvk-gspeed[^"]*"[^>]*>[\s\S]*?<\/select>/g) || [];
-  assert.equal(sels.length, 2);
-  assert.match(sels[0], /<option value="0" selected>不加速<\/option>/);
-  assert.match(sels[1], /<option value="30" selected>30 秒<\/option>/);
-  for (const lbl of ['不加速', '5 秒', '15 秒', '30 秒', '1 分钟'])
-    assert.ok(sels[0].includes('>' + lbl + '<'), lbl);
-  assert.ok(!html.includes('kvk-gspeedin'));
-  assert.ok(!html.includes('撤回普通田'));
-  assert.ok(!html.includes('加速道具'));
+  const arr = [
+    { team: 9, types: ['7'], speed: 0 },
+    { team: 1, types: ['5'], speed: 30 },
+  ];
+  const teamOpts = gatherFd.form[0].options({}, { arr, idx: 0, draft: arr[0] });
+  assert.equal(teamOpts.length, 16);
+  assert.equal(teamOpts[0].label, '战斗1');
+  assert.equal(teamOpts[8].label, '采集9');
+  assert.equal(teamOpts[15].label, '采集16');
+  const byVal = Object.fromEntries(teamOpts.map((o) => [o.value, o]));
+  assert.equal(byVal[1].dis, true, '战斗1 被另一行占用 → 置灰防呆（替代旧等价交换）');
+  assert.match(byVal[1].title, /已被其它队伍占用/);
+  assert.ok(!byVal[9].dis, '本行已占用的采集9 不置灰（可保持）');
+  const speedOpts = gatherFd.form[2].options;
+  assert.deepEqual(
+    speedOpts.map((o) => o.label),
+    ['不加速', '5 秒', '15 秒', '30 秒', '1 分钟'],
+  );
 });
 
-test('UI：旧配置里的非档位加速值原样保留一档，不静默改写', () => {
-  const html = kvkgatherType.render([{ team: 9, types: ['7'], speed: 20 }], { key: 'rows' });
-  assert.match(html, /<option value="20" selected>20 秒<\/option>/);
+test('UI：行摘要名/值口径 + 新行默认优先空闲采集预设 + 旧非档位加速值不静默改写', () => {
+  const row = { team: 9, types: ['7', '5'], speed: 15 };
+  const sum = gatherFd.summary(row, {});
+  assert.equal(sum.name, '采集9');
+  assert.equal(sum.val, '粮-油 · 15 秒');
+  assert.equal(gatherFd.summary({ team: 0, types: [], speed: 0 }, {}).name, '未选预设');
+  assert.equal(gatherFd.summary({ team: 1, types: [], speed: 0 }, {}).val, '未选 · 不加速');
+  // 旧配置非档位值（20 秒）摘要原样显示，不静默改写
+  assert.equal(gatherFd.summary({ team: 9, types: ['7'], speed: 20 }, {}).val, '粮 · 20 秒');
+  assert.deepEqual(gatherFd.newRule({ rows: [{ team: 9 }, { team: 1 }] }), {
+    team: 10,
+    types: [],
+    speed: 0,
+  });
+  assert.equal(gatherFd.newRule({ rows: [] }).team, 9, '空表新行取采集9');
+  const all = [
+    { team: 9 },
+    { team: 10 },
+    { team: 11 },
+    { team: 12 },
+    { team: 13 },
+    { team: 14 },
+    { team: 15 },
+    { team: 16 },
+  ];
+  assert.equal(gatherFd.newRule({ rows: all }).team, 1, '采集占满回落战斗1（max 闸下仅兜底）');
 });

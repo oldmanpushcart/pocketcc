@@ -60,7 +60,7 @@ import { createLog } from '../../../core/log.js';
 import { reactor } from '../../../core/reactor.js';
 import { gameData } from '../../../core/game-api.js';
 import { storage } from '../../../core/storage.js';
-import { Battle, marchTroopCount } from '../../../core/battle.js';
+import { Battle, marchTroopCount, troopOf } from '../../../core/battle.js';
 import { march } from '../../../core/march.js';
 import { createCycle } from '../../../core/cycle.js';
 import { battlePresetOptions } from '../../../core/preset-label.js';
@@ -457,33 +457,6 @@ export function pickBeasts(cands, g) {
 }
 
 /**
- * 纯函数：build() 产出的 MarchData → 2125 的 troop（实录逐键）。
- * 差异只有两处投影：`heroList` 数字数组 → `[{heroId}]`；`extraArmy{armyId,armyNum}` → `{pos:0,…}`（无则整键省略）。
- * armyPosList 只保留 pos/armyId/armyNum 三键（实录 troop 行不带 heroCap/skinId，逐键一致红线）。
- * @param {object} plan `new Battle().plan()…build()` 输出
- * @returns {object} troop
- */
-export function toTroop(plan) {
-  var troop = {
-    heroList: (plan.heroList || []).map(function (id) {
-      return { heroId: id };
-    }),
-    armyPosList: (plan.armyListNew || []).map(function (a) {
-      return { pos: a.pos, armyId: a.armyId, armyNum: a.armyNum };
-    }),
-    formationV2: plan.formationV2 | 0,
-  };
-  if (plan.extraArmy && plan.extraArmy.armyId) {
-    troop.extraArmyPos = {
-      pos: 0,
-      armyId: plan.extraArmy.armyId,
-      armyNum: plan.extraArmy.armyNum | 0,
-    };
-  }
-  return troop;
-}
-
-/**
  * 日界滚清：以服务器秒所在日为键，换日清「当日」语义的账（已打表/拒绝计数/冷却/今日计数/发现缓存）。
  * 口径同 train.js 的每日表（日界键，不靠重启动清零）。
  * @param {number} nowSec 服务器秒（>0，调用方已过时刻闸）
@@ -675,7 +648,7 @@ function buildTroop() {
     log.debug('preset #%d heroes not released, skip attack.', MCFG.preset);
     return null;
   }
-  return toTroop(plan);
+  return troopOf(plan);
 }
 
 /**

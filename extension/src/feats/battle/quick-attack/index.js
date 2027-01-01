@@ -45,6 +45,10 @@
  *     （NWorldCityPopup.onBtn_Assistance 的 getAssistanceMarchId），故该分支必过 uniqueTarget，
  *     且 Shift 三连让位（连发两波第二波必被自己的在途拦）；切皮照常走四相位（增援同样吃出征皮上限与主战皮 buff），
  *     区别只在相位 D：增援部队到达后驻守目标、不会自己返程，归位改挂「到达后的首个非在途态」，不等返程边沿。
+ *   - KVK 方舟（NWorldSGHotSpringPopup「加入战斗」）：单动作面板——只有「派兵进方舟」一个方向，没有归属分流、
+ *     没有容量闸（方舟不按兵力截断），marchType 随形态选号 41/111/151/171/182/197（见注册表 kvkArk 与
+ *     kvkArkMember）。阶段不设闸（fr_ark32 任何阶段均可行军，备战期提前到位正是玩法要点）；
+ *     同一方舟同时只能派一支部队（fr_ark31）⇒ 挂同地块在途闸，Shift 三连让位。
  * 一个面板吃两个动作时（钢铁战车「上阵 / 进攻」）不额外占键位：[1]-[8] 仍是预设号，具体发哪个行军类型由
  * spec.branchOf 按面板态分流，Shift 的三连语义在该场景让位（spec.noTriple），见注册表 xl2 条目。
  *
@@ -62,6 +66,11 @@
  *   （auto=触屏设备显示 / on=始终 / off=关闭），与键盘两路共用 dispatchFire：归属分流/容量闸/
  *   切皮/节奏走同一条 attackFlow，差异只在入口。
  *
+ * 直发类面板（spec.direct）：拥有「不打 902 的攻打」的玩法（现只有 CQ26 冰原巨熊面板，原生组兵面板出征
+ *   实为一条 2125 即时结算 PVE）由专属流程 cq26BeastAttack 承担——按键即组兵发一条包，不查在途、不进三连；
+ *   切皮照做：服务端受理 2125 后自己派一条 marchType=327 的出征行军，流程认领它（beastMarchId）后相位 C/D
+ *   与 902/1205 同规。两条入口（键盘/触屏条）与其余场景一样只经 dispatchFire 分流。
+ *
  * 依赖游戏运行时只「读 + 发包」，不调任何 Update/Delete 改写类方法（遵守 feat 只读+发包约束）。
  * 部分场景带面板态前置闸（spec.gate，按键瞬间只读复查）：游戏自己会拦的（如夺宝飞船「今日次数已用完」）
  * 不白发包，命中即一行 info 收摊，不发 902。
@@ -77,13 +86,15 @@
  * core/game-api.js 的 march.resolve() 按当前战场换算（游戏原生 WorldUtils.dealMarchTypeWithSpecialMarch
  * 优先，符号漂移时降级本地兜底表 MARCH_FALLBACK）——跨服服下直接拿 13 打玩家城会被服务器拒。
  *
- * 出征自动切城皮（可选，默认关）：城皮 buff 收敛到 BattleArmyAddNum(153) → 每格出征上限 → 官方重算器算出膨胀兵数，
- * 而服务器按「发出时刻的上限」收兵、按「到达时刻的皮肤」结算。故面板开启后每满编波走四相位：
- *   A 预切出征皮（重算器吃到高上限）→ B 902 出征 → C 受理立即切回主战皮（部队带着主战 buff 到达）
+ * 自动切城皮（底层行为，无开关；选好两皮即生效）：城皮 buff 收敛到 BattleArmyAddNum(153) → 每格出征上限 → 官方重算器算出膨胀兵数，
+ * 而服务器按「发出时刻的上限」收兵、按「到达时刻的皮肤」结算。故每满编波走四相位：
+ *   A 预切出征皮（重算器吃到高上限）→ B 902/1205 出征 → C 受理立即切回主战皮（部队带着主战 buff 到达）
  *   → D 开始返程按面板「待机皮肤」归位（比到家早 6–15s）；协议、RT 实测与全部取舍见同目录 skin-swap.js 头注释（报文实证）。
  * 三连只有波1 是满编有效战力（走 A→D 并入在途账本），波2/波3 的 minimal 陪次数不切皮；
- * 未启用/未选皮/两皮相同/皮未拥有/当前穿默认城皮（skinId 0，1 格藏城）→ 整条链短路（一个 855 也不发），
- * 行为与开关不存在时逐字节一致。
+ * 未选皮/两皮相同/皮未拥有/当前穿默认城皮（skinId 0，1 格藏城）→ 整条链短路（一个 855 也不发），
+ * 行为与没有切皮时逐字节一致。攻击（902）与增援（1205）共用 attackFlow，故两者同规；直发类面板
+ * （spec.direct，2125 冰原巨熊）客户端不发 902，但服务端受理后自建一条 marchType=327 的出征行军，
+ * 流程认领它的 marchId 后同样走 A→C→D（无坐标语义，故不挂同地块在途闸）。
  * 节奏（报文实证 dashcam 20261126T025211 / 031109 / 034023 / 035440-城皮切换）：服务器把 855 换皮也计入 902 那条
  * `march_time_control_info001`（“操作过快”）全局节奏，且是**一条全局时钟**：距上一发被受理的 855 ≤1.863s 的 902 全拒、
  * ≥2.012s 的全过（15 样本零重叠）。反向：855→855 实测 2.05s / 4.16s 均 ret=0（四场 21 发零被拒），
@@ -104,13 +115,13 @@
  *     该最高级是雷神才允许雷神参与；无英雄的预设按全部预设兵种的最高级（全局）为上限。
  *     本军种没兵退用其它军种（同受上限约束）；补不到保持空缺照常发。三连波1 照常补，minimal 陪次波天然不补。
  */
-import { sleep, parseData } from '../../../core/util.js';
+import { sleep, parseData, CODE_NOT_SENT } from '../../../core/util.js';
 import { createLog } from '../../../core/log.js';
 import { game } from '../../../core/game.js';
 import { march as marchApi, gameConf, gameData, l10n, ui } from '../../../core/game-api.js';
 import { reactor } from '../../../core/reactor.js';
 import { isTypingTarget } from '../../../core/hotkeys.js';
-import { Battle, marchTroopCount } from '../../../core/battle.js';
+import { Battle, marchTroopCount, troopOf } from '../../../core/battle.js';
 import { march } from '../../../core/march.js';
 import { SKIN_MARCH_GAP_MS } from '../../../core/march-rhythm.js';
 import { createTouchBar, normalizeTouchBarMode, normalizeTouchBarSlots } from './touch-bar.js';
@@ -120,6 +131,8 @@ import {
   CMD_ALLIANCE_DEFEND,
   CMD_GET_ASSISTANCE_DATA,
   CMD_ALLIANCE_GET_A_BUILDING_INFO,
+  CMD_CQ26_BEAST_ACTIVATE,
+  MARCH_TYPE_CQ26_BEAST,
 } from './constants.js';
 import {
   IDLE_MODE,
@@ -161,13 +174,12 @@ import {
  *         capacity 可选：容量读取器 (comp,target,branch)=>({now,max,unit:'troop'|'march',blocked?:boolean}|null|Promise)，
  *           null=不设闸（fail-open）；unit='troop' 按士兵数截断，'march' 按队伍数判满；
  *           blocked=true 表示目标明确不可增援（如 222 被拒），本串直接中止
- *         stay 可选：(comp,branch)=>boolean —— 该分支是否「驻留型」（增援/驻军：部队到达目标后驻守、
- *           不会自己返程）。相位 D 对驻留型改挂「到达后的首个非在途态」销账归位（实证：城市增援 2=ARRIVED、
- *           塔驻军 11=OCCUPY），不等 state 3/4；攻打类分支绝不能声明——到达态就是开战，归位必须等返程结算。
  *         read 可选：目标适配器 (comp)=>{x,y,siteId?,serverId?,entityType?}|null——面板把坐标存在非 tileInfo
- *           形状时由它接管（见 readSiteTarget：遗迹面板只有 _siteData.X/Y）；缺省读 field 指向的 tileX/tileY };
+ *           形状时由它接管（见 readSiteTarget：遗迹面板只有 _siteData.X/Y）；缺省读 field 指向的 tileX/tileY,
+ *         direct 可选：true = 该面板**不发 902**，走直发专属流程（现只有 CQ26 冰原巨熊 2125 即时结算 PVE：
+ *           组兵后一条包打出去，不切皮/不查在途/不进三连；marchTypes 从缺）};
  * NMarchType 见 WorldMapCommon 的 MarchType 枚举。
- * @type {Array<{key:string, label:string, cls:string, field:string, marchTypes:object, marchMembers?:object, gate?:function(object,string):(string|null), read?:function(object):(object|null), branchOf?:function(object):(string|null), noTriple?:boolean, uniqueTarget?:boolean|function(string):boolean, uniqueTypes?:string[]|function(string):string[], uniqueScope?:string|function(string):string, verbs?:object, capacity?:function(object,object,string):(object|null|Promise), stay?:function(object,string):boolean }>}
+ * @type {Array<{key:string, label:string, cls:string, field:string, marchTypes?:object, marchMembers?:object, direct?:boolean, gate?:function(object,string):(string|null), read?:function(object):(object|null), branchOf?:function(object):(string|null), noTriple?:boolean, uniqueTarget?:boolean|function(string):boolean, uniqueTypes?:string[]|function(string):string[], uniqueScope?:string|function(string):string, verbs?:object, capacity?:function(object,object,string):(object|null|Promise) }>}
  */
 const QUICK_ATTACK_TARGETS = [
   {
@@ -187,10 +199,6 @@ const QUICK_ATTACK_TARGETS = [
     capacity: cityCapacity,
     // 增援分支必须查在途（游戏此时按钮语义是撤回）；攻打分支保持改前行为（不查）。
     uniqueTarget: function (branch) {
-      return branch === 'reinforce';
-    },
-    // 驻留型：增援部队到达盟友城后驻守（实证 10019 停在 state2=ARRIVED，撤回才返程）
-    stay: function (comp, branch) {
       return branch === 'reinforce';
     },
   }, // ATTACK_PLAYER（跨服战场经 resolve 漂移到 150/170/110/181）/ ALLIANCE_REINFORCE（1205）
@@ -220,6 +228,26 @@ const QUICK_ATTACK_TARGETS = [
     marchTypes: { attack: 5 },
     gate: cq26MonsterGate,
   }, // ATTACK_MONSTER
+  // CQ26 冰原「挑战巨兽」（冰原巨熊面板 CQ26WLWorldChallengeBossPop，subpack）：这个面板**不发 902**——
+  // 原生 onClickAttackBtn 组包 BattleType.PVM + marchType.CQ26_WASTELAND_ATTACK_MONSTER(327) 交
+  // startBattleWithCampMarchCheck，RealNBattleModel 拦截后改发一条 **2125 即时结算 PVE**
+  // （{wastelandIndex,troop}，伤害计入个人/全区进度，奖励按个人累计伤害档发；与 cq26/wl-beast 自动攻打同一包）。
+  // 故本面板走 spec.direct 直发通道：快捷键 = 组兵 + 一条包，跳过原生那张组兵面板；客户端没有 902，
+  // 但服务端受理后自建一条 marchType=327 的出征行军（实录见 beastMarchId），故没有坐标语义、
+  // 不挂同地块在途闸，但切皮四相位照走（认领 327 的 marchId 挂 C/D）。
+  // 面板态判据逐条抄 onClickAttackBtn / cpnUpdate1000MS（按钮可点态）：extData.type===FIGHTING(2) &&
+  // expireTime>ServerTime；wastelandIndex 取 extData.specIndex（= 分区 showNum，与 2111 的 wastelandIndex 同源）；
+  // 原生 CheckMarchNumEnough()（无空闲行军队列就不发）在直发流程里查 march.canMarch()。
+  // 2125 占队列名额且只吃当前空闲兵力，同一只重复打无增量伤害 ⇒ Shift 三连没有意义（直发只发一波）。
+  // 不预校行动体力：2125 不吃体力（cq26/wl-beast 结论），且 MONSTER_GROUP 查表缺失只会误拦。
+  {
+    key: 'cq26Beast',
+    label: 'CQ26冰原巨熊',
+    cls: 'CQ26WLWorldChallengeBossPop',
+    field: '_tileInfo',
+    direct: true,
+    gate: cq26BeastGate,
+  },
   {
     key: 'mine',
     label: '矿点',
@@ -230,11 +258,6 @@ const QUICK_ATTACK_TARGETS = [
     // 以游戏 MarchType 枚举为权威源（GATHER_RESOURCE=3）；数值仅符号漂移兜底
     marchMembers: { attack: 'gatherResource' },
     gate: mineGate,
-    // 采集 = 驻留型：部队到达后进 GATHERING(5) 一直采集，不会自己返程（满载/手动撤回才回），
-    // 相位 D 必须挂「到达后的首个非在途态」；否则待机皮要等 15 分钟看门狗兜底（真机反馈：下资源点后不回待机皮）。
-    stay: function () {
-      return true;
-    },
   }, // GATHER_RESOURCE 位（无主采集/盟友帮忙采/敌方抢采同号，游戏 AttackPVR 一个包）
   // 世界 BOSS 面板（一 class 吃四实体，按 tileInfo.type 分流，口径同游戏 WorldBossDetailPanel._onClickAttackBtn）：
   //   普通 Boss(11)=ATTACK_WORLDBOSS(14)；BOSS_V2 实体(298)=ATTACK_WORLD_BOSS_V2(298)；宝藏守卫（高级/低级，
@@ -287,10 +310,6 @@ const QUICK_ATTACK_TARGETS = [
     gate: siteGate,
     // cohort_num 约束「我方到该点队伍数」，攻/增援同闸（WorldSiteDetailPanel 出师表同口径）
     capacity: siteCapacity,
-    // 己盟遗迹增援 = 驻留型（部队驻守遗迹不回程）；攻打不声明（归位须等返程结算）
-    stay: function (comp) {
-      return siteMine(comp);
-    },
   },
   // 同一系列的「遗迹出兵详情」弹窗（WorldSiteDetailPanel，由 V4 面板的 onCollect/onReinforce 调
   // ShowWorldSiteView(PointId) 开）：同一个 cls 吃多个视图，只登记两个确定的征兵视图——
@@ -302,7 +321,7 @@ const QUICK_ATTACK_TARGETS = [
   //     出兵键走 kvk_Assembly：marchType 同号 TO_KVK_ALLIANCE_BUILD(40)、targetPos = extData.rpt || pt
   //     （新地图系统下 rpt），nowNum=_detailData.army_size、maxNum=KVK_BUILDING[bid].force_capacity；
   //     地块类型非 KVK_ALLIANCE_FLAG/FORTRESS 时游戏会改发 41，但本视图只由那两个地块的面板打开，故取 40。
-  //     在途闸同游戏（只认同为 40 的行军、同地块），支援=驻留型。
+  //     在途闸同游戏（只认同为 40 的行军、同地块），支援部队到达后驻守领地。
   // 其余视图（2/9 王座、4/6 塔·雪人、7 CAB 领地、10/11 边境、12 GVE 怪）一律不登记：同一 cls 只能一个 spec，
   // 靠 branchOf 把非出兵视图挡在门外，避免对象池残留 SiteData 被当成遗迹发出去。
   {
@@ -330,10 +349,6 @@ const QUICK_ATTACK_TARGETS = [
     uniqueScope: function (branch) {
       return branch === 'territory' ? 'tile' : 'any';
     },
-    // 堡垒增援（联盟保卫战）/八国领地支援 = 驻留型：到达后驻守目标，不自己返程
-    stay: function (comp, branch) {
-      return branch === 'fort' || branch === 'territory';
-    },
   },
   // 机械大师的塔（NWorldTowerPopup，subpack2）：资源塔/兵营/增益塔共用一个面板，本塔与友方塔都在
   // 「驻军」语义（onSelfArmyInClick / onHelpBtnClick → showSiteDetail → armyInCallBack → TOWER_ASSISTANCE /
@@ -355,10 +370,6 @@ const QUICK_ATTACK_TARGETS = [
     uniqueTarget: function (branch) {
       return branch === 'reinforce';
     },
-    // 驻军 = 驻留型（实证 10019 停在 state11=OCCUPY，撤回才返程）
-    stay: function (comp, branch) {
-      return branch === 'reinforce';
-    },
   },
   // 固定建筑三兄弟（本端阵营→按钮看面板，增援=驻军；敌方→攻打）：
   //   AVA（AVAFixedBuilidngPop，无双峡谷四代共用；源码拼写就是 Builidng）、
@@ -378,10 +389,6 @@ const QUICK_ATTACK_TARGETS = [
     gate: fixedGate,
     capacity: fixedCapacity,
     uniqueTarget: true,
-    // 驻军 = 驻留型（同塔：到达后驻守建筑，不自己返程）
-    stay: function (comp, branch) {
-      return branch === 'reinforce';
-    },
   },
   {
     key: 'kvkBuild',
@@ -395,10 +402,6 @@ const QUICK_ATTACK_TARGETS = [
     gate: fixedGate,
     capacity: fixedCapacity,
     uniqueTarget: true,
-    // 驻军 = 驻留型（同塔：到达后驻守建筑，不自己返程）
-    stay: function (comp, branch) {
-      return branch === 'reinforce';
-    },
   },
   // 八国联盟领地建筑（电力站/堡垒，截图里「电力站」那张耐久度/状态/联盟/战区 + 侦察/攻击/集结/超级集结）：
   // 地块类型 KVK_ALLIANCE_FLAG、KVK_ALLIANCE_FORTRESS 在 NWorldMapFactorySettings 的 clickTilePopup 里
@@ -417,7 +420,6 @@ const QUICK_ATTACK_TARGETS = [
   // NWorldMapUtils.ShowKVKAllianceTerritory(tileInfo, _detailData)（WorldSiteDetailPanel ViewType=5），
   // 那个面板的出兵键最终走 kvk_Assembly：marchType 仍是 TO_KVK_ALLIANCE_BUILD(40)（同号！攻/支援由服务端按归属裁决），
   // targetPos 仍取 extData.rpt || extData.pt，nowNum/maxNum 同源；这里直接把这一跳做成一键，省掉中间界面。
-  // 驻留语义：支援部队到达后驻守建筑、不会自己返程，故 reinforce 分支声明 stay。
   {
     key: 'kvkAllianceBuild',
     label: '八国联盟建筑（电站/堡垒）',
@@ -432,10 +434,6 @@ const QUICK_ATTACK_TARGETS = [
     // 游戏只认 marchType 同为 40 的行军（别的动作打同一地块不拦），故按成员名收窄，别用裸 true。
     uniqueTarget: true,
     uniqueTypes: ['toKvkAllianceBuild'],
-    // 支援 = 驻留型（部队到达后驻守建筑，不自己返程）
-    stay: function (comp, branch) {
-      return branch === 'reinforce';
-    },
   },
   {
     key: 'cncBuild',
@@ -448,9 +446,36 @@ const QUICK_ATTACK_TARGETS = [
     gate: fixedGate,
     capacity: fixedCapacity,
     uniqueTarget: true,
-    // 驻军 = 驻留型（同塔：到达后驻守建筑，不自己返程）
-    stay: function (comp, branch) {
-      return branch === 'reinforce';
+  },
+  // KVK 方舟（熔火/裂土方舟，即「方舟争夺」那张面板）：点 SG 新图的方舟地块（实体 SG_Hot_Spring /
+  // 组件 NWISGHotSpringContent）走 NWorldMapTileClickUtils.clickSGHotSpring → OpenUI(NWorldSGHotSpringPopup, tileInfo)，
+  // 「加入战斗」原生态 onAttack 用 getAttackerMyArmys() + targetPos=cc.v2(tileX,tileY) 组
+  // BattleData(SG_Hot_Spring, {targetPos, marchType})，经 RealNBattleModel.start_SG_HotSpring → 902
+  // MARCH_WORLD_POINT，载荷与其余场景同形（无时间/速度参数，客户端不算到达时间）。
+  // 坐标就是面板 tileX/tileY（游戏自己这么发），故默认 readTileTarget 直接可用、不需 read 适配器。
+  // marchType 六形态按服旗选号（见 kvkArkMember）。阶段不设闸（fr_ark32 任何阶段均可行军）；
+  // 同一方舟只能派一支部队（fr_ark31 / kvk_ark_error_01）⇒ 挂同地块在途闸（已入驻 state 11 也算占用，
+  // 由 march.isOccupying 覆盖），并按成员名收窄——别拿别的动作（40/111/197 等）打同一地块时误拦。
+  // Shift 三连让位（noTriple）：第二波必被自己的在途/服务端同舟单队拒，白掉队列名额。
+  // 报文已由真人录制逐键对过（dashcam 20270101T043906-march-info+push-tileinfo seq=27385，
+  //   应答 s=0 回 marchInfo state=1 / marchType=41 / cMid=30639）：marchType=41、x/y=面板 tileX/tileY、
+  //   armyList===armyListNew、heroList=[170,174,169]、trapList=[]、break=0、formation=0、formationV2=1001。
+  //   同形报文另有 13 发（0115×11 由 kvk-ark-fight 自动化、153029×2 由面板「加入战斗」手工），全部成功；
+  //   其中 153029 seq=6113 那一刻地块 extData.st2=1（和平/备战期）——fr_ark32「任何阶段均可行军」得证，
+  //   故绝不许拿 st2 拦。方舟面板自身只多打两条读包（1496 FR_ARK_INFO、905 GET_MARCH_TIME），无前置写包。
+  {
+    key: 'kvkArk',
+    label: 'KVK方舟',
+    cls: 'NWorldSGHotSpringPopup',
+    field: '_tileInfo',
+    marchTypes: { attack: 41 },
+    marchMembers: { attack: kvkArkMember },
+    gate: kvkArkGate,
+    noTriple: true,
+    uniqueTarget: true,
+    // 在途闸只认本场景当前形态的那个号（同一面板六形态共用，号随服旗变）
+    uniqueTypes: function () {
+      return [kvkArkMember()];
     },
   },
   // 钢铁战车（XL2 战区对决）：我方龙与敌方龙共用一个面板 WorldDragonKingDuelPop（subpack2，点地块由
@@ -636,6 +661,38 @@ function cq26MonsterGate(comp) {
   if (!e) return null;
   if (e.point < cost) return 'no-energy ' + e.point + '/' + cost;
   return null;
+}
+
+/** @type {number} CQ26WLChallengeBossStatus.FIGHTING = 2（攻打按钮可点态：NOT_OPEN0 / WAIT_FIGHT1 / FIGHTING2 / ENDED3） */
+const CQ26_BOSS_STATUS_FIGHTING = 2;
+
+/**
+ * CQ26 冰原巨熊面板前置闸（只读）：逐条复刻原生「攻打」按钮此刻可点的判据——
+ * onClickAttackBtn 的 `extData.type!==FIGHTING || extData.expireTime<=ServerTime` 只弹 rank_activity01
+ * （cpnUpdate1000MS 每秒按同式把按钮置灰并亮 noOpenLab），命中即一行 info 收摊、不发 2125。
+ * 地块信息未落地（extData 缺）时放行，交服务器裁决（与其余闸同口径）；服务器时刻不可得时只查状态位。
+ * @param {object} comp CQ26WLWorldChallengeBossPop 组件实例
+ * @returns {string|null} 拒绝原因；null=可发
+ */
+function cq26BeastGate(comp) {
+  var ext = comp._tileInfo && comp._tileInfo.extData;
+  if (!ext) return null;
+  var type = ext.type | 0;
+  if (type !== CQ26_BOSS_STATUS_FIGHTING) return 'not-fighting type=' + type;
+  var now = Math.floor(gameData.serverTime() || 0);
+  if (now > 0 && (Number(ext.expireTime) || 0) <= now) return 'window-expired';
+  return null;
+}
+
+/**
+ * wastelandIndex 取值：面板 extData.specIndex（源码 onClickAttackBtn 组包时就是这个字段，
+ * 与 2111 wastelandList[].wastelandIndex / 317 地块 m.specIndex 同源）。
+ * @param {object} comp CQ26WLWorldChallengeBossPop 组件实例
+ * @returns {number} >0 为有效分区号；0=读不到
+ */
+function cq26BeastIndex(comp) {
+  var ext = comp && comp._tileInfo && comp._tileInfo.extData;
+  return ext ? Number(ext.specIndex) | 0 : 0;
 }
 
 /** @type {number} GameDefine.ResourceType.AllianceDuelMine=30：联盟对决矿（游戏换用 Alliance_Duel_Mine_March=164，不是采集 3） */
@@ -1139,7 +1196,7 @@ function siteGate(comp) {
 }
 
 /**
- * 遗迹归属判定（siteGate 与「驻留型」stay 判定共用同一口径，不得两处各写一份）：
+ * 遗迹归属判定（siteGate 分攻/增援共用同一口径，不得两处各写一份）：
  * Alliance.Aid>0 才算在盟（跨服登录窗口期控制器可能未就绪，isInAlliance 不可靠）；
  * 本盟 Aid 与 Owner.Aid 相等才算己方（updateView 的 btnReInForce 判据）。
  * @param {object} site 遗迹数据
@@ -1151,16 +1208,6 @@ function siteOwnership(site) {
   var aid = al && al.Aid != null && al.Aid > 0 ? al.Aid : null;
   var mine = !!(aid && site && site.Owner && String(site.Owner.Aid) === String(aid));
   return { ud: ud, al: al, aid: aid, mine: mine };
-}
-
-/**
- * 当前面板的遗迹是否己盟占领（spec.stay 用）：与 siteGate 同一归属口径，
- * 读不到（无站点/无盟/无 Owner）一律 false——当归攻打处理，归位等返程结算，宁慢不错。
- * @param {object} comp WorldSitePanelV4 组件
- * @returns {boolean}
- */
-function siteMine(comp) {
-  return siteOwnership(siteDataOf(comp)).mine;
 }
 
 /**
@@ -1370,6 +1417,24 @@ function kvkOwnAllianceBuild(d) {
 }
 
 /**
+ * KVK 方舟（熔火/裂土方舟）的按键前置闸：只读面板态，不发包。
+ *   - `_tileInfo.extData` 缺 = onShow 首参还没落地（target 能读到坐标却不代表面板数据齐），不发；
+ *   - `_hotSpringCfg` 缺 = initView 取 KVK_BUILDING（或 CAB/TM/大师/传奇表）失败，面板自己会 onBtnClose，不发；
+ *   - `btnNode.active === false` = 观战神/只读打开（onShow 第二参为真时「加入战斗」整块不摆，只留跳转），不发。
+ * 阶段（extData.st2）不设闸：fr_ark32 明文「任何阶段均可向方舟行军」，备战期正是提前到位的主战场；
+ * 同舟只能一支部队（fr_ark31 / kvk_ark_error_01）由 uniqueTarget 的同地块在途闸承担。
+ * @param {object} comp NWorldSGHotSpringPopup 组件实例
+ * @returns {string|null} 拒绝原因；null=可发
+ */
+function kvkArkGate(comp) {
+  var tile = comp && comp._tileInfo;
+  if (!tile || !tile.extData) return 'no-tile-info';
+  if (!comp._hotSpringCfg) return 'cfg-missing';
+  if (comp.btnNode && comp.btnNode.active === false) return 'join-btn-hidden';
+  return null;
+}
+
+/**
  * 固定建筑的驻军容量（只对增援分支）：`_buildData.force_capacity` vs `_detailData.army_size`，
  * 与三个面板 AttackCityinfo 的 `otherData.nowNum/maxNum` 逐字同源；单位=士兵数，攻打不截断。
  * @param {object} comp 三个固定建筑面板任一
@@ -1416,6 +1481,24 @@ function avaBuildMember() {
   if (f.master) return 'masterWorldBuild';
   if (f.teamLegend) return 'teamLegendWorldBuild';
   return 'toAvaWorldBuild';
+}
+
+/**
+ * KVK 方舟的 marchType 成员名（函数值，供 resolveMarchType 逐次求值）：方舟面板 NWorldSGHotSpringPopup
+ * 在八国/新 CAB/TM/大师/传奇/中立六种形态共用，游戏 onAttack 按服旗选号（源码逐字：
+ * isNewCAB→TO_AVA_WORLD_BUILD、isTMServer→TM_WORLD_BUILD、isMasterMatch→MASTER_WORLD_BUILD、
+ * isTeamLegendServer→TEAM_LEGEND_WORLD_BUILD、(isEniNeutralMatch||isCQ25NeutralMatch)→TO_CNC_WORLD_BULDING，
+ * 其余默认 TO_KVK_WORLD_BUILD(41)）。判定序与游戏一致；判定器符号缺失时全 false → 回 41。
+ * @returns {string} SYM.marchEnum 成员名
+ */
+function kvkArkMember() {
+  var f = marchApi.flags();
+  if (f.ava) return 'toAvaWorldBuild';
+  if (f.tm) return 'tmWorldBuild';
+  if (f.master) return 'masterWorldBuild';
+  if (f.teamLegend) return 'teamLegendWorldBuild';
+  if (f.eni) return 'toCncWorldBuilding';
+  return 'toKvkWorldBuild';
 }
 
 /**
@@ -1475,7 +1558,7 @@ function gapSinceSkinSend() {
 async function waitMarchRhythm(key, stepNo) {
   var rhythm = SKIN_MARCH_GAP_MS - msSinceLastSkinSend();
   if (rhythm <= 0) return true;
-  log.debug('wait march rhythm before 902. key=%s;step=%d;wait=%dms', key, stepNo, rhythm);
+  log.debug('wait march rhythm before send. key=%s;step=%d;wait=%dms', key, stepNo, rhythm);
   await sleep(rhythm, ctxRef && ctxRef.signal);
   return aliveFn();
 }
@@ -1952,6 +2035,15 @@ function dispatchFire(digit, triple) {
     }
   }
 
+  // 直发类面板（spec.direct，现只有 CQ26 冰原巨熊 2125）：没有 902、没有三连，组兵与发包全在专属流程里。
+  // 放在英雄闸之前：那条预检只服务于 attackFlow 的「不白切皮」，直发流程自己在 build 后复检。
+  if (spec.direct) {
+    cq26BeastAttack(spec, comp, digit).catch(function (err) {
+      log.warn('direct attack flow threw!', err);
+    });
+    return;
+  }
+
   var planList = [{ kind: 'preset', index: digit }];
   // Shift/长按 = 三连；一键一包的场景（spec.noTriple，如钢铁战车同地块重复派必被游戏自拦）让位，不白掉两波队列名额
   if (triple && !spec.noTriple) {
@@ -2030,30 +2122,101 @@ function barWatch() {
 }
 
 /**
- * 本波确定没打出去时的收尾：A 相真切过出征皮就把皮按待机档归位。
+ * 认领「2125 之后服务端自建的那条出征行军」的 marchId。
+ * 客户端不发 902，但 2125 一受理，服务端就把部队派出去并推一条 marchType=327 的 10019（报文实证
+ * dashcam 20270101T153029：2125 应答与 10019 同毫秒，marchStartTime=发包时刻，约 9s 转 state=3 返程）。
+ * 认领它是为了接上与 902/1205 完全相同的相位 D：开始返程(3)/到家(4) 把皮归回待机档。
+ * 数据源走 856 权威读；推送偶有毫秒级延迟，故几次短退避重试（读不到就当没有，交给看门狗兜底）。
+ * 判据：marchType=327（以游戏 MarchType 枚举为准，符号漂移时退常量）+ 仍在途 + 起始时刻不早于发包前 3s，取最新一条。
+ * @param {number} sinceTs 本次发包时刻（Date.now()）
+ * @returns {Promise<string|null>} marchId 字符串；认领不到回 null
+ */
+async function beastMarchId(sinceTs) {
+  var want = marchApi.typeOf('cq26WastelandAttackMonster', MARCH_TYPE_CQ26_BEAST);
+  var st = march.State || {};
+  for (var k = 0; k < 3; k++) {
+    var ms = await march.list();
+    var best = null;
+    for (var i = 0; i < ms.length; i++) {
+      var m = ms[i];
+      if (!m || !m.id || m.type !== want) continue;
+      if (m.state !== st.INIT && m.state !== st.MARCHING) continue;
+      if (m.marchStartTime > 0 && m.marchStartTime * 1000 < sinceTs - 3000) continue;
+      if (!best || m.marchStartTime >= best.marchStartTime) best = m;
+    }
+    if (best) return best.id;
+    if (k < 2) await sleep(250, ctxRef && ctxRef.signal);
+  }
+  return null;
+}
+
+/**
+ * 「出征已经开始」的皮姿态：立刻穿战斗皮（主战皮）——不是打完才换。
+ * 902/1205 由相位 C 在回包瞬间做同一件事；直发类面板（2125）没有回包可挂，就在发出去之后立刻调本函数。
+ * marchId 传经营地那条 327 行军的 id（beastMarchId 认领）→ 与 902/1205 一样入在途账本，
+ * 返程边沿（state 3/4）由相位 D 把皮归回待机档；认领不到（推送延迟/跨服）传 null，
+ * 此时只有 C 相穿战斗皮、没有 D，账本不会挂死。链不在场/已在战斗皮 → 零发包 no-op。
+ * @param {string} tag 日志定位（direct / abort / …）
+ * @param {string|number|null} [marchId] 本次出征的 marchId（直发类由 beastMarchId 认领）
+ * @returns {Promise<void>}
+ */
+async function switchToBattleSkin(tag, marchId) {
+  var r = await afterMarchSwap({
+    cfg: cfg.skinSwap,
+    net: net,
+    signal: ctxRef && ctxRef.signal,
+    marchId: marchId == null ? null : marchId,
+  });
+  var emit = r.reason === REASON.SWITCH || r.reason === REASON.REJECTED ? log.info : log.debug;
+  emit(
+    'skin battle after ' + tag + '. reason=%s;landed=%s;code=%d;rt=%dms;tracked=%s',
+    r.reason,
+    r.landed,
+    r.code,
+    r.rtMs,
+    r.tracked,
+  );
+}
+
+/**
+ * 出征没打出去 / 直发早退时的收尾：按待机档把皮换回去（没开始打仗，就不该继续挂着出征皮）。
+ * 在场判据与 skin-swap 的 chainActive 同口径：**真切换过（switched）或本来就在出征皮上（already-on-target）**。
+ * already 也必须归位——那是 0 发 855 的短路，皮仍停在出征皮（防御弱一档）。
  * 报文实证 dashcam 20261126T025211：902 被拒时相位 C（只在回包 ok 时跑）不执行，皮整场停在出征皮
  * ——下一波只能拿一行 `pre skip already-on-target` 兼说“其实上一波没打”。
  * 账本里还有在途波次时 restoreIdleSkin 自己会让位给相位 D，不抢切。
- * @param {boolean} full 本波是否满编（只有满编波才会走 A 相）
  * @param {object|null} swap preMarchSwap 产物
+ * @param {string} tag 日志定位（abort / direct）
  * @returns {Promise<void>}
  */
-async function revertSkinOnAbort(full, swap) {
-  if (!full || !swap || swap.skipped || swap.reason !== REASON.SWITCH) return;
+async function restoreSkinQuietly(swap, tag) {
+  if (!swap || (swap.reason !== REASON.SWITCH && swap.reason !== REASON.ALREADY)) return;
   var r = await restoreIdleSkin({
     cfg: cfg.skinSwap,
     net: net,
     signal: ctxRef && ctxRef.signal,
   });
-  // 真发了包（切成果/被拒）才 info；链不在场、已在目标皮、账本非空（交相位 D）都是循环态 no-op
+  // 真发了包（切成果/被拒）才 info；已在待机皮、账本非空（交相位 D）都是循环态 no-op
   var emit = r.reason === REASON.SWITCH || r.reason === REASON.REJECTED ? log.info : log.debug;
   emit(
-    'skin revert after abort. reason=%s;landed=%s;code=%d;rt=%dms',
+    'skin revert after ' + tag + '. reason=%s;landed=%s;code=%d;rt=%dms;pre=%s',
     r.reason,
     r.landed,
     r.code,
     r.rtMs,
+    swap.reason,
   );
+}
+
+/**
+ * 本波确定没打出去时的收尾（只有满编波才会走 A 相）。
+ * @param {boolean} full 本波是否满编
+ * @param {object|null} swap preMarchSwap 产物
+ * @returns {Promise<void>}
+ */
+async function revertSkinOnAbort(full, swap) {
+  if (!full) return;
+  await restoreSkinQuietly(swap, 'abort');
 }
 
 /**
@@ -2093,9 +2256,6 @@ async function attackFlow(spec, target, planList, branch, comp) {
     typeof spec.uniqueTypes === 'function' ? spec.uniqueTypes(key) : spec.uniqueTypes;
   var uniqueScope =
     typeof spec.uniqueScope === 'function' ? spec.uniqueScope(key) : spec.uniqueScope;
-  // 驻留型分支（spec.stay，增援/驻军）：部队到达后驻守目标、不自己返程，
-  // 相位 D 必须改挂到达边沿（城市增援 state2 / 塔驻军 state11），否则待机皮要等 15 分钟看门狗兜底。
-  var stay = !!(spec.stay && spec.stay(comp, key));
 
   // 目标容量：开始前读一次，逐波扣减（士兵数截断 / 队伍数扣 1）。
   // 只对声明了 capacity 的 spec 且只在增援分支生效（capacity 内部自己判 branch），攻打不截断。
@@ -2161,7 +2321,8 @@ async function attackFlow(spec, target, planList, branch, comp) {
     }
 
     var step = planList[i];
-    // 三连只有波1 是满编预设（有效战力）：切皮只跟满编波走，陪次数的 minimal 波照发不切、不入账。
+    // 三连只有波1 是满编预设（有效战力）：切皮只跟满编波走，陪次数的 minimal 波照发不切、不入账
+    // （用户定档：波2/波3 不用切城皮，别把陪次波也拉进切皮链）。
     // 增援（defend/1205）与攻打同属满编出征：A 相预切让重算器吃到出征皮上限（多带兵，随后仍按容量截断），
     // C 相回切让到达时刻按主战皮结算 buff——增援驻防同样适用，故不再按动词排除。
     var full = step.kind === 'preset';
@@ -2344,7 +2505,6 @@ async function attackFlow(spec, target, planList, branch, comp) {
           net: net,
           signal: ctxRef && ctxRef.signal,
           marchId: (dret && dret.marchInfo && dret.marchInfo.marchId) || null,
-          stay: stay,
         });
         var line = 'skin swap post. key=%s;step=%d;reason=%s;landed=%s;code=%d;rt=%dms;tracked=%s';
         // 真发了包（切成果 / 被服务器拒）才 info；链不在场与零发包 no-op 走 debug（循环态降噪）
@@ -2374,6 +2534,169 @@ async function attackFlow(spec, target, planList, branch, comp) {
       await sleep(cfg.tripleIntervalMs, ctxRef && ctxRef.signal);
     }
   }
+}
+
+/**
+ * 直发流程（spec.direct）：CQ26 冰原巨熊的一条 2125 即时结算 PVE——预切出征皮 → 组兵 → 发包 → 穿战斗皮。
+ * 与 attackFlow 的差异是「客户端不发 902」：不查同地块在途（载荷里没有坐标），不进三连
+ * （每发都占行军队列名额且同一只重复打无增量伤害）；切皮照做——服务端受理 2125 后会派一条
+ * marchType=327 的出征行军（beastMarchId 认领它的 marchId），相位 C/D 与 902/1205 同一条收尾链路。
+ * 认领不到（推送延迟/跨服）时退化成只有 C 相：穿战斗皮，不挂 D。
+ * 没打出去（英雄闸/重算降级/空兵/被拒）的早退走待机档，出征没开始就按待机姿态待着。
+ * 保留的共同闸门：行军队列名额（对齐原生 onClickAttackBtn 的 CheckMarchNumEnough）、同 cmd 在途频控、
+ * 英雄闸（build 后复检）、空兵闸、重算降级闸。组兵口径与 cq26/wl-beast 自动攻打一致：
+ * preset().adjust().autoFill() 只用当前空闲兵力（2125 只能动用未外派的英雄/军阵/机甲）。
+ * 面板已开 → 打几次由按键次数决定（当日只打一次的账在 cq26/wl-beast 那条自动腿上，手动一键不接管）。
+ * @param {object} spec 场景定义
+ * @param {object} comp 面板组件实例
+ * @param {number} digit 预设号 1-8
+ * @returns {Promise<void>}
+ */
+async function cq26BeastAttack(spec, comp, digit) {
+  var idx = cq26BeastIndex(comp);
+  if (!(idx > 0)) {
+    log.info('panel without wastelandIndex, skip. key=%s', spec.key);
+    return;
+  }
+  if (!march.canMarch()) {
+    log.info('no free march slot, abort. key=%s;idx=%d', spec.key, idx);
+    return;
+  }
+  if (net.isSending(CMD_CQ26_BEAST_ACTIVATE)) {
+    log.info('beast attack in flight, abort. key=%s;idx=%d', spec.key, idx);
+    return;
+  }
+
+  // ── 相位 A 预切（与 attackFlow 满编波同口径）：切出征皮 → 等重算值膨胀，故组兵必须在切皮之后。
+  var swap = await preMarchSwap({
+    cfg: cfg.skinSwap,
+    net: net,
+    signal: ctxRef && ctxRef.signal,
+    presetIndex: digit,
+  });
+  if (!aliveFn()) return;
+  if (swap.skipped) {
+    log.debug('skin swap pre skip. key=%s;reason=%s', spec.key, swap.reason);
+  } else {
+    log.info(
+      'skin swap pre. key=%s;reason=%s;landed=%s;code=%d;rt=%dms;base=%s;load=%s',
+      spec.key,
+      swap.reason,
+      swap.landed,
+      swap.code,
+      swap.rtMs,
+      swap.base,
+      swap.load,
+    );
+  }
+  // 855 与写动作共用服务器那条全局节奏闸（见 waitMarchRhythm）；未切皮时零等待。
+  if (!(await waitMarchRhythm(spec.key, 1))) return;
+
+  var plan = new Battle().plan().preset(digit).adjust().autoFill();
+  var marchData = plan.build();
+  if (!aliveFn()) return;
+
+  var heroChk = plan.heroStatus();
+  if (heroChk && heroChk.missing.length) {
+    log.info(
+      'hero not ready after recalc, abort. key=%s;idx=%d;preset=%d;expected=%d;ready=%d',
+      spec.key,
+      idx,
+      digit,
+      heroChk.expected,
+      heroChk.ready,
+    );
+    ui.toast('战斗预设英雄未全部归队，未发兵');
+    await restoreSkinQuietly(swap, 'direct');
+    return;
+  }
+  // 重算器不可用 ⇒ 没经游戏实时校准的载荷，宁可不发（与 cq26/wl-beast 同口径：攻打队伍必须校准）
+  if (marchData.recalcDegraded) {
+    log.warn(
+      'battle recalc unavailable (uncalibrated payload), skip. key=%s;preset=%d',
+      spec.key,
+      digit,
+    );
+    await restoreSkinQuietly(swap, 'direct');
+    return;
+  }
+  if (marchTroopCount(marchData) <= 0) {
+    log.info('no army to dispatch, abort. key=%s;idx=%d;preset=%d', spec.key, idx, digit);
+    await restoreSkinQuietly(swap, 'direct');
+    return;
+  }
+
+  var troop = troopOf(marchData);
+  var sendErr = '';
+  var sendTs = Date.now();
+  var ret = await net.sendGuarded(
+    CMD_CQ26_BEAST_ACTIVATE,
+    { wastelandIndex: idx, troop: troop },
+    {
+      protocol: 'sendPBV2',
+      onError: function (err) {
+        sendErr = (err && err.message) || String(err);
+      },
+    },
+  );
+  if (!aliveFn()) return;
+
+  // 没发出去/被拒 = 没有出征（服端不会建 327 行军）⇒ 按待机档收尾，与 attackFlow 的被拒同规；
+  // 受理了才是「开打」：立刻穿战斗皮，并认领那条 327 行军的 marchId 挂相位 D（返程边沿回待机档）。
+  if (!ret || !ret.ok) {
+    if (!ret || ret.code === CODE_NOT_SENT) {
+      log.warn(
+        '2125 not sent%s. key=%s;idx=%d;preset=%d',
+        sendErr ? ' (threw: ' + sendErr + ')' : ' (in-flight gate or timeout)',
+        spec.key,
+        idx,
+        digit,
+      );
+    } else {
+      log.info(
+        '2125 rejected. key=%s;idx=%d;preset=%d;code=%d;reason=%s;data=%s',
+        spec.key,
+        idx,
+        digit,
+        ret.code,
+        (ret && ret.reason) || '-',
+        ret.data,
+      );
+    }
+    await restoreSkinQuietly(swap, 'rejected');
+    return;
+  }
+  var marchId = await beastMarchId(sendTs);
+  if (!aliveFn()) return;
+  if (!marchId) {
+    log.debug('beast march not claimed after 2125, no phase D. key=%s;idx=%d', spec.key, idx);
+  }
+  await switchToBattleSkin('direct', marchId);
+  if (!aliveFn()) return;
+
+  var troops = marchTroopCount(marchData);
+  // 应答成形但 isOk 非真 = 本场已无增量伤害/时机不对：照抄 feat 的 info 级口径，不重发
+  var d = parseData(ret.data) || {};
+  if (!d.isOk) {
+    log.info(
+      '2125 no incremental damage (isOk=%s). key=%s;idx=%d;preset=%d',
+      String(d.isOk),
+      spec.key,
+      idx,
+      digit,
+    );
+    return;
+  }
+  log.info(
+    '2125 beast attacked. key=%s;idx=%d;preset=%d;troops=%d;slots=%d;heroes=%d;formationV2=%d',
+    spec.key,
+    idx,
+    digit,
+    troops,
+    troop.armyPosList.length,
+    troop.heroList.length,
+    troop.formationV2,
+  );
 }
 
 /**
@@ -2523,9 +2846,10 @@ function run(ctx) {
   //   run 挂（arm 内部先摘再挂，resume 重跑不会重复注册）、pause 摘。
   armSkinSwap(swapHost());
   log.info(
-    'started, hooks=%d;skinSwap=%s;touchBar=%s;battlefield=%s',
+    'started, hooks=%d;skin=%d/%d;touchBar=%s;battlefield=%s',
     hooks.size,
-    cfg.skinSwap && cfg.skinSwap.enabled ? 'on' : 'off',
+    cfg.skinSwap ? cfg.skinSwap.marchSkin : SKIN_UNSET,
+    cfg.skinSwap ? cfg.skinSwap.battleSkin : SKIN_UNSET,
     cfg.touchBar,
     JSON.stringify(marchApi.flags()),
   );
@@ -2605,20 +2929,21 @@ const TOUCH_BAR_FIELDS = [
 ];
 
 /**
- * 面板字段：开关 + 两张皮 + 待机档 + 两行说明。
+ * 面板字段：两张皮 + 待机档 + 两行说明（**没有总开关**：切皮是出征/增援/直发攻打的底层行为，
+ * 选好两皮即生效，未选皮时整条链短路）。
  * 说明文字用 type:'note'（纯静态整行说明，不挂配置键）。
  * 三张皮的选择**不做 showIf 收起**：玩家要在翻开关之前就能先把皮挑好（选项表同步读本地数据，不发包）。
  * @type {Array<object>}
  */
 const SKIN_SWAP_FIELDS = [
-  { key: 'skinSwapEnabled', type: 'checkbox', label: '出征自动切城皮', section: '城皮切换' },
   {
     key: '_skinSwapNote',
     type: 'note',
     section: '城皮切换',
     text:
       '出征前换「出征皮肤」多带兵，出发后立即换回「主战皮肤」（加成按主战算）。' +
-      '两皮都选且不同、当前非默认城皮（1 格小城）时才切换。',
+      '只选皮、无需开关：两皮都选且不同、当前非默认城皮（1 格小城）时自动切换；' +
+      '攻击、增援、冰原巨熊攻打都走这套。',
   },
   {
     key: 'swapSkinMarch',
@@ -2698,8 +3023,8 @@ reactor.register({
     touchBar: 'auto',
     // 按钮布局：默认只放常用的 1-3（3×3 九宫格行优先，0=空位；玩家可在面板里拖拽增删）
     touchBarSlots: [1, 2, 3, 0, 0, 0, 0, 0, 0],
-    // 城皮切换：默认关 + 两皮未选（哨兵）+ 待机回主战皮——未动面板时行为与改前逐字节一致
-    skinSwapEnabled: false,
+    // 城皮切换：底层行为恒开（无面板开关）+ 两皮未选（哨兵）+ 待机回主战皮。
+    // 两皮未选时 planSwaps 判 skin-unset 短路，零发包——未动面板时行为与改前逐字节一致。
     swapSkinMarch: SKIN_UNSET,
     swapSkinBattle: SKIN_UNSET,
     swapIdleMode: IDLE_MODE.BATTLE,

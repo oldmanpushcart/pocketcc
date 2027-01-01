@@ -42,7 +42,7 @@ const { reactor } = await import('../../extension/src/core/reactor.js');
 const { storage } = await import('../../extension/src/core/storage.js');
 const { gameData } = await import('../../extension/src/core/game-api.js');
 const { todayStr } = await import('../../extension/src/core/util.js');
-const { luckyBagOrds, todaySnapshot, todayText } =
+const { luckyBagOrds, todaySnapshot, todayText, capDayKeyOf } =
   await import('../../extension/src/feats/activity/floatcar/index.js');
 
 /** 读回微任务落地（ensureLoaded 走 Promise.resolve(storage.data.get).then） */
@@ -219,6 +219,35 @@ test('面板取值：未读回 — → 权威优先 → 任一缺失整组回退
     gameData.itemDropReceivedNum = origItemDrop;
     storage.data.get = origGet;
     storage.data.set = origSet;
+  }
+});
+
+test('capDayKeyOf：熔断归属日取游戏日界（UTC+8 0 点），不跟本机日历日走', () => {
+  const DAY = 86400;
+  const BOUNDARY = 1797004800; // 满足 (t-57600) % 86400 === 0 的游戏日界
+  assert.equal((BOUNDARY - 57600) % DAY, 0, 'fixture 自检：确为日界');
+  const origServerTime = gameData.serverTime;
+  const origNextReset = gameData.nextDailyResetTs;
+  gameData.serverTime = () => BOUNDARY;
+  gameData.nextDailyResetTs = (t) => t - ((t - 57600) % DAY) + DAY;
+  try {
+    // 日界前后各 2 秒分属不同游戏日，键差恰好一日（应答跨 0 点回来时按发起时刻记账的依据）
+    const before = capDayKeyOf(BOUNDARY - 2);
+    const after = capDayKeyOf(BOUNDARY + 2);
+    assert.equal(before, BOUNDARY - DAY);
+    assert.equal(after, BOUNDARY);
+    assert.equal(after - before, DAY);
+    // 缺省取现（不传参）
+    assert.equal(capDayKeyOf(), BOUNDARY);
+
+    // 日界不可用（登录未就绪/符号漂移）→ 回退本机日历日，保住熔断本身
+    gameData.nextDailyResetTs = () => 0;
+    assert.equal(capDayKeyOf(BOUNDARY), todayStr(BOUNDARY));
+    gameData.serverTime = () => 0;
+    assert.equal(capDayKeyOf(0), todayStr());
+  } finally {
+    gameData.serverTime = origServerTime;
+    gameData.nextDailyResetTs = origNextReset;
   }
 });
 

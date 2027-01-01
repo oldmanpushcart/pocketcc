@@ -36,8 +36,16 @@ const SERVER_TIME = 1000000;
 const NOW_MS = SERVER_TIME * 1000;
 const STAGE_END = SERVER_TIME + 100000;
 
-// 争夺中：stages[1] -200 → r0 = -100，offset 100 < 3600
-const FIGHT_MATCH = { first_time: 100, fight_duration: 3600, peace_time: 82800 };
+// 争夺中：stages[1] -200 → r0 = -100，offset 100 < 3600；单轮 = prepare 290 + battle 10 = 300（轮界 r0+300k）
+const FIGHT_MATCH = {
+  first_time: 100,
+  fight_duration: 3600,
+  peace_time: 82800,
+  prepare_time: 290,
+  battle_time: 10,
+};
+// 同上但轮次列缺失（表未就绪）：轮长不可读应 fail closed（不轮换）
+const NO_ROUND_MATCH = { first_time: 100, fight_duration: 3600, peace_time: 82800 };
 // 休战中：offset 100 ≥ 10，距下一场 910s（> advance 30）
 const PEACE_MATCH = { first_time: 100, fight_duration: 10, peace_time: 1000 };
 
@@ -251,7 +259,8 @@ function setup(overrides) {
     emitUI: () => {
       uiEmits++;
     },
-    log: silentLog(),
+    log: o.log || silentLog(),
+    getStorage: () => o.storage || null,
     createCycle: o.createCycle || cycle.factory,
   };
   const engine = new ArkFightEngine(env);
@@ -785,42 +794,200 @@ test('引擎：刷新后按投影认领方舟行军（不重复派兵）', async
   assert.equal(s.engine.getReason(), 'occupied');
 });
 
-test('引擎：perRound 每场结束 904 撤回并等投影确认，限频重试', async () => {
-  let clock = NOW_MS;
-  const matchRef = { current: FIGHT_MATCH };
+test('引擎：perRound 轮长取场次表（prepare+battle），轮界过后 904 撤回并等投影确认', async () => {
+  let serverSec = SERVER_TIME;
+  // r0 = SERVER_TIME-100；单轮 290+10=300 ⇒ 本轮界 = SERVER_TIME+200
+  const ROUND_END = SERVER_TIME + 200;
   const s = setup({
-    now: () => clock,
-    kvkOverrides: { arkMatchRow: () => matchRef.current },
-    cfg: { enabled: true, rotation: 'perRound', rows: [{ preset: 1, arks: [1] }] },
+    now: () => serverSec * 1000,
+    kvkOverrides: { kvk: { serverTime: () => serverSec } },
+    cfg: { enabled: true, rotation: 'perRound', rows: [{ preset: 1, arks: [1, 2] }] },
   });
   await s.engine.tickOnce();
   assert.equal(s.march.calls.attack.length, 1);
   assert.equal(s.engine.out[0].marchId, '777');
+  assert.equal(s.engine.out[0].roundEnd, ROUND_END, '轮界 = r0 + 1×轮长');
 
-  matchRef.current = PEACE_MATCH;
+  // 同一轮内继续驻守：轮界未过不撤
   s.march.marches = [{ id: '777', type: 41, isOccupying: true, target: { x: 10, y: 20 } }];
+  serverSec = ROUND_END - 5;
+  await s.engine.tickOnce();
+  assert.deepEqual(s.march.calls.recall, []);
+  assert.equal(s.engine.getReason(), 'occupied');
+
+  // 越过轮界 → 撤还在驻守的队
+  serverSec = ROUND_END + 1;
   await s.engine.tickOnce();
   assert.deepEqual(s.march.calls.recall, ['777']);
   assert.equal(s.engine.getReason(), 'recalling');
   assert.equal(s.march.calls.attack.length, 1);
 
-  // 同一时刻再来一拍：不重复刷 904，也不派兵
+  // 同一轮再来一拍：不重复刷 904
   await s.engine.tickOnce();
   assert.deepEqual(s.march.calls.recall, ['777']);
   assert.equal(s.march.calls.attack.length, 1);
 
   // 超限频窗口仍未见回城 → 重试一次
-  clock += 31000;
+  serverSec += 31;
   await s.engine.tickOnce();
   assert.deepEqual(s.march.calls.recall, ['777', '777']);
   assert.equal(s.march.calls.attack.length, 1);
 
-  // 投影确认回城 → 行释放；休战期不可派
+  // 投影确认回城 → 行释放，按轮换派下一座（#1 → #2）
   s.march.marches = [];
   await s.engine.tickOnce();
-  assert.equal(s.engine.out[0], undefined);
+  assert.equal(s.march.calls.attack.length, 2);
+  assert.equal(s.engine.out[0].arkNo, 2);
+  assert.equal(s.engine.out[0].roundEnd, ROUND_END + 300, '新轮界按同一轮网格下推');
+});
+
+test('引擎：轮次列读不到 → 不轮换（fail closed），派兵不受影响', async () => {
+  let serverSec = SERVER_TIME;
+  const s = setup({
+    now: () => serverSec * 1000,
+    kvkOverrides: { kvk: { serverTime: () => serverSec } },
+    cfg: { enabled: true, rotation: 'perRound', rows: [{ preset: 1, arks: [1] }] },
+  });
+  s.kvk.arkMatchRow = () => NO_ROUND_MATCH;
+  await s.engine.tickOnce();
   assert.equal(s.march.calls.attack.length, 1);
-  assert.equal(s.engine.getReason(), 'wait-window');
+  assert.equal(s.engine.out[0].roundEnd, undefined, '轮长不可读就不记轮界');
+
+  s.march.marches = [{ id: '777', type: 41, isOccupying: true, target: { x: 10, y: 20 } }];
+  serverSec += 1000;
+  await s.engine.tickOnce();
+  assert.deepEqual(s.march.calls.recall, [], '轮长读不到绝不猜着撤');
+  assert.equal(s.engine.getReason(), 'round-unreadable');
+});
+
+test('引擎：出发时机 = 下一轮界 − 余量 − 实测行军时长，不提前去空守', async () => {
+  let serverSec = SERVER_TIME;
+  const ROUND_END = SERVER_TIME + 200; // r0 = SERVER_TIME-100，轮长 300
+  const s = setup({
+    now: () => serverSec * 1000,
+    kvkOverrides: { kvk: { serverTime: () => serverSec } },
+    cfg: { enabled: true, rotation: 'perRound', rows: [{ preset: 1, arks: [1] }] },
+  });
+  // 实测单程 60s（来源：投影 marchArrive − marchStartTime）
+  s.engine.travelSec[1] = 60;
+  // 目标：轮界前 30s 抵达（余量 ARK_ADVANCE_SEC，且 ≥ battle_time 10s）⇒ 出发 = 轮界 −30 −60
+  const GO_AT = ROUND_END - 30 - 60;
+
+  serverSec = GO_AT - 1;
+  await s.engine.tickOnce();
+  assert.equal(s.march.calls.attack.length, 0, '没到点不出发');
+  assert.equal(s.engine.getReason(), 'wait-round');
+
+  serverSec = GO_AT;
+  await s.engine.tickOnce();
+  assert.equal(s.march.calls.attack.length, 1, '到点才派兵');
+});
+
+test('引擎：赶不上本轮界的行军不发（免得落地即被轮换召回白跑）', async () => {
+  let serverSec = SERVER_TIME;
+  const ROUND_END = SERVER_TIME + 200; // 轮长 300
+  const s = setup({
+    now: () => serverSec * 1000,
+    kvkOverrides: { kvk: { serverTime: () => serverSec } },
+    cfg: { enabled: true, rotation: 'perRound', rows: [{ preset: 1, arks: [1] }] },
+  });
+  s.engine.travelSec[1] = 60;
+  serverSec = ROUND_END - 5; // 只剩 5s，单程 60s 必跨过界
+  await s.engine.tickOnce();
+  assert.equal(s.march.calls.attack.length, 0, '赶不上轮界就不出发');
+  assert.equal(s.engine.getReason(), 'wait-round');
+
+  // 下一轮界的出发点 = 下一轮界 − 余量 − 单程
+  serverSec = ROUND_END + 300 - 30 - 60;
+  await s.engine.tickOnce();
+  assert.equal(s.march.calls.attack.length, 1, '等下一轮界的出发点再派');
+});
+
+test('引擎：从投影学到单程行军时长与真实轮界，并按赛季落盘恢复', async () => {
+  const saved = {};
+  const storage = {
+    data: {
+      get: async (k) => saved[k],
+      set: async (k, v) => {
+        saved[k] = v;
+      },
+    },
+  };
+  const cfg = { enabled: true, rotation: 'perRound', rows: [{ preset: 1, arks: [1, 2] }] };
+  let serverSec = SERVER_TIME;
+  const s = setup({
+    storage,
+    now: () => serverSec * 1000,
+    kvkOverrides: { kvk: { serverTime: () => serverSec } },
+    cfg,
+  });
+  await s.engine.tickOnce();
+  assert.equal(s.engine.out[0].arkNo, 1);
+
+  // 投影里出现该队：marchStartTime SU-40 / marchArrive SU-40+75 ⇒ 单程 75s；轮界按出发时刻反推
+  const started = SERVER_TIME - 40;
+  s.march.marches = [
+    {
+      id: '777',
+      type: 41,
+      isOccupying: true,
+      target: { x: 10, y: 20 },
+      marchStartTime: started,
+      marchArrive: started + 75,
+    },
+  ];
+  serverSec = SERVER_TIME + 5;
+  await s.engine.tickOnce();
+  assert.equal(s.engine.travelSec[1], 75);
+  assert.equal(s.engine.out[0].roundEnd, SERVER_TIME + 200);
+  const rec = saved['pocketcc.feat.kvk_ark_fight.state'];
+  assert.ok(rec && typeof rec === 'object');
+  assert.match(String(rec.season), /#/);
+  assert.equal(rec.rows[0], 1);
+  assert.equal(rec.travel['1'], 75);
+
+  // stop/start 不清基线；新实例（页面刷新）从盘上恢复：旅行时长与上次派驻都在
+  s.engine.stop();
+  assert.equal(s.engine.lastArk[0], 1);
+  s.engine.start();
+  assert.equal(s.engine.lastArk[0], 1);
+  const second = setup({ storage, cfg });
+  await second.engine.tickOnce();
+  assert.equal(second.engine.travelSec[1], 75);
+  assert.equal(
+    second.engine.out[0].arkNo,
+    2,
+    '盘上基线是 #1 → 新实例接着派 #2（不回头从最小号重开）',
+  );
+});
+
+test('引擎：每拍状态摘要只在变化时落一行（轮换/轮次/阶段/在外/占用/实测时长）', async () => {
+  const lines = [];
+  const log = {
+    debug: (...a) => lines.push(a),
+    info() {},
+    warn() {},
+    error() {},
+  };
+  let serverSec = SERVER_TIME;
+  const s = setup({
+    log,
+    now: () => serverSec * 1000,
+    kvkOverrides: { kvk: { serverTime: () => serverSec } },
+    cfg: { enabled: true, rotation: 'perRound', rows: [{ preset: 1, arks: [1] }] },
+    marchOverrides: { attack: () => ({ ok: false, code: 7, data: null }) },
+  });
+  await s.engine.tickOnce();
+  await s.engine.tickOnce();
+  const states = lines.filter((a) => String(a[0]).indexOf('state.') === 0);
+  assert.equal(states.length, 1, '同状态连拍只落一行');
+  assert.deepEqual(states[0].slice(1), ['perRound', '1', 'fight', 0, 0, '-', 'attack-rejected']);
+
+  serverSec += 300;
+  await s.engine.tickOnce();
+  const after = lines.filter((a) => String(a[0]).indexOf('state.') === 0);
+  assert.equal(after.length, 2, '轮次变化 → 再落一行');
+  assert.equal(after[1][2], '2');
 });
 
 test('引擎：无空名额时按开关撤 1 条普通田', async () => {
@@ -842,6 +1009,41 @@ test('引擎：无空名额时按开关撤 1 条普通田', async () => {
   assert.deepEqual(off.march.calls.recall, []);
   assert.equal(off.march.calls.attack.length, 0);
   assert.equal(off.engine.getReason(), 'no-free-slot');
+});
+
+test('UI：方舟队列 dynlist 描述符——单兵(0)不互斥/战斗占用置灰/越界回显/摘要与新行', () => {
+  const fd = specOf().fields.find((f) => f.key === 'rows');
+  assert.equal(fd.addNoun, '队伍');
+  assert.equal(fd.max, 8);
+  assert.deepEqual(
+    fd.form.map((f) => [f.key, f.kind]),
+    [
+      ['preset', 'select'],
+      ['arks', 'multichips'],
+    ],
+  );
+  const arr = [
+    { preset: 1, arks: [1] },
+    { preset: 0, arks: [2] },
+  ];
+  const opts0 = fd.form[0].options({}, { arr, idx: 0, draft: arr[0] });
+  assert.equal(opts0.length, 9);
+  assert.equal(opts0[0].label, '单兵');
+  assert.ok(!opts0[0].dis, '单兵(0) 不占互斥，任何行可选');
+  assert.ok(!opts0[1].dis, '本行已占的战斗1 不置灰（可保持）');
+  const opts1 = fd.form[0].options({}, { arr, idx: 1, draft: arr[1] });
+  const byP = Object.fromEntries(opts1.map((o) => [o.value, o]));
+  assert.equal(byP[1].dis, true, '战斗1 被首行占用 → 编辑其它行时置灰防呆');
+  assert.match(byP[1].title, /已被其它队伍占用/);
+  // 越界序号回显：草稿含 10 号（表未就绪/换形态）不静默丢设置
+  const chips = fd.form[1].options({}, { arr, idx: 0, draft: { arks: [2, 10] } });
+  assert.deepEqual(chips.map((o) => o.value).slice(-2), [2, 10]);
+  assert.equal(chips.find((o) => o.value === 10).label, '10号');
+  // 摘要口径：名=预设名（0=单兵），值=未指定/前3个/全部 N 座
+  assert.equal(fd.summary({ preset: 0, arks: [] }, {}).name, '单兵');
+  assert.equal(fd.summary({ preset: 1, arks: [] }, {}).val, '未指定');
+  assert.equal(fd.summary({ preset: 1, arks: [2, 5] }, {}).val, '2号/5号');
+  assert.deepEqual(fd.newRule(), { preset: 0, arks: [] });
 });
 
 test('descriptor：4 行状态 + 位置图/轮换/队列/撤田字段且 id/存储键稳定', () => {
@@ -884,7 +1086,8 @@ test('descriptor：4 行状态 + 位置图/轮换/队列/撤田字段且 id/存�
     byKey.rotation.options.map((o) => o.value),
     ['onReturn', 'perRound'],
   );
-  assert.equal(byKey.rows.type, 'kvkark');
+  // 方舟队列已迁 dynlist 统一添加器（2026-12-30，旧 kvkark 行编辑器退役）
+  assert.equal(byKey.rows.type, 'dynlist');
   assert.equal(byKey.recallFarm.type, 'checkbox');
   assert.equal(spec.available().ok, false);
   assert.equal(typeof spec.available().reason, 'string');

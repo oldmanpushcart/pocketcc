@@ -27,10 +27,12 @@ export function getUid() {
 }
 
 /**
- * 从游戏内存读 UID（DataCenter.DATA.UserData.UID）
+ * 从游戏内存读 UID（DataCenter.DATA.UserData.UID）。登录页/加载期取不到返回 null。
+ * 供页面级登录停滞兜底判「已登录不得刷新」——这条判据不能依赖 player 轮询的 currentUid
+ * （轮询自身可能因启动链降级而未启动）。
  * @returns {string|null}
  */
-function readGameUid() {
+export function readGameUid() {
   const dc = game.get('DataCenter');
   const u = dc && dc.DATA && dc.DATA.UserData;
   const uid = u && u.UID;

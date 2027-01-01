@@ -6,7 +6,8 @@
  * 协议字典、去重不变式与合规说明见 core/repair/index.js 头部。
  *
  * 本模块：
- *   - 面板 descriptor（三场地维修矩阵 + 钻石日上限 + 今日已用只读行）；
+ *   - 面板 descriptor（状态栏 5 行 + 自动治疗矩阵 + 三场地维修矩阵 + 钻石日上限，四段默认折叠）；
+ *   - 自动治疗（244 降级 / 205/218 降级合成）由 core/repair 自动循环拍内执行；
  *   - push 唤醒（10120 / 13006 / 无双四模式队列变化）+ 慢心跳兜底；
  *   - pass 串行化由引擎负责：本 feat 的 pass 与战备坞 execute 排队共用同一在途令牌表，不会第二枪。
  *   - 配置经 configure() 灌入引擎；reactor 对未启用功能的重推也会经 toModuleCfg 同步，
@@ -17,6 +18,9 @@ import { createCycle } from '../../../core/cycle.js';
 import { createLog } from '../../../core/log.js';
 import {
   IDLE_TICK_MS,
+  applyAutoHealCell,
+  autoHealStatus,
+  autoHealSummary,
   configure as configureService,
   defaultConfig,
   goldLedger,
@@ -43,6 +47,40 @@ const log = createLog('QUICK-REPAIR');
 /** @type {object} 面板配置（configure 灌入 toModuleCfg 产物） */
 var MCFG = normalize({});
 
+/** 三场地矩阵字段数据（按场地可选项生成；只读常量避免重复计算） */
+const BASE_MTX = venueMatrixSelectField('base');
+const CSB_MTX = venueMatrixSelectField('csb');
+const AVA_MTX = venueMatrixSelectField('ava');
+
+/**
+ * 维修矩阵折叠摘要：启用 n/m 或未启用。
+ * @param {string} key 配置键
+ * @param {number[]} codes 可选类型码
+ * @returns {function(object):string}
+ */
+function matrixSummary(key, codes) {
+  return function (c) {
+    var map = (c && c[key]) || {};
+    var on = 0;
+    for (var i = 0; i < codes.length; i++) {
+      if (Number(map[codes[i]]) > 0) on++;
+    }
+    return on > 0 ? '启用 ' + on + '/' + codes.length : '未启用';
+  };
+}
+
+/**
+ * 今日数量读数：未读回前显 '—'（不谎报 0），按服务器日界日账归零。
+ * @param {string} key 日账键（repaired / healed / items）
+ * @returns {string}
+ */
+function ledgerCountText(key) {
+  goldLedger.ensureLoaded();
+  if (!goldLedger.loaded()) return '—';
+  var n = Math.max(0, Math.floor(Number(goldLedger.get(key)) || 0));
+  return n + ' 个';
+}
+
 /** @type {object|null} reactor 上下文；alive() 反映运行态，pause 后在飞流程自然退出 */
 var ctxRef = null;
 
@@ -65,6 +103,7 @@ async function cycleRun() {
     signal: function () {
       return ctxRef && ctxRef.signal;
     },
+    autoHeal: true,
   });
   if (!aliveFn()) return 0;
   // 本拍有写动作落地：立即补一拍取确认读（缩小在途窗）；在飞期间攒下的触发同理
@@ -108,15 +147,11 @@ function run(ctx) {
   goldLedger.ensureLoaded(); // 预热日账，首拍即可按「钻石日上限」扣减（未读回前钻石分支静默一拍，安全优先）
   configureService(MCFG);
   log.info(
-    'started. base=%s;csb=%s;ava=%s;speed=%s/%s/%s/%s/%s;goldCap=%d;poll=%ds',
+    'started. base=%s;csb=%s;ava=%s;autoHeal=%s;goldCap=%d;poll=%ds',
     JSON.stringify(MCFG.repairBase),
     JSON.stringify(MCFG.repairCsb),
     JSON.stringify(MCFG.repairAva),
-    MCFG.speedBaseNormal,
-    MCFG.speedBaseThor,
-    MCFG.speedCsb,
-    MCFG.speedAvaNormal,
-    MCFG.speedAvaThor,
+    autoHealSummary(MCFG),
     MCFG.goldDailyCap,
     MCFG.pollIntervalSec,
   );
@@ -135,16 +170,16 @@ function configure(partial) {
   return MCFG;
 }
 
-/** @type {object} descriptor 默认配置（全场地所有加速默认不加速；基地/无双默认修普通兵） */
+/** @type {object} descriptor 默认配置（全场地所有加速默认不加速；基地/无双默认修普通兵；自动治疗默认全关） */
 const DEFAULT_CFG = defaultConfig();
 
 /**
  * 向 reactor 注册本功能说明书：战斗设置类，跟随战斗设置生效（不声明 offInCombat，战斗模式下照常修）。
  * kinds 覆盖本服 + 无双峡谷（AVA/TM/大师赛/传奇小队）+ 天梯三国 + 征服者 + 盟决，跨服战场图内持续自动修理；
  * 秘境（pab）由 world 门控隔离，不放行。places 限 base/world（医院 UI 所在场景）。
- * 面板按场地分三段：基地修理厂 / 战场抢修车间 / 无双修理厂——每段「维修矩阵（每格 select: 不维修/普通/道具/钻石）」；
- * 「加速预算」段为钻石日上限（0=不限）+ 「今日」只读行（已用 x/y 或已用 x）。
- * 存档版本 5：migrate 把 v4 数组+速度键合并为每格 mode 对象。
+ * 面板顶部状态栏：自动治疗运行状态 / 今日修复数量 / 今日治疗数量 / 今日道具消耗 / 今日钻石消耗；
+ * 其后「自动治疗」「基地修理厂」「战场抢修车间」「无双修理厂」四段默认折叠并带摘要，加速预算段不折叠。
+ * 存档版本 6：v5→v6 新增 autoHealMatrix（默认全 0，不改变旧存档维修行为）。
  */
 reactor.register({
   id: 'quickRepair',
@@ -155,51 +190,50 @@ reactor.register({
   // csb：跨服天梯（CSB）敌区医院修理，venue 已按 CSB 医院（13006/13007）适配，门控一并放行。
   kinds: ['homeland', 'wushuang', 'kvk', 'sphere', 'adp_war', 'csb'],
   offInCombat: false,
-  version: 5,
+  version: 6,
   migrate: migrateConfig,
   defaults: Object.assign({ enabled: false }, DEFAULT_CFG),
   fields: [
     {
-      key: 'repairBase',
-      label: '维修矩阵',
-      section: '基地修理厂',
-      type: 'matrixselect',
-      codes: venueMatrixSelectField('base').codes,
-      matrix: venueMatrixSelectField('base').matrix,
-      hint: '每格选「不维修/普通维修/道具维修/钻石维修」。普通兵优先扣免费额度、超出扣材料；雷神兵直接扣材料。',
+      key: 'autoHealStatus',
+      label: '自动治疗',
+      type: 'text',
+      status: true,
+      get: function (c) {
+        if (c && c.enabled === false) return '已停用';
+        return autoHealStatus(c);
+      },
     },
     {
-      key: 'repairCsb',
-      label: '维修矩阵（仅雷神）',
-      section: '战场抢修车间',
-      type: 'matrixselect',
-      codes: venueMatrixSelectField('csb').codes,
-      matrix: venueMatrixSelectField('csb').matrix,
-      hint: '跨服天梯赛战场医院，只收雷神。加速协议为全量，取各格最高档。',
+      key: 'todayRepair',
+      label: '今日修复数量',
+      type: 'text',
+      status: true,
+      get: function () {
+        return ledgerCountText('repaired');
+      },
     },
     {
-      key: 'repairAva',
-      label: '维修矩阵',
-      section: '无双修理厂',
-      type: 'matrixselect',
-      codes: venueMatrixSelectField('ava').codes,
-      matrix: venueMatrixSelectField('ava').matrix,
-      hint: '无双四模式（AVA/TM/大师赛/传奇小队）。修理免费、不耗材料，只按档位排队。',
+      key: 'todayHealed',
+      label: '今日治疗数量',
+      type: 'text',
+      status: true,
+      get: function () {
+        return ledgerCountText('healed');
+      },
     },
     {
-      key: 'goldDailyCap',
-      label: '钻石日上限',
-      section: '加速预算',
-      type: 'number',
-      min: 0,
-      step: 100,
-      zeroUnlimited: true,
-      placeholder: '不限',
-      hint: '所有场地钻石加速共享的当日花销上限；留空或 0 = 不限。按服务器日界每日归零。',
+      key: 'todayItems',
+      label: '今日道具消耗',
+      type: 'text',
+      status: true,
+      get: function () {
+        return ledgerCountText('items');
+      },
     },
     {
       key: 'goldUsedToday',
-      label: '今日加速预算',
+      label: '今日钻石消耗',
       type: 'text',
       status: true,
       get: function (c) {
@@ -210,6 +244,85 @@ reactor.register({
         var cap = Number(c && c.goldDailyCap) || 0;
         return cap > 0 ? '已用 ' + Math.min(spent, cap) + '/' + cap : '已用 ' + spent;
       },
+    },
+    {
+      key: 'autoHealMatrix',
+      label: '按军种选择',
+      section: '自动治疗',
+      type: 'matrixselect',
+      codes: BASE_MTX.codes,
+      matrix: BASE_MTX.matrix,
+      rowOptions: [
+        [
+          { value: 0, label: '不治疗' },
+          { value: 1, label: '只降级' },
+          { value: 2, label: '降级合成' },
+        ],
+        [
+          { value: 0, label: '不治疗' },
+          { value: 1, label: '只降级' },
+        ],
+      ],
+      onCellChange: function (map, code, mode) {
+        applyAutoHealCell(map, code, mode);
+      },
+      hint: '普通行三档、雷神行两档（雷神不可合兵，无「降级合成」）；选中即生效，同军种两行降级联动。',
+      secCollapsible: true,
+      secCollapsed: true,
+      secSummary: autoHealSummary,
+    },
+    {
+      type: 'note',
+      section: '自动治疗',
+      text: '244 只带军种：同军种普通与雷神伤兵会一起降级，无法只挑一层；降级会改变部队规格，伤兵不再进入普通维修。',
+      cls: 'qrd-warn',
+    },
+    {
+      key: 'repairBase',
+      label: '维修矩阵',
+      section: '基地修理厂',
+      type: 'matrixselect',
+      codes: BASE_MTX.codes,
+      matrix: BASE_MTX.matrix,
+      hint: '每格选「不维修/普通维修/道具维修/钻石维修」。普通兵优先扣免费额度、超出扣材料；雷神兵直接扣材料。',
+      secCollapsible: true,
+      secCollapsed: true,
+      secSummary: matrixSummary('repairBase', BASE_MTX.codes),
+    },
+    {
+      key: 'repairCsb',
+      label: '维修矩阵（仅雷神）',
+      section: '战场抢修车间',
+      type: 'matrixselect',
+      codes: CSB_MTX.codes,
+      matrix: CSB_MTX.matrix,
+      hint: '跨服天梯赛战场医院，只收雷神。加速协议为全量，取各格最高档。',
+      secCollapsible: true,
+      secCollapsed: true,
+      secSummary: matrixSummary('repairCsb', CSB_MTX.codes),
+    },
+    {
+      key: 'repairAva',
+      label: '维修矩阵',
+      section: '无双修理厂',
+      type: 'matrixselect',
+      codes: AVA_MTX.codes,
+      matrix: AVA_MTX.matrix,
+      hint: '无双四模式（AVA/TM/大师赛/传奇小队）。修理免费、不耗材料，只按档位排队。',
+      secCollapsible: true,
+      secCollapsed: true,
+      secSummary: matrixSummary('repairAva', AVA_MTX.codes),
+    },
+    {
+      key: 'goldDailyCap',
+      label: '钻石日上限',
+      section: '加速预算',
+      type: 'number',
+      min: 0,
+      step: 100,
+      zeroUnlimited: true,
+      placeholder: '不限',
+      hint: '与状态栏「今日钻石消耗」对应：所有场地钻石加速共享的当日花销上限；留空或 0 = 不限。按服务器日界每日归零。',
     },
   ],
   // 未启用时 reactor 不会调 configure，但 registry 的「全量重推」每次都经 toModuleCfg：

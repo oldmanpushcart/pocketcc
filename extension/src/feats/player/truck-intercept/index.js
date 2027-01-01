@@ -41,6 +41,16 @@
  *   服务器拒绝的当日拉黑 blocked 严格分离）。军种只能走 hero.army_type（units armyId 含机甲推不出）；999/927 走旧 net.send
  *   且 ret.data 需 parse；我方战力未探到则 fail-open 退回旧行为、对方军种未知则 fail-closed 不打。
  *
+ * 补打（次优先级）清单：主清单之外的「补打物品清单」（面板 dynlist，候选与目标物品共用同一表推导货物池，
+ *   双向互斥：主清单候选剔补打在列项、补打候选剔主清单在列项；互斥按「当前在列」动态判——主清单是玩家自组组合档，不锚定静态池）。
+ *   命中补打清单且未命中主清单的卡车，**只在补打窗口内**（面板「补打开始」HH:MM → 当日 24:00，默认 22:00）
+ *   于列表打到的当下就地攻打（rank 排全部主清单之后，吃剩余配额），补打与主拦截共用当日 loot_num_max_daily 配额。
+ *   窗口存在的理由：配额是全天共用的有限资源，补打若全天放开，凌晨几轮就把 4 次吃光、目标物品当天再无机会
+ *   （dashcam 实证 01-02：00:11–00:34 四次全给了补打物品，当天仅有的两辆目标物品车还在战力粗筛里没进候选）。
+ *   历史教训（dashcam 实证，已删的「补打池」机制）：服务端 6476 只接受「当前随机列表内」的 truckId，对攒下来的旧车直发
+ *   一律业务拒（ack header.d = mail_title10011「您来晚了」）；被刷走的车会重新刷回列表（17 分钟内到 2.7 小时不等），
+ *   故正解是「列表命中即打」，攒着晚打只会全拒。
+ *
  * 合规：只读游戏数据（经 game-api ACL）+ 直发协议；编队走 core/battle.js 从战斗预设实时重算造数据（不碰游戏本地态、不 OpenUI）。
  *   6476 派真实部队出征战斗、消耗兵力，属派行军类 → 受战斗模式门控 offInCombat:true（战斗态由 reactor 整体 pause，退出即 resume 补扫）。
  */
@@ -90,6 +100,12 @@ const BRANCH = { LAND: 101, SEA: 201, AIR: 301 };
 const BEATS = { 101: 301, 301: 201, 201: 101 };
 /** 战力比可打上限默认值（面板可调，configure 写入 ratio） */
 const RATIO_DEFAULT = { counter: 1.5, same: 1.2, countered: 0.8 };
+/**
+ * 补打窗口起点默认值（当日秒偏移 = 22:00）。补打是「主清单打不到的兜底」，
+ * 若全天放开，凌晨几轮就会把 loot_num_max_daily 配额吃光（01-02 实证：00:11–00:34 四次全给了补打物品，
+ * 目标物品当天的唯一两辆车还没进候选，配额已 4/4）。故只允许在日末窗口内消耗剩余配额。
+ */
+const MAKEUP_START_SEC_DEFAULT = 22 * 3600;
 /** @type {{counter:number, same:number, countered:number}} 运行时可调阈值（我克敌/同军种/我被克 的敌我战力比上限） */
 var ratio = { counter: 1.5, same: 1.2, countered: 0.8 };
 
@@ -109,12 +125,57 @@ const DATA_NAME = 'truckIntercept.blocked';
 const DATA_NAME_STATS = 'truckIntercept.stats';
 
 /**
- * 值得拦截的奖励物品池（itemId 直接来自 lootRewardResult，无需 rewardItems 反解）。
- * 默认优先级 = 序号顺序（面板可拖拽调整 + 逐行勾选是否参与）。itemId 经录制报文与字典表双向实证：
+ * 常用货物 4 项（组合档默认清单 + 弹层「常用在前」锚点；itemId 直接来自 lootRewardResult，无需反解）。
+ *   全量候选池不写死：由 escort_truck 表运行时推导（truckItemPool），表不可用时回退本表。itemId 经录制报文与字典表双向实证：
  *   820016=高级催化剂、69359=中级重装芯片宝箱、1600029=职业道具自选宝箱、2300003=橙色万能碎片。
  * @type {number[]}
  */
 const TRUCK_ITEM_POOL = [820016, 69359, 1600029, 2300003];
+
+/** 货物候选池缓存：表推导成功一次即定格（约 30 项，含常用 4 项）；失败不落缓存，下次面板打开重试 */
+var truckPoolCache = null;
+
+/**
+ * 目标物品候选池（游戏字典表推导，非写死）：escort_truck 表 func_type=dailyEscort 行的四个随机奖励列
+ *   （loot_reward_random / new_loot_reward_random / base_reward_random / new_base_reward_random）→ rewardItems 解析道具 id，
+ *   去重并只保留物品字典可译名者（资源/货币类混入时不展示）。固定货物列 loot_reward/new_loot_reward 不含货物，不参与推导。
+ * @returns {number[]} 候选 itemId 列表；表不可用/解析为空回退 TRUCK_ITEM_POOL
+ */
+function truckItemPool() {
+  if (truckPoolCache && truckPoolCache.length) return truckPoolCache.slice();
+  try {
+    var rows = l10n.tableRows('escort_truck') || [];
+    var cols = [
+      'loot_reward_random',
+      'new_loot_reward_random',
+      'base_reward_random',
+      'new_base_reward_random',
+    ];
+    var out = [];
+    for (var i = 0; i < rows.length; i++) {
+      var r = rows[i] || {};
+      if (String(r.func_type) !== 'dailyEscort') continue;
+      for (var j = 0; j < cols.length; j++) {
+        var rid = Number(r[cols[j]]);
+        if (!rid) continue;
+        var rewards = gameData.rewardItems(rid);
+        for (var k = 0; k < rewards.length; k++) {
+          var iid = Number(rewards[k] && rewards[k].id);
+          if (!isFinite(iid) || iid <= 0 || out.indexOf(iid) !== -1) continue;
+          if (!item.sortResolve(iid)) continue; // 物品字典译不出名 = 非货物道具，不进候选
+          out.push(iid);
+        }
+      }
+    }
+    if (out.length) {
+      truckPoolCache = out;
+      return out.slice();
+    }
+  } catch (e) {
+    log.debug('truckItemPool 表推导失败，回退常用池: ' + (e && e.message));
+  }
+  return TRUCK_ITEM_POOL.slice();
+}
 
 /**
  * 内置调优常量（面板只出优先级/编队，不暴露这些间隔）。
@@ -182,16 +243,19 @@ var lastPointMs = 0;
  *   cycleRun 靠它判别「tick-hop 分段醒」：分段醒只重查表（6486/999），不打列表——分段是防睡错日界的保险，不该是刷新次数消费者。
  */
 var plannedPointMs = 0;
+/**
+ * @type {string} 上一条排程决策回声的档位键（reason|seg@iv；空串 = 本次生命周期还没打过）。
+ *   逐拍打与 cycle 的排程回声重复，故只在档位变化时留痕。
+ */
+var lastPlanKey = '';
 
 /** @type {object|null} 网络底座 */
 var net;
 /** @type {object|null} reactor 上下文；alive() 反映运行态 */
 var ctxRef = null;
 
-/** @type {number[]} 当前优先级顺序（itemId，靠前优先），configure 写入 */
-var order = TRUCK_ITEM_POOL.slice();
-/** @type {Set<number>} 被取消勾选（不参与匹配）的 itemId */
-var disabled = new Set();
+/** @type {number[]} 当前优先级顺序（itemId，靠前优先），configure 写入；配前面一律空（不拦） */
+var order = [];
 /** @type {Map<number,number>} itemId → rank（order 下标），O(1) 匹配与排序 */
 var rankMap = new Map();
 /** @type {number} 出征战斗预设号（1 起） */
@@ -249,6 +313,15 @@ var statsLoaded = false;
 /** 当日计数回读是否在途（面板首次读取时懒加载防重入） */
 var statsLoading = false;
 
+/** @type {Set<number>} 补打品级集合（独立于目标品级，只在补打窗口内生效；空=不限制） */
+var makeupGradeSet = new Set(ALL_GRADES);
+/** @type {Set<number>} 补打（次优先级）物品清单（运行时与主清单互斥：匹配剔当前 order 在列项） */
+var makeupSet = new Set();
+/** @type {number} 补打窗口起点（当日秒偏移；窗口到当日 24:00 自然收口，非法配置回落 22:00） */
+var makeupStartSec = MAKEUP_START_SEC_DEFAULT;
+/** 上次 configure 生效的补打指纹（items+start）：变更即 kick（改早起点落在窗口内要立刻开打） */
+var makeupFp = '';
+
 /**
  * 功能是否仍在运行（定时器与在飞流程的存活判定）
  * @returns {boolean}
@@ -261,7 +334,8 @@ function aliveFn() {
 
 // ── 优先级（configure / rankMap / 匹配） ────────────────────────────────
 /**
- * 池驱动升档迁移：保留 raw 中仍在池内的 itemId（维持相对顺序），再追加池中未出现者到末尾，丢弃池中已消失者。
+ * 清单收敛（组合档语义：在列=参与，行序=优先级）：保留合法 id 并去重（维持相对顺序），不再按池过滤/补尾——
+ *   候选池由表推导且随游戏版本浮动，写死补尾会复活用户已删除的项。
  * @param {*} raw
  * @returns {number[]}
  */
@@ -269,24 +343,16 @@ function migrateOrder(raw) {
   var incoming = Array.isArray(raw) ? raw.map(Number).filter(isFinite) : [];
   var out = [];
   for (var i = 0; i < incoming.length; i++)
-    if (TRUCK_ITEM_POOL.indexOf(incoming[i]) !== -1 && out.indexOf(incoming[i]) === -1)
-      out.push(incoming[i]);
-  for (var j = 0; j < TRUCK_ITEM_POOL.length; j++)
-    if (out.indexOf(TRUCK_ITEM_POOL[j]) === -1) out.push(TRUCK_ITEM_POOL[j]);
+    if (out.indexOf(incoming[i]) === -1) out.push(incoming[i]);
   return out;
 }
 
 /**
- * 注入模块配置：写优先级顺序 + 不参与集合 + 出征预设，重建 rankMap；刷新时刻表（cap × 模板）变更即重排24 格分配。
- * @param {object} partial { order:number[], off:number[], preset:number }（toModuleCfg 产出）
+ * 注入模块配置：写优先级顺序 + 出征预设，重建 rankMap；刷新时刻表（cap × 模板）变更即重排24 格分配。
+ * @param {object} partial { order:number[], preset:number, makeup:{items:number[], start:string, grades:number[]} }（toModuleCfg 产出）
  */
 function configure(partial) {
   order = migrateOrder(partial && partial.order);
-  disabled = new Set(
-    ((partial && partial.off) || []).map(Number).filter(function (n) {
-      return isFinite(n) && TRUCK_ITEM_POOL.indexOf(n) !== -1;
-    }),
-  );
   presetIdx = Math.max(1, Number(partial && partial.preset) || 1);
   // 品级集合：只保留合法 1~5；空集合语义=不限制（不因其误清而静默屏蔽全部）
   var gs = ((partial && partial.grades) || []).map(Number).filter(function (n) {
@@ -314,11 +380,38 @@ function configure(partial) {
   for (var i = 0; i < order.length; i++) rankMap.set(order[i], i);
   if (threatOn && (presetIdx !== prevPreset || !my.ready)) kickNow(); // 换攻击预设/尚未探到：唤醒一轮刷新展示快照（配额耗尽也能探；缓存作废靠 powerFp 比对，不在此处做）
   prevPreset = presetIdx;
+  // 补打（次优先级）清单：列表命中就地打，优先级排全部主清单之后。变更即 kick 让新在列物品立刻参与本轮扫描。
+  var mkRaw = (partial && partial.makeup) || {};
+  var primarySet = new Set(order); // 互斥按「当前在列」动态判：主清单是玩家自组组合档，不再锚定静态池
+  var mkItems = (Array.isArray(mkRaw.items) ? mkRaw.items : []).map(Number).filter(function (n) {
+    return isFinite(n) && n > 0 && !primarySet.has(n);
+  });
+  makeupSet = new Set(mkItems);
+  // 补打窗口起点：HH:MM 解析失败（面板清空/手输乱码）回落 22:00，不因坏配置把补打全天放开
+  var mkStart = hmToSec(mkRaw.start);
+  makeupStartSec = mkStart == null ? MAKEUP_START_SEC_DEFAULT : mkStart;
+  // 补打品级：与目标品级同口径（只留 1~5，空=不限制），但独立成套——改它只影响窗口内的补打候选
+  makeupGradeSet = new Set(
+    (Array.isArray(mkRaw.grades) ? mkRaw.grades : []).map(Number).filter(function (n) {
+      return ALL_GRADES.indexOf(n) !== -1;
+    }),
+  );
+  var mkFp = safeStringify({
+    items: mkItems.slice().sort(function (a, b) {
+      return a - b;
+    }),
+    start: makeupStartSec,
+    grades: Array.from(makeupGradeSet).sort(),
+  });
+  if (mkFp !== makeupFp) {
+    makeupFp = mkFp;
+    if (aliveFn()) kickNow();
+  }
   bus.emit(EVT.UI_REFRESH); // 阈值/开关变更后即时重算面板“可打上限”展示
 }
 
 /**
- * 一车货物里命中「已勾选参与且尚有存货」物品的最优（最小）rank；无命中返回 -1。
+ * 一车货物里命中「清单内且尚有存货」物品的最优（最小）rank；无命中返回 -1。
  * 槽位被抢后 itemId 仍留在 lootRewardResult、只有 itemCount 归 0（口径同游戏 empty.active），故空槽不算命中。
  * @param {object} view LootTruckView
  * @returns {{rank:number, itemId:number}}
@@ -332,15 +425,42 @@ function matchWanted(view) {
     var id = Number(entry.itemId);
     if (!isFinite(id)) continue;
     if (Number(entry.itemCount) <= 0) continue; // 已被抢空的槽（itemCount=0）不参与命中
-    if (disabled.has(id)) continue;
     var rank = rankMap.get(id);
-    if (rank === undefined) continue; // 池外物品不参与
+    if (rank === undefined) continue; // 清单外物品不参与
     if (best === -1 || rank < best) {
       best = rank;
       bestId = id;
     }
   }
   return { rank: best, itemId: bestId };
+}
+
+/**
+ * 货物列表命中补打清单的首个 itemId（纯函数，单测直驱）；空槽（itemCount=0）不算命中（口径同主清单 matchWanted）。
+ * @param {Array<object>} loot lootRewardResult
+ * @param {Set<number>} mkSet 补打物品集合
+ * @returns {number} 命中 itemId；无命中 0
+ */
+export function makeupItemId(loot, mkSet) {
+  if (!mkSet || !mkSet.size || !Array.isArray(loot)) return 0;
+  for (var i = 0; i < loot.length; i++) {
+    var id = Number(loot[i] && loot[i].itemId);
+    if (!isFinite(id) || id <= 0) continue;
+    if (Number(loot[i].itemCount) <= 0) continue;
+    if (mkSet.has(id)) return id;
+  }
+  return 0;
+}
+
+/**
+ * 一车货物命中补打清单的匹配结果（matchWanted 同形：rank 0=命中 / -1=无）。
+ * 补打清单无优先级语义（any-in 命中，存档为 id 数组、与 dynlist/picklist 口径同形），故 rank 只有 0/-1 两态。
+ * @param {object} view LootTruckView
+ * @returns {{rank:number, itemId:number}}
+ */
+function matchMakeup(view) {
+  var id = makeupItemId(view && view.lootRewardResult, makeupSet);
+  return { rank: id ? 0 : -1, itemId: id };
 }
 
 // ── 当日拉黑 ─────────────────────────────────────────────────────────────
@@ -447,6 +567,36 @@ async function rejectToday(key) {
   } catch (err) {
     log.warn('persist blocked failed.', err);
   }
+}
+
+/**
+ * 面板候选池统一视图：常用货物（TRUCK_ITEM_POOL）按清单序在前，其余按表推导序在后。
+ * 目标物品与补打物品两份清单共用这一份序——弹层「常用在前」与退化直列的先后口径因此完全一致，
+ * 不会出现「目标物品看着是货物、补打物品一屏钻石/经验书」这种同一份池子两种长相。
+ * @returns {number[]}
+ */
+function truckPoolOrdered() {
+  var pool = truckItemPool();
+  var out = [];
+  for (var i = 0; i < TRUCK_ITEM_POOL.length; i++) {
+    if (pool.indexOf(TRUCK_ITEM_POOL[i]) !== -1) out.push(TRUCK_ITEM_POOL[i]);
+  }
+  for (var j = 0; j < pool.length; j++) {
+    if (out.indexOf(pool[j]) === -1) out.push(pool[j]);
+  }
+  return out;
+}
+
+/**
+ * 两份清单共用的 dynlist 候选：目标物品与补打物品**同池同序全量给**，互斥不在这里做剔除——
+ * 剔除会让两个弹层长相不同（剔光常用项还会退化成全量直列、丢掉「展开全部」），用户读到的是
+ * 「补打池清单和目标物品池不一样」。已挂在对方清单里的物品由 dynlist 的 fd.lockFrom 置灰标「已添加」，
+ * 点不动但看得见。互斥的实际约束仍在运行时（configure 里补打集剔除主清单在列项，主清单优先）。
+ * 候选不取「扫描见过物品」——lootRewardResult 含非货物奖励，直接作候选会混入钻石/经验书类杂质。
+ * @returns {number[]}
+ */
+function truckCandidates() {
+  return truckPoolOrdered();
 }
 
 // ── 每日配额同步 ─────────────────────────────────────────────────────────
@@ -584,14 +734,17 @@ function buildTroop() {
 // ── 战力/军种探测 + 克制判定 ──────────────────────────────
 /**
  * 品级是否命中勾选集（空集=不限制；grade=0 表解析不到→ fail-open 不淘汰）。
- * @param {number} grade
+ * 两套集合各管各的：目标物品用 gradeSet、「补打品级」用 makeupGradeSet（只在补打窗口内有候选，
+ * 故窗口外这层判定根本不参与）——补打品级调窄不会连带削掉主清单的拦截面，反之亦然。
+ * @param {Set<number>} set 品级勾选集（空=不限制）
+ * @param {number} grade 表解析出的品级
  * @returns {boolean}
  */
-function gradeOk(grade) {
-  if (gradeSet.size === 0) return true;
+export function gradeHit(set, grade) {
+  if (!set || set.size === 0) return true;
   var g = Number(grade) || 0;
   if (!g) return true;
-  return gradeSet.has(g);
+  return set.has(g);
 }
 
 /**
@@ -863,17 +1016,27 @@ function attackable(cand) {
 }
 
 /**
- * 对一辆车「打到不能打为止」：只要仍每日有次数、该车仍可打且仍命中已勾选物品，就反复 6476。
+ * 对一辆车「打到不能打为止」：只要仍每日有次数、该车仍可打且仍命中目标物品，就反复 6476。
  * 每发后读应答权威覆盖 daily.used 与该车计数；被服务器拒即当日拉黑该车并收手。永不 reject。
+ * 匹配器按候选分流：主清单候选用 matchWanted（rank 优先级）；补打候选（cand.makeup）用 matchMakeup
+ * （补打清单无优先级语义，any-in 命中）——池子/窗口补打车的续打判据是「补打物品还在」，与主清单 rank 无关。
  * 带每车每轮硬护栏（maxTries）：正常打满也到不了，仅防应答字段结构漂移致计数不推进而死循环白耗配额。
  * @param {object} cand 候选
  * @returns {Promise<string>} 'done'（正常收敛/无兵）| 'blacklisted'（服务器拒绝已拉黑）| 'notsent'（在途/异常收手）
  */
 async function lootFlow(cand) {
   var v = cand.view;
+  var match = cand.makeup ? matchMakeup : matchWanted;
   var maxTries = (cand.spec.failMax || 5) + (daily.sameTruckMax || 2) + 2;
   var tries = 0;
-  while (aliveFn() && dailyLeft() > 0 && attackable(cand) && matchWanted(v).rank !== -1) {
+  // 补打候选额外带窗口闸：跨 0 点时 ensureDay 会把配额清零，若不复查窗口，窗口前建队的补打车会用新一天的配额继续打
+  while (
+    aliveFn() &&
+    dailyLeft() > 0 &&
+    attackable(cand) &&
+    match(v).rank !== -1 &&
+    (!cand.makeup || inMakeupWindow())
+  ) {
     if (++tries > maxTries) {
       log.warn(
         'truck %s hit per-round try cap %d, stop (counters not converging?).',
@@ -951,7 +1114,7 @@ async function lootFlow(cand) {
 
 // ── 刷列表（生产） ───────────────────────────────────────────────────────
 /**
- * 刷一轮：同步配额 → 配额闸门 → 拉列表（首发 6473/后续 6474，reloadGap 节流）→ 过滤可打候选（命中勾选物品 + 通过校验 + 未被拒拉黑）
+ * 刷一轮：（按需同步配额）→ 配额闸门 → 拉列表（首发 6473/后续 6474，reloadGap 节流）→ 过滤可打候选（命中勾选物品 + 通过校验 + 未被拒拉黑）
  *   → 按优先级升序排 → 整批替换 queue → 交消费。永不 reject。
  * @param {boolean} [resyncOnly] tick-hop 分段醒口径：只做重查表（6486 同步配额/刷新点 + 999 我方快照）就返回，
  *   不出列表请求、不推 refreshUsed（分段是防睡错日界的保险，不是刷新次数消费者）
@@ -959,7 +1122,11 @@ async function lootFlow(cand) {
  */
 async function doScan(resyncOnly) {
   try {
-    await fetchRefresh();
+    // 6486 只在三种情形出网：① 分段醒（tick-hop）重查表；② 刷新点未知（冷启动/推送未到过）；
+    // ③ 配额已耗尽（唯一能替 21551 报「刷新点已到」的时钟）。
+    // 正常扫拍不再轮询：配额与刷新点由 21551 推送（实测 7/7 同时带 lootNum 与 nextRefreshLootNumTime）
+    // 与 6476 应答维护；实证单账号单日 7,367 发 6486 只有 0~2 次状态跃变，且跃变 2/2 都被推送同帧覆盖。
+    if (resyncOnly || !daily.refreshMs || dailyLeft() <= 0) await fetchRefresh();
     if (!aliveFn()) return;
     if (threatOn) await probeSelf(); // 解耦：每轮一进来先探我方快照（不依赖配额/新列表），保证面板展示与后续判定都有数据
     if (resyncOnly) {
@@ -1025,12 +1192,15 @@ async function doScan(resyncOnly) {
 /**
  * 从原始车队列表构造粗筛候选：命中已勾选物品 + 通过攻击校验 + 未被当日拉黑/本轮跳过 + 非同联盟 + 品级命中
  *   + （启用判定时）战力粗筛（敌 > 我×1.5 连克制都赢不了 → 直接淘汰，省一次 927）→ 按优先级升序。
+ *   三分支：命中主清单 → 常规候选；只命中补打清单 → 次优先级候选（rank 排主清单之后，就地打）。
  * @param {object[]} list LootTruckView 数组
- * @returns {object[]} 候选（{view,key,rank,itemId,itemName,spec}）
+ * @returns {object[]} 候选（{view,key,rank,itemId,itemName,spec,makeup?}）
  */
 function buildCandidates(list) {
   var myAid = gameData.myAid();
   ensureDay();
+  // 补打窗口（日末剩余配额兜底）：窗口外补打车不进候选，主清单不受影响。每轮只判一次，纯本地零发包。
+  var makeupOpen = inMakeupWindow();
   var cands = [];
   for (var i = 0; i < list.length; i++) {
     var view = list[i];
@@ -1039,16 +1209,36 @@ function buildCandidates(list) {
     if (!key || blocked.trucks.indexOf(key) !== -1) continue; // 当日被服务器拒绝拉黑
     if (skipRound.has(key)) continue; // 本轮已判“打不过”跳过（内存态，与拒绝拉黑分离）
     var m = matchWanted(view);
-    if (m.rank === -1) continue; // 无命中已勾选物品
+    var makeupId = 0;
+    if (m.rank === -1) {
+      if (!makeupOpen) continue; // 窗口外：只认主清单
+      makeupId = matchMakeup(view).itemId;
+      if (!makeupId) continue; // 主清单与补打清单均无命中
+    }
     var uv = view.userView || {};
     if (myAid > 0 && bits.int64ToNum(uv.allianceId) === myAid) continue; // ⑥同联盟（dailyEscort 不可打）
     var spec = truckSpec(view.truckSpecId);
     if (!spec) continue;
-    if (!gradeOk(spec.grade)) continue; // 品级不在拦截范围
+    if (!gradeHit(makeupId ? makeupGradeSet : gradeSet, spec.grade)) continue; // 品级不在拦截范围（两份清单各用各的品级）
     if (threatOn && my.ready) {
-      // 战力粗筛（只排“克制也打不过”的硬天花板）
+      // 战力粗筛（只排“克制也打不过”的硬天花板）：对主清单候选与补打入池/就地打一视同仁（纯本地计算，零发包）
       var bp = Number(view.battlePower) || 0;
       if (bp && bp > my.power * ratio.counter) continue;
+    }
+    if (makeupId) {
+      // 命中补打（次优先级）清单且未命中主清单：列表命中就地打，rank 排全部主清单之后吃剩余配额
+      var mkCand = {
+        view: view,
+        key: key,
+        rank: order.length + 1,
+        itemId: makeupId,
+        itemName: item.label(makeupId),
+        spec: spec,
+        grade: spec.grade,
+        makeup: true,
+      };
+      if (attackable(mkCand)) cands.push(mkCand);
+      continue;
     }
     var cand = {
       view: view,
@@ -1156,6 +1346,31 @@ function serverNowMs() {
  */
 export function dayStartMs(nowMs) {
   return gameData.serverDayStartMs(nowMs);
+}
+
+/**
+ * 补打窗口判定（纯函数，单测直驱）：当日秒偏移 ≥ startSec 即开窗，窗口到 24:00 由日界自己收口。
+ * 时钟不可用（nowMs/dayStart 拿不到）一律判「关窗」——宁可少打补打，不可在错误时刻烧配额。
+ * @param {number} nowMs 服务器钟绝对 ms
+ * @param {number} dayOfMs 该游戏日 0 点绝对 ms
+ * @param {number} startSec 窗口起点（当日秒偏移）
+ * @returns {boolean}
+ */
+export function makeupOpenAt(nowMs, dayOfMs, startSec) {
+  if (!(nowMs > 0) || !(dayOfMs > 0)) return false;
+  var start = Number(startSec);
+  if (!isFinite(start) || start < 0) return false;
+  return (nowMs - dayOfMs) / 1000 >= start;
+}
+
+/**
+ * 当前是否处于补打窗口（未配置补打物品 = 永远关窗，省掉一次时钟读取）。
+ * @returns {boolean}
+ */
+function inMakeupWindow() {
+  if (!makeupSet.size) return false;
+  var nowMs = serverNowMs();
+  return makeupOpenAt(nowMs, dayStartMs(nowMs), makeupStartSec);
 }
 
 // ── 扫描时段表：解析 / 展开 / 择拍（纯函数，单测直驱）────────────────────
@@ -1414,17 +1629,25 @@ function planNextRefresh() {
     lastPointMs,
   );
   plannedPointMs = p.point; // 0 = 非拍点出口；tick/tick-hop 记下本轮要打的拍点，供 cycleRun 判别分段醒
+  var delay = p.delay;
   var seg = segAt(scanSegs, (nowMs - dayStart) / 1000);
-  log.debug(
-    'next scan in %ds. reason=%s; seg=%s; iv=%ds; refreshUsed=%d; dailyLeft=%d',
-    Math.round(p.delay / 1000),
-    p.reason,
-    seg ? secToHM(seg.s) + '-' + secToHM(seg.e) : 'none',
-    seg ? seg.iv : 0,
-    stats.refreshUsed,
-    dailyLeft(),
-  );
-  return p.delay;
+  // 只在决策档位变化时留痕：cycle 已按「档位变化 + 每小时心跳」节流，此处若逐拍打就是同一件事的第二份
+  // 回声（实录 7 天 49,756 行，与 cycle 的 next check at 严格 1:1）。reason/seg/iv 才是本行独有信息，
+  // 档位不变就重复；refreshUsed 逐次递增但属计数不属决策，故不进 key。
+  var planKey = p.reason + '|' + (seg ? seg.s + '-' + seg.e + '@' + seg.iv : 'none');
+  if (planKey !== lastPlanKey) {
+    lastPlanKey = planKey;
+    log.debug(
+      'next scan in %ds. reason=%s; seg=%s; iv=%ds; refreshUsed=%d; dailyLeft=%d',
+      Math.round(delay / 1000),
+      p.reason,
+      seg ? secToHM(seg.s) + '-' + secToHM(seg.e) : 'none',
+      seg ? seg.iv : 0,
+      stats.refreshUsed,
+      dailyLeft(),
+    );
+  }
+  return delay;
 }
 
 /**
@@ -1502,6 +1725,7 @@ function run(ctx) {
   powerFp = '';
   powerAt = 0;
   powerProbing = false; // 冷启动作废战力缓存，首轮必真实探一次
+  lastPlanKey = ''; // 重激活后首条排程决策一定要留痕，不吃上一段生命周期的去重
   ctx.on.push(CMD_REFRESH_PUSH, onRefreshPush); // 订阅须挂 run：pause 会统一摘 triggers，install 只跑一次不重挂
   log.info('started.');
   Promise.all([loadBlocked(), loadStats()]).then(function () {
@@ -1577,10 +1801,54 @@ function todayRefreshText() {
 
 /**
  * 向 reactor 注册本功能说明书：场景 Home/NWorldMap；6476 派兵出征 → offInCombat:true。
- *   面板两字段——目标物品 sortlist（勾选=参与、拖拽=优先级，checkable）+ 攻击战斗预设 select(1-8)；
- *   扫描节奏用复合字段 scansched（默认/全天固定/自定义时段），其余间隔/池为内置常量，funcType 恒 1 不进配置。
+ *   面板设置区四组折叠（默认收起、折叠头带 secSummary 摘要）——
+ *   「拦截设定」= 目标品级 multiopts + 目标物品 dynlist·sortable 组合档（在列=参与、拖拽=优先级、🗑 移出、
+ *     「＋ 添加物品」弹层候选由表推导）+ 攻击战斗预设 select(1-8)；
+ *   「补打设定」= makeupStart 补打起点（HH:MM → 当日 24:00）+ makeupGrades 补打品级（独立于目标品级）+ makeupItems
+ *     次优先级清单（候选=表推导货物全集，与目标物品同池同序双向互斥、弹层同款「常用在前 + 展开全部」；窗口内列表
+ *     命中就地打、排在主清单之后吃剩余配额）；
+ *   「扫描节奏」= scansched 复合字段（默认/全天固定/自定义时段）；
+ *   「拦截判定」= 只打能赢 + 三档战力比 + 刷新我方战力按钮；
+ *   状态行（fd.status）统一进顶部状态区（今日拦截/今日刷新列表/当前刷新频率）；
+ *   其余间隔/池为内置常量，funcType 恒 1 不进配置。
  */
 var presetOptions = battlePresetOptions();
+
+// ── 折叠头摘要（secSummary，面板四组各一）───────────────────────────────
+/** 拦截设定摘要：品级（全勾/空=不限）· 目标物品数 · 战斗预设 */
+function secSummaryIntercept(c) {
+  var g = Array.isArray(c.grades) ? c.grades.length : 0;
+  var n = Array.isArray(c.order) ? c.order.length : 0;
+  return (
+    (g === 0 || g >= ALL_GRADES.length ? '品级不限' : '品级' + g) +
+    ' · 物品' +
+    n +
+    ' · 战斗' +
+    (Number(c.preset) || 1)
+  );
+}
+/** 补打设定摘要：补打品级 · 补打物品数 · 窗口起点；清单空=未配置 */
+function secSummaryMakeup(c) {
+  var n = Array.isArray(c.makeupItems) ? c.makeupItems.length : 0;
+  if (!n) return '未配置';
+  var g = Array.isArray(c.makeupGrades) ? c.makeupGrades.length : 0;
+  var start = hmToSec(c.makeupStart);
+  return (
+    (g === 0 || g >= ALL_GRADES.length ? '品级不限' : '品级' + g) +
+    ' · 物品' +
+    n +
+    ' · ' +
+    secToHM(start == null ? MAKEUP_START_SEC_DEFAULT : start) +
+    ' 起'
+  );
+}
+/** 扫描节奏摘要：默认推荐 / 固定 N 秒 / 自定义 N 段 */
+function secSummaryScan(c) {
+  if (c.scanMode === 'fixed') return '固定' + (Number(c.scanFixedIv) || 30) + '秒';
+  if (c.scanMode === 'custom')
+    return '自定义' + (Array.isArray(c.scanSegs) ? c.scanSegs.length : 0) + '段';
+  return '默认推荐';
+}
 
 reactor.register({
   id: 'truckIntercept',
@@ -1592,8 +1860,8 @@ reactor.register({
   offInCombat: true,
   defaults: {
     enabled: false,
-    order: TRUCK_ITEM_POOL.slice(),
-    off: [],
+    // 目标物品默认清单为空：什么都不勾就不拦（用户上次设置优先；旧档由存量覆盖，不受影响）
+    order: [],
     preset: 1,
     grades: ALL_GRADES.slice(),
     threat: true,
@@ -1605,12 +1873,25 @@ reactor.register({
     scanSegs: DEFAULT_SCAN_SEGS.map(function (r) {
       return { start: r.start, end: r.end, iv: r.iv };
     }),
+    makeupItems: [],
+    makeupStart: '22:00',
+    // 补打品级同样独立成档（全勾=不限）；存量升级由 migrate 以当时的目标品级起手，故默认值只管新档
+    makeupGrades: ALL_GRADES.slice(),
   },
-  version: 4,
+  version: 8,
   // v1（24 格 × 占比 × cap）→ v2（扫描时段表）：旧键直接丢弃，新表按默认推荐时段起。
   // v2 → v3：全天固定取消静默时段概念，删 quiet* 残留键（读数已在 sanitizeScan 里忽略）。
   // v3 → v4：克制三档战力比上限的默认值丢失（存档空串/0/负数）→ 回填 1.5 / 1.2 / 0.8。
-  migrate: function (c) {
+  // v4 → v5：目标物品改「动态添加组合档」（在列=参与，🗑 移出）：旧勾选停用项从 order 剔除，off 键废弃；
+  //   同版引入补打拦截（makeupItems），旧存档缺键回填默认（registry 读盘已并 defaults，此处双保险）。
+  // v5 → v6：补打池「只记不打 + 窗口直发」实证被服务端拒（mail_title10011 你来晚了：只认当前随机列表内车），
+  //   攒车直发机制删除，补打清单降级为「列表命中就地打的次优先级清单」。
+  // v6 → v7：补打窗口只保留「时刻」语义（makeupStart 回归，默认 22:00 起至当日 24:00）：攒车直发仍不要，
+  //   但补打不再全天生效——否则凌晨几轮就把 loot_num_max_daily 吃光，目标物品整天没配额（01-02 实证）。
+  // v7 → v8：补打品级独立成 makeupGrades（只在补打窗口内生效）。**存量以升级当时的目标品级为起点**——registry
+  //   读盘时已把 defaults 并进 c，光判「c.makeupGrades 是不是数组」永远为真（默认全勾），会静默把老档的
+  //   品级约束放开成「不限」；故按来源版本判定，升级前后行为逐字一致，之后两份品级各调各的。
+  migrate: function (c, from) {
     delete c.refreshCap;
     delete c.refreshPreset;
     delete c.scanQuietOn;
@@ -1619,33 +1900,58 @@ reactor.register({
     if (!(Number(c.ratioCounter) > 0)) c.ratioCounter = RATIO_DEFAULT.counter;
     if (!(Number(c.ratioSame) > 0)) c.ratioSame = RATIO_DEFAULT.same;
     if (!(Number(c.ratioCountered) > 0)) c.ratioCountered = RATIO_DEFAULT.countered;
+    if (Array.isArray(c.order) && Array.isArray(c.off) && c.off.length) {
+      var offSet = {};
+      for (var i = 0; i < c.off.length; i++) offSet[String(Number(c.off[i]))] = 1;
+      c.order = c.order.filter(function (n) {
+        return !offSet[String(Number(n))];
+      });
+    }
+    delete c.off;
+    if (!Array.isArray(c.makeupItems)) c.makeupItems = [];
+    // v6 存档里 makeupStart 已被删过，这里按「有没有合法 HH:MM」统一回填，不区分来源版本
+    if (hmToSec(c.makeupStart) == null) c.makeupStart = '22:00';
+    // 早起手抄目标品级（含「全不勾=不限」的空集）：直调本函数（单测/工具）不传 from 时也按存量口径走
+    if (!(Number(from) >= 8)) {
+      c.makeupGrades = Array.isArray(c.grades) ? c.grades.slice() : ALL_GRADES.slice();
+    }
     return c;
   },
   fields: [
     {
       key: 'grades',
       type: 'multiopts',
+      section: '拦截设定',
+      secCollapsible: true,
+      secCollapsed: true,
+      secSummary: secSummaryIntercept,
       label: '目标品级',
       hint: '勾选要拦截的运输车品级；全不勾=不限制品级',
-      gridMin: 48, // 5 个短标签（普通/高级/…）收进一行（默认 72px 列宽会排成 4+1 两行）
-      nowrap: true, // 两字标签不折字（列宽不够时撑开列）
       options: ALL_GRADES.map(function (g) {
         return { value: g, label: GRADE_LABELS[g] || '' + g };
       }),
     },
     {
       key: 'order',
-      type: 'sortlist',
-      checkable: true,
-      offKey: 'off',
+      type: 'dynlist',
+      sortable: true,
+      addNoun: '物品',
+      all: truckCandidates,
+      // 与补打清单同池同序；已挂补打的那几项置灰标「已添加」（点不动），看得见但不重复添加
+      lockFrom: function (c) {
+        return c && Array.isArray(c.makeupItems) ? c.makeupItems : [];
+      },
+      common: TRUCK_ITEM_POOL,
+      section: '拦截设定',
+      secSummary: secSummaryIntercept,
       label: '目标物品',
-      hint: '勾选要拦截的物品，越靠上优先级越高；命中其一即视为可打目标',
+      hint: '越靠上优先级越高，命中其一即视为可打目标；🗑 移出目标，「＋ 添加物品」从游戏配置候选中挑选；已挂在补打物品里的会置灰标「已添加」',
       resolve: item.sortResolve,
     },
     {
       key: 'preset',
       label: '攻击战斗预设',
-      section: '拦截战斗预设',
+      section: '拦截设定',
       type: 'select',
       options: presetOptions,
     },
@@ -1664,9 +1970,52 @@ reactor.register({
       get: todayRefreshText,
     },
     {
+      key: 'makeupStart',
+      type: 'string',
+      section: '补打设定',
+      secCollapsible: true,
+      secCollapsed: true,
+      secSummary: secSummaryMakeup,
+      label: '补打开始',
+      placeholder: '22:00',
+      hint: '补打时段起点（HH:MM，至当日 24:00）：时段外只打目标物品，其余配额留给目标；时段内命中补打物品的车就地打',
+    },
+    {
+      key: 'makeupGrades',
+      type: 'multiopts',
+      section: '补打设定',
+      secSummary: secSummaryMakeup,
+      label: '补打品级',
+      hint: '补打时段内要拦的运输车品级，独立于「目标品级」；全不勾=不限制品级',
+      options: ALL_GRADES.map(function (g) {
+        return { value: g, label: GRADE_LABELS[g] || '' + g };
+      }),
+    },
+    {
+      key: 'makeupItems',
+      type: 'dynlist',
+      addNoun: '物品',
+      all: truckCandidates,
+      // 与目标物品同池同序；已挂目标物品的那几项置灰标「已添加」（点不动）
+      lockFrom: function (c) {
+        return c && Array.isArray(c.order) ? c.order : [];
+      },
+      common: TRUCK_ITEM_POOL,
+      section: '补打设定',
+      secCollapsible: true,
+      secCollapsed: true,
+      secSummary: secSummaryMakeup,
+      label: '补打物品',
+      hint: '次优先级清单：只在补打时段内生效，命中即就地打（rank 排全部主清单之后，吃剩余配额）；候选与目标物品同一份池、同一顺序，已挂在目标物品里的置灰标「已添加」；同一物品不会同时挂两份清单',
+      resolve: item.sortResolve,
+    },
+    {
       key: 'scanMode',
       type: 'scansched',
       section: '扫描节奏',
+      secCollapsible: true,
+      secCollapsed: true,
+      secSummary: secSummaryScan,
       label: '扫描时段',
       // 时间条数据源：与调度同源的展开段表 + 服务器本地墙钟的当日秒偏移（游标基准）。
       // nowSec 经 dayStartMs 由服务器钟直算，不依赖 daily.refreshMs 是否已同步（否则未同步时会退化成
@@ -1694,7 +2043,11 @@ reactor.register({
       section: '拦截判定',
       secCollapsible: true,
       secCollapsed: true,
-      label: '只打能赢（战力+克制判定）',
+      secSummary: function (c) {
+        return c && c.threat === false ? '关' : '开';
+      },
+      label: '只打能赢',
+      hint: '开=每轮先探我方满编战力，按「我克/同军种/被克」三档战力比上限筛车，判不赢的不拦',
     },
     {
       key: 'ratioCounter',
@@ -1759,8 +2112,7 @@ reactor.register({
   ],
   toModuleCfg: function (c) {
     return {
-      order: Array.isArray(c.order) ? c.order.slice() : TRUCK_ITEM_POOL.slice(),
-      off: Array.isArray(c.off) ? c.off.slice() : [],
+      order: Array.isArray(c.order) ? c.order.slice() : [],
       preset: Number(c.preset) || 1,
       grades: Array.isArray(c.grades) ? c.grades.slice() : ALL_GRADES.slice(),
       threat: c.threat !== false,
@@ -1771,6 +2123,11 @@ reactor.register({
         mode: c.scanMode,
         fixedIv: c.scanFixedIv,
         segs: Array.isArray(c.scanSegs) ? c.scanSegs : [],
+      },
+      makeup: {
+        items: Array.isArray(c.makeupItems) ? c.makeupItems.slice() : [],
+        start: c.makeupStart,
+        grades: Array.isArray(c.makeupGrades) ? c.makeupGrades.slice() : ALL_GRADES.slice(),
       },
     };
   },

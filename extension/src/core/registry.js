@@ -193,20 +193,75 @@ function isDetailHiddenFeature(f) {
 function assignDefaults(f, c) {
   Object.assign(c, f.defaults);
   const d = f.defaults || {};
-  for (const k of Object.keys(d)) {
-    const v = d[k];
-    if (Array.isArray(v)) {
-      c[k] = v.map((it) =>
-        it && typeof it === 'object' && !Array.isArray(it) ? Object.assign({}, it) : it,
-      );
-    } else if (v && typeof v === 'object') {
-      c[k] = Object.assign({}, v);
-    }
+  for (const k of Object.keys(d)) c[k] = cloneDefault(d[k]);
+}
+
+/**
+ * 单个默认值的等价副本：数组两层、对象一层（口径见 assignDefaults 注释）。
+ * @param {*} v 默认值
+ * @returns {*}
+ */
+function cloneDefault(v) {
+  if (Array.isArray(v)) {
+    return v.map((it) =>
+      it && typeof it === 'object' && !Array.isArray(it) ? Object.assign({}, it) : it,
+    );
   }
+  return v && typeof v === 'object' ? Object.assign({}, v) : v;
+}
+
+/**
+ * 补齐缺失的声明键（读盘末尾兜底）：缺 `enabled` 会让功能静默关闭、缺字段会让面板渲染空值，
+ * 这两种「配置看起来被清空」的现象都由此收口——无论是不是 migrate 的锅，声明过的键一定在。
+ * 只补**缺失**键，绝不覆盖已有值（含用户清空成 ""/[]/false 的意图）。
+ * @param {object} f descriptor
+ * @param {object} c 目标 config（原地改）
+ * @returns {string[]} 被补回的键名
+ */
+function fillMissingDefaults(f, c) {
+  const d = f.defaults || {};
+  const filled = [];
+  for (const k of Object.keys(d)) {
+    if (k in c) continue;
+    c[k] = cloneDefault(d[k]);
+    filled.push(k);
+  }
+  return filled;
 }
 
 /** @type {boolean} 本次读盘是否因 UID 未到位而走了降级（后续 player.ready 需补载） */
 let loadedDegraded = false;
+
+/**
+ * 跨 feat 配置搬运表：功能合并/拆分后，老用户的存量意图不许凭空丢。
+ *   2026-12「2104 奖励宝箱」腿从 cq26Feast 并入 cq26WlChest（同一份 315 实体与日额度，见两边头注释）：
+ *   老用户在盛宴卡勾过「自动奖励宝箱」就是「想开箱」，此处把该意图搬到新家。
+ * @type {Array<{from:string, key:string, to:string, toKey:string}>}
+ */
+const CONFIG_CARRY = [{ from: 'cq26Feast', key: 'chest', to: 'cq26WlChest', toKey: 'enabled' }];
+
+/**
+ * 执行配置搬运：只在源键为 true 且目标 feat **从未落过盘**时生效（用户若已表达过选择，绝不覆盖），
+ * 并立刻落盘一次——否则目标 feat 一直没有存量，源 feat 下次落盘清掉旧键后意图就丢了。
+ * @param {Object<string,object>} savedById 本轮读到的原始落盘快照（含已被 migrate 清掉的旧键）
+ * @returns {Promise<void>}
+ */
+async function carryConfigs(savedById) {
+  for (const r of CONFIG_CARRY) {
+    const src = savedById[r.from];
+    if (!src || src[r.key] !== true || savedById[r.to]) continue;
+    const target = features().find((f) => f.id === r.to);
+    if (!target) continue;
+    const c = configs[r.to] || (configs[r.to] = {});
+    c[r.toKey] = true;
+    try {
+      await saveFeature(target);
+      log.info('config carried: %s.%s → %s.%s', r.from, r.key, r.to, r.toKey);
+    } catch (e) {
+      log.warn('config carry not persisted: %s → %s (%s)', r.from, r.to, e);
+    }
+  }
+}
 
 /**
  * 全部读回并合并进 configs（原地覆写，保持对象 identity）。
@@ -235,6 +290,7 @@ export async function loadAllConfigs(opts) {
     backfillIntents();
     return;
   }
+  const savedById = Object.create(null);
   for (const f of features().concat(GROUPS)) {
     let saved;
     try {
@@ -242,6 +298,7 @@ export async function loadAllConfigs(opts) {
     } catch (e) {
       saved = null;
     }
+    savedById[f.id] = saved;
     const c = configs[f.id] || (configs[f.id] = {});
     for (const k of Object.keys(c)) delete c[k]; // 原地覆写：新旧键集可能不同
     if (isDetailHiddenFeature(f)) {
@@ -274,7 +331,10 @@ export async function loadAllConfigs(opts) {
       if (f.version && savedV < f.version && typeof f.migrate === 'function') {
         try {
           const next = f.migrate(c, savedV);
-          if (next && typeof next === 'object') {
+          // 同引用返回（migrate 就地改）时**不能**先清空 c：next 就是 c，清完再 assign 等于把
+          // 整份存量抹成空对象（只剩读盘末尾的数字回填与 intentEnabled）。2027-01-02 v6→v7 实证：
+          // 卡车争夺的全部设置连同 enabled 一起消失，功能静默关闭。
+          if (next && typeof next === 'object' && next !== c) {
             for (const k of Object.keys(c)) delete c[k];
             Object.assign(c, next);
           }
@@ -284,7 +344,13 @@ export async function loadAllConfigs(opts) {
       }
       backfillNumberDefaults(f, c);
     }
+    // 声明键兜底（含 migrate 漏键的历史档）：补回缺失的 defaults 键并点名，别让它静默变成「功能关闭」。
+    const filled = fillMissingDefaults(f, c);
+    if (filled.length) {
+      log.warn('config keys missing, filled from defaults: %s (%s)', f.id, filled.join(','));
+    }
   }
+  await carryConfigs(savedById);
   backfillIntents();
   loadedDegraded = false;
 }

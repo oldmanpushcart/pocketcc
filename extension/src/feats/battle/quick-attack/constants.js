@@ -18,3 +18,19 @@ export const CMD_GET_ASSISTANCE_DATA = 222;
 
 /** @type {number} RequestId.ALLIANCE_GET_A_BUILDING_INFO：联盟保卫战堡垒驻军兵力（{id} → {march.army_size}） */
 export const CMD_ALLIANCE_GET_A_BUILDING_INFO = 1156;
+
+/**
+ * @type {number} RequestId.SERIES_FROST_NWL_BEAST_SKILL_ACTIVATE：CQ26 冰原巨熊「挑战巨兽」的攻打
+ * （{wastelandIndex,troop} → {isOk}）。与 cq26/wl-beast 是同一个契约号：那条玩法里它是自动攻打的主包，
+ * 这里只在面板开着时按快捷键手发一条，客户端不发 902（RealNBattleModel 对 marchType 327 的拦截口径）。
+ */
+export const CMD_CQ26_BEAST_ACTIVATE = 2125;
+
+/**
+ * @type {number} MarchType.CQ26_WASTELAND_ATTACK_MONSTER：荒芜冰原攻打巨兽的行军类型。
+ * 客户端不发 902，但**服务端在 2125 受理后自建一条该类型的出征行军**（见 constants 上方注释与
+ * 报文实证 dashcam 20270101T153029：2125 应答同毫秒 10019 推来一条 marchType=327、state=1 的行军，
+ * 英雄与本包 troop.heroList 同队，约 9s 后转 state=3 返程）——直发流程靠它认领 marchId 挂相位 D。
+ * 基数兜底用；权威源是游戏 MarchType 枚举（经 march.typeOf 取）。
+ */
+export const MARCH_TYPE_CQ26_BEAST = 327;

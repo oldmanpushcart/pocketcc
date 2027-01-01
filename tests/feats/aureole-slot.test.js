@@ -46,6 +46,7 @@ const { SLOT_FAMILIES } =
   await import('../../extension/src/feats/activity/aureole-slot/constants.js');
 const { dailyText } = await import('../../extension/src/core/daily-stats.js');
 const { reactor } = await import('../../extension/src/core/reactor.js');
+const { gameData } = await import('../../extension/src/core/game-api.js');
 
 const AUREOLE = SLOT_FAMILIES.find((f) => f.showUiType === 'ActAureole');
 const TIGER = SLOT_FAMILIES.find((f) => f.showUiType === 'ActivityExcavate');
@@ -281,4 +282,49 @@ test('⑥ 状态行：只显「N 次」，两套皮求和，两者皆无显 —'
   assert.equal(spec.fields[0].key, '_drawInfo');
   // 未安装（hub 快照为空）时字段读回 '—'，不抛
   assert.equal(spec.fields[0].get(), '—');
+});
+
+test('⑦ 影子集跨日换新：活过 0 点的那台不继承上一日的已抽/拉黑', () => {
+  const DAY = 86400;
+  const origServerTime = gameData.serverTime;
+  const origNextReset = gameData.nextDailyResetTs;
+  let nowSec = 1795700000; // 合法游戏日内的服务器秒
+  gameData.serverTime = () => nowSec;
+  // 与 core/game-data 同口径：UTC 16:00 为日界（偏移 57600）
+  gameData.nextDailyResetTs = (t) => t - ((t - 57600) % DAY) + DAY;
+
+  try {
+    const shadow = mod.shadowForTest();
+    const key = drawKey(AUREOLE, '1', EXPIRE_MS);
+    const seen = { isBlocked: (k) => shadow.drawn.has(k) || shadow.rejected.has(k) };
+    // 上一日的状态：抽中过 + 被拒过（机器存活 6 小时，跨 0 点后复合键不变）
+    shadow.drawn.add(key);
+    shadow.rejected.add('ActAureole#9@' + EXPIRE_SEC);
+    assert.equal(pickDrawables(aureole(), AUREOLE, [RECORDED], NOW_FRESH, seen).length, 0);
+
+    // 首次登记只记日界不清空：run 期间建立的状态本就属于当日
+    shadow.roll();
+    assert.equal(shadow.drawn.size, 1);
+    assert.equal(shadow.rejected.size, 1);
+    // 同日再扫不换新
+    shadow.roll();
+    assert.equal(shadow.drawn.size, 1);
+    assert.ok(shadow.day() > 0);
+
+    // 跨日：上一日的「已抽/已拒」一律失效，同一台重新可抽
+    nowSec += DAY;
+    shadow.roll();
+    assert.equal(shadow.drawn.size, 0);
+    assert.equal(shadow.rejected.size, 0);
+    assert.equal(pickDrawables(aureole(), AUREOLE, [RECORDED], NOW_FRESH, seen).length, 1);
+
+    // 日界读不出（0）时不换新、也不误标日界
+    gameData.nextDailyResetTs = () => 0;
+    shadow.drawn.add(key);
+    shadow.roll();
+    assert.equal(shadow.drawn.size, 1, '日界不可用时保守不动');
+  } finally {
+    gameData.serverTime = origServerTime;
+    gameData.nextDailyResetTs = origNextReset;
+  }
 });

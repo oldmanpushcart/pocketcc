@@ -13,6 +13,11 @@
  * 10912 先于 841 到达时 extra 暂存 pendingExtras，等 841/10904 合并；未知 aid 不主动
  * 3103 单查（实证：日切推送会带来不可单查的 aid，3103 回 activity_120003 弹「参数错误」）。
  *
+ * 取数时刻（日界竞态的唯一解）：hub 为 extra 的**每个顶层字段**记下「最近一次由真实载荷带来」
+ * 的本机毫秒（extraFieldAt），841 整表替换时上一日遗留的字段不会被刷新时刻污染。
+ * 消费方据此判断「这条次数字段是不是日界之后重新下发的」——0 点前后最容易踩的坑是
+ * 「快照看着很新，字段其实是昨天的」。日界与结算窗口径见 core/day-window.js。
+ *
  * 铁律：只读订阅推送，不拦截/不改写其它监听者收到的载荷；订阅者回调逐个 try/catch 隔离；
  * 每次 841 整表替换快照，不保留已结束活动。设计取舍与迁移台账见 docs/core/activity-hub.md。
  */
@@ -33,6 +38,12 @@ const CMD_PUSH_ONE_ACTIVITY_EXTRA = 10912;
 const SCAN_MIN_GAP_MS = 2000;
 /** @type {number} 同一活动两次 3103 的最小间隔（feat 领取后确认等主动重查削峰） */
 const REFRESH_MIN_GAP_MS = 3000;
+
+/**
+ * @type {number} 「快照整表替换」留痕窗口（毫秒）：每次成功 841 都会全表替换，但多数轮次活动数与待合并数不变，
+ *   逐轮打就是同一件事的回声；同一 (activities,pending) 组合在此窗口内只留第一条。
+ */
+const REPLACED_LOG_MS = 10 * 60 * 1000;
 
 /**
  * 活动 id 归一为索引键：841 的 id 与 10912 的 aid 可能 number/string 混用，
@@ -94,8 +105,14 @@ export function createActivityHub(o) {
 
   /** @type {Map<string,object>} 活动快照（String(id) -> 活动对象） */
   let snapshot = new Map();
-  /** @type {Map<string,object>} 10912 先于快照到达的 extra（等 841 合并） */
+  /** @type {Map<string,object>} 10912 先于快照到达的 extra（等 841 合并），值形如 {extra, at} */
   let pendingExtras = new Map();
+  /**
+   * 各活动 extra 字段的「最近一次由真实载荷带来」的本机毫秒：aid -> {字段 -> ms}。
+   * 只记 payload 里真正出现的字段，841 整表替换时未携带的旧字段保持原时刻（不被刷新掩盖）。
+   * @type {Map<string,Map<string,number>>}
+   */
+  const extraFieldAt = new Map();
   /** @type {Set<{match:Function,onChange:Function,label:string}>} 订阅者 */
   const subs = new Set();
   /** @type {Map<object,{label:string,scanIntervalMs:number}>} 引用计数 token -> 声明 */
@@ -147,6 +164,36 @@ export function createActivityHub(o) {
   }
 
   /**
+   * 记录某活动本次载荷真实携带的 extra 字段取数时刻（本机毫秒）。
+   * @param {string} key 活动 id 索引键
+   * @param {object|undefined} extra 本次载荷的 extra（只登记它自己带来的字段）
+   * @param {number} atMs 取数时刻（Date.now()）
+   */
+  function stampExtraFields(key, extra, atMs) {
+    if (!extra || typeof extra !== 'object') return;
+    let m = extraFieldAt.get(key);
+    if (!m) {
+      m = new Map();
+      extraFieldAt.set(key, m);
+    }
+    for (const f of Object.keys(extra)) m.set(f, atMs);
+  }
+
+  /**
+   * 取某活动某 extra 字段的取数时刻（本机毫秒，与 Date.now() 同基）。
+   * 消费方用 core/day-window.js 的 serverSecToLocalMs 把「日界 + 结算窗」换成同一基准后比较，
+   * 判断该字段是否为结算窗之后下发的权威值。
+   * @param {string|number} aid 活动 id
+   * @param {string} field extra 顶层字段名
+   * @returns {number} 毫秒时刻；从未下发过返回 0
+   */
+  function extraFieldAtOf(aid, field) {
+    const m = extraFieldAt.get(idKey(aid));
+    if (!m) return 0;
+    return m.get(field) || 0;
+  }
+
+  /**
    * 把一个活动对象并入快照并分发（10904 / 3103 共用）。
    * @param {object} activity 活动对象
    * @param {string} reason 变化来源
@@ -158,9 +205,12 @@ export function createActivityHub(o) {
       log.debug('activity ignored: missing id. reason=%s', reason);
       return null;
     }
-    const extra = pendingExtras.get(key);
-    if (extra) {
-      activity.extra = mergeExtra(activity.extra, extra);
+    const now = Date.now();
+    stampExtraFields(key, activity.extra, now);
+    const pending = pendingExtras.get(key);
+    if (pending) {
+      activity.extra = mergeExtra(activity.extra, pending.extra);
+      stampExtraFields(key, pending.extra, pending.at);
       pendingExtras.delete(key);
     }
     snapshot.set(key, activity);
@@ -226,6 +276,7 @@ export function createActivityHub(o) {
         return false;
       }
       if (myGen !== generation) return false;
+      const ackAt = Date.now();
       const next = new Map();
       for (let i = 0; i < alist.length; i++) {
         const a = alist[i];
@@ -233,12 +284,17 @@ export function createActivityHub(o) {
         if (!key) continue;
         // 841 的 extra 是裁剪版（实证：81200412 的 can_receive_uid_list/reward_received_list
         // 只在 10912 里），周期性整表替换前先与旧 extra 浅合并，避免把增量字段洗掉。
+        // 字段级时刻只登记 841 本次真正携带的字段：旧字段保留原取数时刻，防止「快照很新、
+        // 字段是昨天的」被误判成当日权威证据（0 点竞态的根因）。
         const prev = snapshot.get(key);
-        const merged = mergeExtra(prev && prev.extra, a.extra);
+        const incoming = a.extra;
+        stampExtraFields(key, incoming, ackAt);
+        const merged = mergeExtra(prev && prev.extra, incoming);
         if (merged) a.extra = merged;
-        const extra = pendingExtras.get(key);
-        if (extra) {
-          a.extra = mergeExtra(a.extra, extra);
+        const pending = pendingExtras.get(key);
+        if (pending) {
+          a.extra = mergeExtra(a.extra, pending.extra);
+          stampExtraFields(key, pending.extra, pending.at);
           pendingExtras.delete(key);
         }
         next.set(key, a);
@@ -251,7 +307,10 @@ export function createActivityHub(o) {
           log.debug('pending extra dropped: activity absent from 841. activityId=%s', key);
         }
       }
-      log.debug(
+      log.throttled(
+        '841-replaced:' + snapshot.size + '/' + pendingExtras.size,
+        REPLACED_LOG_MS,
+        'debug',
         'cmd 841 snapshot replaced. activities=%d;pending=%d',
         snapshot.size,
         pendingExtras.size,
@@ -382,10 +441,17 @@ export function createActivityHub(o) {
     const existing = snapshot.get(aid);
     if (existing) {
       existing.extra = mergeExtra(existing.extra, extra);
+      stampExtraFields(aid, extra, Date.now());
       notify(existing, 'push-extra');
       return;
     }
-    pendingExtras.set(aid, mergeExtra(pendingExtras.get(aid), extra));
+    const at = Date.now();
+    const prevPending = pendingExtras.get(aid);
+    stampExtraFields(aid, extra, at);
+    pendingExtras.set(aid, {
+      extra: mergeExtra(prevPending && prevPending.extra, extra),
+      at: at,
+    });
     log.debug('push extra pending until snapshot knows activity. activityId=%s', aid);
   }
 
@@ -469,6 +535,7 @@ export function createActivityHub(o) {
     scanEveryMs = 0;
     snapshot = new Map();
     pendingExtras = new Map();
+    extraFieldAt.clear();
     lastScanAt = 0;
     lastScanOkAt = 0;
     lastRefreshAt.clear();
@@ -631,6 +698,7 @@ export function createActivityHub(o) {
     list: list,
     getByType: getByType,
     getByUiType: getByUiType,
+    extraFieldAt: extraFieldAtOf,
     refresh: refresh,
     refreshEx: refreshEx,
     scan: scan,

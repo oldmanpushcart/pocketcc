@@ -13,6 +13,7 @@
 // 另有 anti-throttle.js（document_start 入口）在隐藏标签页里接管 rAF/定时器并伪装可见性，
 // 主城就绪闸门里由本文件降为常驻档，常驻与否由面板「后台保活」（configs.keepAlive）定。
 import { createLog } from './core/log.js';
+import { hostKind, webviewKernel, MIN_CHROMIUM_MAJOR } from './core/host.js';
 import { game } from './core/game.js';
 import { bus, EVT } from './core/bus.js';
 import {
@@ -21,9 +22,15 @@ import {
   migrateLegacyKeys,
   dropOrphanDataKeys,
 } from './core/registry.js';
-import { startPlayerWatch, waitUid } from './core/player.js';
+import { startPlayerWatch, waitUid, readGameUid, getUid } from './core/player.js';
 import { installAutoLogin } from './core/auto-login.js';
-import { installReconnectHooks, installLaunchWatchdog, watchLoginSuccess } from './core/session.js';
+import {
+  installReconnectHooks,
+  installLaunchWatchdog,
+  watchLoginSuccess,
+  isLoginConfirmed,
+} from './core/session.js';
+import { installLoginStallWatchdog } from './core/login-stall.js';
 import { mountUI } from './core/ui/index.js';
 import { showWelcome } from './core/ui/welcome.js';
 import { revision } from './core/update.js';
@@ -42,11 +49,61 @@ import { startBehaviorLogPersistence, hydrateBehaviorLog } from './core/behavior
   /** @type {ReturnType<createLog>} 后台保活日志器（tag=KEEP-ALIVE，反节流熔断自检播报） */
   const logKeepAlive = createLog('KEEP-ALIVE');
 
+  // 内核探针一次性播报：低版本 WebView 上的「按钮点不动/闪退」先看这一行，别再靠猜机型。
+  const kernel = webviewKernel();
+  const flag = (v) => (v ? 'y' : 'n');
+  logCore.info(
+    'kernel %s · Chromium %s · is:%s has:%s dvh:%s flexgap:%s popover:%s',
+    hostKind(),
+    kernel.major || '?',
+    flag(kernel.is),
+    flag(kernel.has),
+    flag(kernel.dvh),
+    flag(kernel.flexGap),
+    flag(kernel.popover),
+  );
+  if (kernel.belowFloor) {
+    logCore.warn(
+      'kernel below floor: Chromium %s < %s, update system WebView or browser',
+      kernel.major,
+      MIN_CHROMIUM_MAJOR,
+    );
+  }
+
   /** @type {Promise<void>} 配置读盘完成的 promise（主城门控放行后据此推功能配置） */
   let configsReady = Promise.resolve();
 
   /** @type {string[]} 视为「主城就绪」的场景名：重启直落世界地图时不会触发 HomeMapLoadFinish，靠场景信号兜底 */
   const READY_SCENES = ['Home', 'NWorldMap'];
+
+  /**
+   * 启动步骤隔离：游戏更新后单个安装入口抛错（符号漂移/模块晚注册）只降级该步，不得连带后续步骤。
+   * 实证（2026-12-31）：installAutoLogin 抛错曾把 configsReady/启动看门狗/UI 一起带走，
+   * 表现为卡登录页、无面板、且永不自愈——每一步都必须能独立失败。
+   * @param {string} name 步骤名（日志可 grep）
+   * @param {function():*} fn 安装动作
+   * @returns {*} fn 的返回值；抛错时 undefined
+   */
+  function step(name, fn) {
+    try {
+      return fn();
+    } catch (e) {
+      logCore.warn('start step failed: %s (%s)', name, (e && e.message) || e);
+      return undefined;
+    }
+  }
+
+  /**
+   * 页面是否已登录：LOGIN_SUCCESS 已捕获、本页曾侦测到 UID、或游戏内存现存 UID。
+   * 三源任一成立即按已登录算——登录停滞兜底宁可不刷，也不能打断主城/战斗挂机。
+   * @returns {boolean}
+   */
+  function sessionLoggedIn() {
+    return isLoginConfirmed() || !!getUid() || !!readGameUid();
+  }
+
+  // 登录停滞兜底尽早就位：不依赖场景名与游戏符号，start() 任何一步失败都不影响它。
+  step('login-stall-fallback', () => installLoginStallWatchdog({ loggedIn: sessionLoggedIn }));
 
   /**
    * 功能主控闸门：主城就绪放行，双路信号先到先触发（幂等只放行一次）：
@@ -125,13 +182,13 @@ import { startBehaviorLogPersistence, hydrateBehaviorLog } from './core/behavior
    * 主城就绪后起功能与面板，并顺带弹一次署名欢迎页（只告知、不闸门：点不点都不影响启动）。
    */
   function start() {
-    installUpdateMirror();
-    startSceneWatcher();
-    startWatchdogSignals();
-    installModeGate();
-    startBehaviorLogPersistence();
-    installAutoLogin();
-    startPlayerWatch();
+    step('update-mirror', installUpdateMirror);
+    step('scene-watcher', startSceneWatcher);
+    step('watchdog-signals', startWatchdogSignals);
+    step('mode-gate', installModeGate);
+    step('behavior-log', startBehaviorLogPersistence);
+    step('auto-login', installAutoLogin);
+    step('player-watch', startPlayerWatch);
     configsReady = Promise.resolve()
       .then(() => waitUid())
       .then((uid) => {
@@ -146,42 +203,50 @@ import { startBehaviorLogPersistence, hydrateBehaviorLog } from './core/behavior
         );
       })
       .then(() => {
-        installReconnectHooks();
-        installLaunchWatchdog();
-      });
-    watchLoginSuccess();
-    watchHomeMapReady(() => {
-      // 主城就绪：加载期专用的 60Hz 满速驱动到此为止，先降为常驻档兜底（配置未读到也收得住）；
-      // 真正「常驻还是彻底交还」由 configs.keepAlive 决定，registry.startFeatures 里 internal apply 随后精确落位
-      if (window.pocketccAntiThrottle) window.pocketccAntiThrottle.downshift();
-      configsReady.then(async () => {
-        startFeatures();
-        // 反节流熔断自检：心跳不可用时保活实际已失效（面板仍显示开着），留一条可检索的 warn 进日志上送。
-        const at = window.pocketccAntiThrottle;
-        if (at && typeof at.status === 'function') {
-          try {
-            if (at.status().broken)
-              logKeepAlive.warn(
-                'anti-throttle heartbeat ticker is broken; keep-alive inactive until reload.',
-              );
-          } catch (e) {}
-        }
-        await hydrateBehaviorLog().catch(() => {});
-        mountUI();
-        // 欢迎页只同步挂载，不进启动链：等它的那份 promise 由用户的手速决定，不该压在功能与面板之前
-        showWelcome();
-      });
-    });
-    // 运行来源由壳交接（缓存远程体 / 包内基线 / 降级），真机排障时先看这一行再下结论
-    const src = runSource();
-    logCore.info(
-      'initialized, rev %s (bundle v%s from %s%s, shell v%s)',
-      revision(),
-      src.ver || '?',
-      src.from,
-      src.degraded ? ', degraded to packaged baseline' : '',
-      src.shellVer || '?',
+        // 各自独立安装：自动重连 hook 与启动看门狗互不连坐（后者是登录阶段唯一的自愈通道）
+        step('reconnect-hooks', installReconnectHooks);
+        step('launch-watchdog', installLaunchWatchdog);
+      })
+      .catch((e) => logCore.warn('configs pipeline failed: %s', (e && e.message) || e));
+    step('login-success', watchLoginSuccess);
+    step('home-gate', () =>
+      watchHomeMapReady(() => {
+        // 主城就绪：加载期专用的 60Hz 满速驱动到此为止，先降为常驻档兜底（配置未读到也收得住）；
+        // 真正「常驻还是彻底交还」由 configs.keepAlive 决定，registry.startFeatures 里 internal apply 随后精确落位
+        if (window.pocketccAntiThrottle) window.pocketccAntiThrottle.downshift();
+        configsReady
+          .then(async () => {
+            step('start-features', startFeatures);
+            // 反节流熔断自检：心跳不可用时保活实际已失效（面板仍显示开着），留一条可检索的 warn 进日志上送。
+            const at = window.pocketccAntiThrottle;
+            if (at && typeof at.status === 'function') {
+              try {
+                if (at.status().broken)
+                  logKeepAlive.warn(
+                    'anti-throttle heartbeat ticker is broken; keep-alive inactive until reload.',
+                  );
+              } catch (e) {}
+            }
+            await hydrateBehaviorLog().catch(() => {});
+            step('mount-ui', mountUI);
+            // 欢迎页只同步挂载，不进启动链：等它的那份 promise 由用户的手速决定，不该压在功能与面板之前
+            step('welcome', showWelcome);
+          })
+          .catch((e) => logCore.warn('post-ready pipeline failed: %s', (e && e.message) || e));
+      }),
     );
+    // 运行来源由壳交接（缓存远程体 / 包内基线 / 降级），真机排障时先看这一行再下结论
+    step('run-source-log', () => {
+      const src = runSource();
+      logCore.info(
+        'initialized, rev %s (bundle v%s from %s%s, shell v%s)',
+        revision(),
+        src.ver || '?',
+        src.from,
+        src.degraded ? ', degraded to packaged baseline' : '',
+        src.shellVer || '?',
+      );
+    });
   }
 
   /**

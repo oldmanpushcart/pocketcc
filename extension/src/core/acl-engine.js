@@ -167,6 +167,9 @@ export const SYM = {
     // 联盟保卫战堡垒（WorldSiteDetailPanel ViewType=3）：先 ALLIANCE_GET_A_BUILDING_INFO 取 march.army_size，
     // 对照 ALLIANCE_BUILDING[bid].force_capacity 后发 902。
     alMonsterDefense: 'AL_MONSTER_DEFENSE', // 30 联盟保卫战·堡垒增援
+    // CQ26 荒芜冰原「挑战巨兽」（冰原巨熊）：面板不发 902，2125 受理后由服务端自建一条该类型的出征行军，
+    // 直发流程靠它认领 marchId 挂切皮相位 D（报文实证 dashcam 20270101T153029：同毫秒 10019 推来 327/state=1）。
+    cq26WastelandAttackMonster: 'CQ26_WASTELAND_ATTACK_MONSTER', // 327 冰原巨熊出征
   },
   entityEnum: {
     obj: 'WorldMapEntityType',

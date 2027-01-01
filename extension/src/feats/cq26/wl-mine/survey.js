@@ -112,16 +112,29 @@ export function invalidateBoard() {
 }
 
 /**
+ * 缓存条目是否仍可用：TTL 内，且扫描时刻不早于 `notBefore`。
+ * @param {object|null} e memo 条目
+ * @param {number} now 本地毫秒基准
+ * @param {number} [notBefore] 下限毫秒（`>0` 时早于它的扫描结果一律作废；跨日界快照必须重扫）
+ * @returns {boolean}
+ */
+function memoValid(e, now, notBefore) {
+  if (!e) return false;
+  if (notBefore > 0 && e.scannedAt < notBefore) return false;
+  return now - e.scannedAt < ZONE_MEMO_TTL_MS;
+}
+
+/**
  * memo 读（纯读，不触发扫描）：TTL 内命中回 entry，过期或无回 null。
  * @param {string} key zoneKey 产出
  * @param {number} [nowMs] Date.now() 基准（便于单测注入）
+ * @param {number} [notBefore] 扫描时刻下限（见 `memoValid`）
  * @returns {object|null}
  */
-export function memoGet(key, nowMs) {
-  var e = memo[key];
-  if (!e) return null;
+export function memoGet(key, nowMs, notBefore) {
   var now = nowMs == null ? Date.now() : nowMs;
-  return now - e.scannedAt < ZONE_MEMO_TTL_MS ? e : null;
+  var e = memo[key];
+  return memoValid(e, now, notBefore) ? e : null;
 }
 
 /**
@@ -299,7 +312,8 @@ export async function getZoneAnchor(net, zone) {
  * 第二窗失败不否决第一窗（已拿到的点照常入缓存，只是覆盖率打折 —— 采样口径见 §3.5 的覆盖率实证）。
  * @param {object} net 已安装 net
  * @param {{showNum:number, sid:number, wkid:number}} zone 分区骨架
- * @param {{speedOf?:Function, nowMs?:number}} [g] `speedOf(itemId)=>number|null` 采集速率兜底（RESOURCE 表）
+ * @param {{speedOf?:Function, nowMs?:number, notBefore?:number}} [g] `speedOf(itemId)=>number|null` 采集速率兜底（RESOURCE 表）；
+ *   `notBefore` 早于该毫秒的缓存不认（强制重扫）
  * @returns {Promise<{ok:boolean, code:*, fromMemo:boolean, joined:boolean, entry:object|null, key:string}>}
  *   `fromMemo`=TTL 内命中缓存；`joined`=合流到另一条腿正在发起的同一区扫描（两者都意味着零新增请求）。
  */
@@ -308,7 +322,7 @@ export async function scanZone(net, zone, g) {
   var key = zoneKey(zone);
   var now = g.nowMs == null ? Date.now() : g.nowMs;
   var hit = memo[key];
-  if (hit && now - hit.scannedAt < ZONE_MEMO_TTL_MS) {
+  if (memoValid(hit, now, g.notBefore)) {
     return { ok: true, code: 0, fromMemo: true, joined: false, entry: hit, key: key };
   }
   var f = failMemo[key];

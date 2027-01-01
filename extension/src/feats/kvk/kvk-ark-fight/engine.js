@@ -5,7 +5,9 @@
  * 派兵走 902 `marchType=41`，只在该方舟场次窗口「开战前 advanceSec ～ 战斗结束」内派；
  * 状态完全由 856 只读投影重建：占位（type 41 + 目标坐标命中方舟）→ 驻守；投影消失/返程 → 行空闲；
  * 投影读走 march 快照（856 播种 + 10019 边沿 + 8s TTL 兑底，稳态零发包），快节拍 ARK_TICK_JITTER 随机化；
- * `perRound` 每场结束（争夺间隙）主动 904 撤回、等投影确认回城再派下一座；`onReturn` 只等自然回城改派；
+ * `perRound` 按轮界主动 904 撤回、等投影确认回城再派下一座：轮长只认场次表 `prepare_time + battle_time`（不写死），
+ * 派兵时机按「下一轮界 − 余量 − 实测单程行军时长」倒推，不为抢早空守一趟；
+ * `onReturn` 只等自然回城/败退改派；轮换基线 `lastArk` 按「赛季 + 行」落盘，跨暂停/刷新不失忆；
  * 无空名额时 `recallFarm` 勾选才撤 1 条普通田（不撤中立区/遗迹田）。不加速、不做百分比补兵/战力阈值召回。
  * liveReady 为假时零定时器零发包（测试注入）。
  */
@@ -13,15 +15,16 @@ import { createCycle } from '../../../core/cycle.js';
 import { createLog } from '../../../core/log.js';
 import { CODE_NOT_SENT, parseData, rejectText, sleep } from '../../../core/util.js';
 import {
+  ARK_ADVANCE_SEC,
   ARK_FOLLOWUP_MS,
   ARK_IDLE_MS,
   ARK_MAX_SLEEP_MS,
   ARK_POS_TTL_MS,
   ARK_RECALL_RETRY_MS,
   ARK_RETRY_MS,
+  ARK_STATE_KEY,
   ARK_TICK_MS,
   ARK_TICK_JITTER,
-  ARK_ADVANCE_SEC,
   CMD_KVK_SMALL_MAP_INFO,
   CMD_MARCH_WORLD_POINT,
   MARCH_TYPE_TO_KVK_WORLD_BUILD,
@@ -44,12 +47,24 @@ export class ArkFightEngine {
     /** @type {object[]} 最近一次派生的方舟目录（状态卡/地图共用） */
     this.arks = [];
     this.reason = '';
-    /** @type {Object<number,{preset:number,marchId:string,arkNo:number,at:number,miss?:number}>} 行序号 → 在外行军（单兵可多行，不能用 preset 做行身份） */
+    /** @type {Object<number,{preset:number,marchId:string,arkNo:number,at:number,miss?:number,roundEnd?:number}>} 行序号 → 在外行军（单兵可多行，不能用 preset 做行身份；roundEnd=派兵那一轮的轮界，到了就撤回） */
     this.out = {};
     /** @type {Object<string,number>} marchId → 上次 904 时刻（限频，防重复刷） */
     this.recalled = {};
-    /** @type {Object<number,number>} 行序号 → 上次派驻序号（轮换基线） */
+    /** @type {Object<number,number>} 行序号 → 上次派驻序号（轮换基线，按赛季落盘） */
     this.lastArk = {};
+    /** @type {Object<number,number>} 方舟序号 → 实测单程行军秒数（由投影 marchArrive − marchStartTime 学到，按赛季落盘） */
+    this.travelSec = {};
+    /** @type {number} 本拍服务器时刻（秒） */
+    this._srv = 0;
+    /** @type {string} 轮换基线的赛季键（formName#seasonId） */
+    this._rotKey = '';
+    /** @type {boolean} 本季基线是否已从盘上读过 */
+    this._rotLoaded = false;
+    /** @type {number} 上次读基线失败的时刻（失败按 30s 节流重试，不每拍打存储） */
+    this._rotTryAt = 0;
+    /** @type {string} 上一拍状态摘要（变化才落日志） */
+    this._lastSummary = '';
     this._wakeAt = 0;
     this._cycle = null;
     this._offHome = null;
@@ -152,6 +167,190 @@ export class ArkFightEngine {
     return sleep(ms);
   }
 
+  /** @returns {object|null} storage 底座（注入；无则轮换基线只在内存，退化为旧行为） */
+  _storage() {
+    var v = this.env.getStorage;
+    var st = typeof v === 'function' ? v() : this.env.storage || null;
+    return st && st.data && typeof st.data.get === 'function' ? st : null;
+  }
+
+  /** 轮换基线赛季键：方舟编号按形态重新编号，不能跨形态/跨季沿用 */
+  _seasonKey(kvk) {
+    var name = String(this._safeCall(kvk, 'formName', []) || '');
+    var season = this._safeNumber(kvk, 'seasonId');
+    return name + '#' + (season == null ? 0 : season);
+  }
+
+  /**
+   * 读本季落盘状态（轮换基线 + 实测行军时长；每季只读一次，失败 30s 节流重试）。
+   * 轮换基线只认行内仍含该序号的项：改了目标集/换了形态后旧序号无意义，交 pickArk 从最小号重开。
+   * @param {object|null} kvk kvk API
+   */
+  async _ensureRotationLoaded(kvk) {
+    var key = this._seasonKey(kvk);
+    if (this._rotKey !== key) {
+      // 真换季/换形态才作废旧基线；首次解析出赛季键（启动后第一拍）保留内存值，暂停/激活不丢轮换进度
+      if (this._rotKey) {
+        this.lastArk = {};
+        this.travelSec = {};
+      }
+      this._rotKey = key;
+      this._rotLoaded = false;
+    }
+    if (this._rotLoaded) return;
+    if (this._rotTryAt && this.now() - this._rotTryAt < ARK_RETRY_MS) return;
+    var st = this._storage();
+    if (!st) {
+      this._rotLoaded = true;
+      return;
+    }
+    var raw;
+    try {
+      raw = await st.data.get(ARK_STATE_KEY);
+    } catch (err) {
+      // 命名空间未设（UID 未知）/存储不可读：留待下一拍重试
+      this._rotTryAt = this.now();
+      return;
+    }
+    this._rotTryAt = 0;
+    this._rotLoaded = true;
+    if (!raw || typeof raw !== 'object' || raw.season !== key) return;
+    var travel = raw.travel && typeof raw.travel === 'object' ? raw.travel : {};
+    var tkeys = Object.keys(travel);
+    for (var t = 0; t < tkeys.length; t++) {
+      var arkNo = Number(tkeys[t]);
+      var sec = Number(travel[tkeys[t]]);
+      if (!Number.isInteger(arkNo) || arkNo < 1 || !(sec > 0)) continue;
+      this.travelSec[arkNo] = sec;
+    }
+    var rows = raw.rows && typeof raw.rows === 'object' ? raw.rows : {};
+    var restored = [];
+    var keys = Object.keys(rows);
+    for (var i = 0; i < keys.length; i++) {
+      var idx = Number(keys[i]);
+      var no = Number(rows[keys[i]]);
+      if (!Number.isInteger(idx) || !Number.isInteger(no) || no < 1) continue;
+      var row = this.cfg.rows[idx];
+      if (!row || row.arks.indexOf(no) === -1) continue;
+      this.lastArk[idx] = no;
+      restored.push(idx + ':' + no);
+    }
+    if (restored.length) {
+      this.log.debug('rotation baseline restored. season=%s;rows=%s', key, restored.join(','));
+    }
+  }
+
+  /** 落盘当前状态（轮换基线 + 实测行军时长；异步、串行队列；失败静默——下次变更会再写） */
+  _saveRotation() {
+    var st = this._storage();
+    if (!st || typeof st.data.set !== 'function') return;
+    var rows = {};
+    var count = 0;
+    for (var i = 0; i < this.cfg.rows.length; i++) {
+      var no = Number(this.lastArk[i]);
+      if (!Number.isInteger(no) || no < 1) continue;
+      rows[i] = no;
+      count++;
+    }
+    var travel = {};
+    var tkeys = Object.keys(this.travelSec);
+    for (var t = 0; t < tkeys.length; t++) {
+      var sec = Number(this.travelSec[tkeys[t]]);
+      if (sec > 0) travel[tkeys[t]] = Math.round(sec);
+      else delete this.travelSec[tkeys[t]];
+    }
+    if (!count && !Object.keys(travel).length) return;
+    try {
+      Promise.resolve(
+        st.data.set(ARK_STATE_KEY, { season: this._rotKey, rows: rows, travel: travel }),
+      ).catch(function () {});
+    } catch (e) {}
+  }
+
+  /**
+   * 从行军投影学两件事（都是游戏自己的数，不靠估）：
+   *   ① 单程行军秒数 = marchArrive − marchStartTime（按目标方舟记；加速会让它变短，直接用最新值）；
+   *   ② 该队的派兵轮界：用 marchStartTime 反推所在轮，比「派兵那一刻」更准（认领来的行军也适用）。
+   * @param {object[]} arks
+   * @param {object[]} marches march.list() 结果
+   * @param {function(object):object} windowOf
+   * @param {object} matches param1 → 场次行
+   */
+  _learnMarchTimes(arks, marches, windowOf, matches) {
+    var byId = {};
+    for (var i = 0; i < marches.length; i++) {
+      var m = marches[i];
+      if (m && m.id != null) byId[String(m.id)] = m;
+    }
+    var changed = false;
+    var keys = Object.keys(this.out);
+    for (var k = 0; k < keys.length; k++) {
+      var e = this.out[keys[k]];
+      if (!e || !e.marchId) continue;
+      var m2 = byId[String(e.marchId)];
+      if (!m2) continue;
+      var ark = logic.arkByNo(arks, e.arkNo);
+      if (!ark) continue;
+      var win = null;
+      try {
+        win = windowOf(ark);
+      } catch (err) {
+        win = null;
+      }
+      if (win) {
+        var len = logic.roundLen(matches[ark.param1]);
+        var end = logic.roundEndAt(win.start, len, m2.marchStartTime);
+        if (end != null && end !== e.roundEnd) {
+          e.roundEnd = end;
+          changed = true;
+        }
+      }
+      var start = Number(m2.marchStartTime);
+      var arrive = Number(m2.marchArrive);
+      if (start > 0 && arrive > start) {
+        var sec = Math.round(arrive - start);
+        if (this.travelSec[ark.no] !== sec) {
+          this.travelSec[ark.no] = sec;
+          changed = true;
+          this.log.debug('travel learned. ark=#%d;sec=%d', ark.no, sec);
+        }
+      }
+    }
+    if (changed) this._saveRotation();
+  }
+
+  /**
+   * 出阵时机闸（不是防抖，是「算好再去」）：目标 = 下一轮界前 margin 秒抵达，出发 = 目标到达 − 实测行军时长。
+   * 行军时长还没实测到（本季首次去这座方舟）→ 不拦，先派一趟把时长量出来。
+   * @param {object} ark
+   * @param {object|null} win 该方舟的场次窗口
+   * @param {object|null} match 该方舟的场次行
+   * @returns {number} 0 = 现在可派；>0 = 还要等的毫秒数
+   */
+  _dispatchGate(ark, win, match) {
+    if (!win || win.phase === 'ended') return 0;
+    var len = logic.roundLen(match);
+    var travel = Number(this.travelSec[ark.no]);
+    if (len == null || !(travel > 0)) return 0;
+    if (travel >= len) return 0; // 单程就跨过整轮：等不到更合适的点，立刻走
+    var end = logic.roundEndAt(win.start, len, this._srv);
+    if (end == null) return 0;
+    // 余量至少覆盖战斗时长：战斗是每轮尾巴上的 battle_time 秒，晚于战斗开始就等于这一轮白跑
+    var battle = Number(match.battle_time);
+    var margin = Number.isFinite(battle) && battle > ARK_ADVANCE_SEC ? battle : ARK_ADVANCE_SEC;
+    // 现在出发已赶不上本轮界：落地即在下一秒的轮换里被 904 召回（白跑一趟+英雄回程占着），
+    // 和平窗快结束时尤其明显，直接等下一轮界的出发点
+    if (this._srv + travel > end) {
+      var nextGoAt = end + len - margin - travel;
+      if (this._srv >= nextGoAt) return 0;
+      return Math.max(0, Math.round((nextGoAt - this._srv) * 1000));
+    }
+    if (win.phase !== 'fight') return 0; // 和平推进窗：到得了本轮界就走
+    var goAt = end - margin - travel;
+    if (this._srv >= goAt) return 0;
+    return Math.max(0, Math.round((goAt - this._srv) * 1000));
+  }
+
   _freeSlots(march) {
     if (march && typeof march.freeSlots === 'function') {
       try {
@@ -201,7 +400,9 @@ export class ArkFightEngine {
     if (!same) {
       this.out = {};
       this.recalled = {};
+      // 行/预设变了：内存基线作废，但仍按盘上记录按行恢复（只认行内仍在的序号）
       this.lastArk = {};
+      this._rotLoaded = false;
     }
     if (this.running && this.isAlive() && this.isLiveReady()) {
       var cycle = this._ensureCycle();
@@ -215,7 +416,11 @@ export class ArkFightEngine {
     this.reason = '';
     this.out = {};
     this.recalled = {};
-    this.lastArk = {};
+    // 轮换基线/实测行军时长不随启停清空：内存值继续用，并标脏让下一拍重新读盘（跨暂停/刷新恢复）
+    this._rotLoaded = false;
+    this._rotTryAt = 0;
+    this._srv = 0;
+    this._lastSummary = '';
     this.arks = [];
     this._wakeAt = 0;
     if (!this.isLiveReady()) {
@@ -258,7 +463,6 @@ export class ArkFightEngine {
     }
     this.out = {};
     this.recalled = {};
-    this.lastArk = {};
     this._emitUI();
   }
 
@@ -354,6 +558,7 @@ export class ArkFightEngine {
     for (var f = 0; f < rows.length; f++) {
       if (!(f in this.out)) free.push({ idx: f, row: rows[f] });
     }
+    var adopted = 0;
     for (var a = 0; a < arks.length; a++) {
       var ark = arks[a];
       var m = occ.get(logic.arkKey(ark));
@@ -373,9 +578,11 @@ export class ArkFightEngine {
         arkNo: ark.no,
         at: this.now(),
         miss: 0,
+        // 轮界由 _learnMarchTimes 用该行军的 marchStartTime 反推补上（认领到的行军不知道派兵时刻）
       };
       this.lastArk[chosen.idx] = ark.no;
       claimed[m.id] = true;
+      adopted++;
       this.log.debug(
         'adopted march %s on ark #%d → row %d (preset %d)',
         m.id,
@@ -384,6 +591,7 @@ export class ArkFightEngine {
         chosen.row.preset,
       );
     }
+    if (adopted) this._saveRotation();
   }
 
   /**
@@ -416,6 +624,12 @@ export class ArkFightEngine {
     if (!(troops > 0)) return { ok: false, reason: 'plan-empty' };
     if (preset !== 0) {
       if (plan.presetHasHeroes && !(Array.isArray(plan.heroList) && plan.heroList.length > 0)) {
+        // 每场轮换下，上一趟被 904 召回/战斗结束自动返程的英雄还在回程里，重算器会把他们整队截空
+        this.log.info(
+          'preset heroes still returning, hold. preset=%d;heroes=%s',
+          preset,
+          (Array.isArray(plan.presetHeroIds) ? plan.presetHeroIds : []).join('/') || '-',
+        );
         return { ok: false, reason: 'heroes-unavailable' };
       }
       if (!planner || typeof planner.heroStatus !== 'function') {
@@ -552,6 +766,9 @@ export class ArkFightEngine {
       this.log.debug('stages/serverTime unreadable (bt=%s;et=%s;now=%s).', bt, et, serverTime);
       return ARK_RETRY_MS;
     }
+    this._srv = serverTime;
+    await this._ensureRotationLoaded(kvk);
+    if (!this.isAlive()) return arkTickDelay();
 
     var matches = {};
     var matchMissing = false;
@@ -608,8 +825,11 @@ export class ArkFightEngine {
     var marches = probe.list;
     var occ = logic.arkOccupancy(marches);
     this._reconcileOut(arks, occ);
+    this._learnMarchTimes(arks, marches, windowOf, matches);
 
-    // 每场轮换：争夺间隙（peace）/活动结束态主动 904；等投影确认回城后才重新派兵
+    // 每场轮换：该队所在轮的轮界（= 该轮战斗结算时刻）过了就主动 904，等投影确认回城才重新派兵。
+    // 轮长取场次表 `prepare_time + battle_time`，轮界锚在争夺起点：表读不到 → 不撤（fail closed），不猜轮长。
+    var roundUnknown = false;
     if (this.cfg.rotation === 'perRound') {
       var pendingRecall = false;
       var outKeys = Object.keys(this.out);
@@ -618,11 +838,31 @@ export class ArkFightEngine {
         if (!e || !e.marchId) continue;
         var arkR = logic.arkByNo(arks, e.arkNo);
         var winR = arkR ? windowOf(arkR) : null;
-        if (!winR || winR.phase === 'fight' || winR.phase === 'before') continue;
+        if (!winR) continue;
+        var endR = Number(e.roundEnd);
+        if (!Number.isFinite(endR)) {
+          // 没学到轮界（首次派兵时表还没就绪等）：按本地派兵时刻折算服务器秒反推，仍不可得就本拍不撤
+          var atSec = this._srv - Math.round((this.now() - (e.at || this.now())) / 1000);
+          endR = logic.roundEndAt(winR.start, logic.roundLen(matches[arkR.param1]), atSec);
+          if (endR == null) {
+            roundUnknown = true;
+            continue;
+          }
+        }
+        // 活动已结束/该场次窗口收了：留在方舟没有结算可打，一并撤回
+        if (!(this._srv >= endR) && winR.phase !== 'ended') continue;
         pendingRecall = true;
         var last = this.recalled[e.marchId] || 0;
         if (this.now() - last < ARK_RECALL_RETRY_MS) continue;
         this.recalled[e.marchId] = this.now();
+        this.log.info(
+          'recall for round rotation. marchId=%s;ark=#%d;roundEnd=%d;now=%d;late=%ds',
+          e.marchId,
+          e.arkNo,
+          endR,
+          this._srv,
+          Math.max(0, this._srv - endR),
+        );
         var rr = null;
         try {
           rr = await march.recall(e.marchId);
@@ -648,6 +888,7 @@ export class ArkFightEngine {
       }
       if (pendingRecall) {
         this._note('recalling');
+        this._logSummary(arks, windowOf, occ, matches);
         this._emitUI();
         return arkTickDelay();
       }
@@ -674,6 +915,7 @@ export class ArkFightEngine {
     var reserved = new Set();
     var dispatched = 0;
     var waitWindow = false;
+    var waitRoundMs = 0;
     var lastReason = '';
     // 派兵循环内已给出的原因（名额不足/在途/被拒）优先于本拍末的兜底判定
     var loopReason = '';
@@ -692,6 +934,14 @@ export class ArkFightEngine {
       );
       if (!picked) {
         waitWindow = true;
+        continue;
+      }
+      // 「算好再去」：按实测行军时长 + 下一轮界倒推出发时刻，不为抢早而空守一趟
+      var holdMs = this._dispatchGate(picked.ark, picked.win, matches[picked.ark.param1]);
+      if (holdMs > 0) {
+        loopReason = 'wait-round';
+        if (holdMs > ARK_TICK_MS)
+          waitRoundMs = waitRoundMs ? Math.min(waitRoundMs, holdMs) : holdMs;
         continue;
       }
       var built = this._buildPlan(BattleCtor, rowCfg.preset, marches);
@@ -775,26 +1025,36 @@ export class ArkFightEngine {
       if (!this.isAlive()) return arkTickDelay();
       if (ret && ret.ok) {
         var marchId = logic.marchIdOf(parseData(ret.data));
+        var prevArk = this.lastArk[ri];
+        var roundEnd = logic.roundEndAt(
+          picked.win.start,
+          logic.roundLen(matches[target.param1]),
+          this._srv,
+        );
         this.out[ri] = {
           preset: rowCfg.preset,
           marchId: marchId,
           arkNo: target.no,
           at: this.now(),
           miss: 0,
+          roundEnd: roundEnd == null ? undefined : roundEnd,
         };
         this.lastArk[ri] = target.no;
+        if (prevArk !== target.no) this._saveRotation();
         occupiedKeys.add(logic.arkKey(target));
         reserved.add(target.no);
         dispatched++;
         this._note('attack-ok');
         this.log.info(
-          'attack ok. preset=%d;ark=#%d;x=%d;y=%d;troops=%d;marchId=%s',
+          'attack ok. preset=%d;ark=#%d;x=%d;y=%d;troops=%d;marchId=%s;roundEnd=%s;rot=%s',
           rowCfg.preset,
           target.no,
           target.x,
           target.y,
           built.troops,
           marchId || '-',
+          roundEnd == null ? '-' : String(roundEnd),
+          prevArk ? '#' + prevArk + '→#' + target.no : '-',
         );
       } else {
         this._note('attack-rejected');
@@ -816,17 +1076,85 @@ export class ArkFightEngine {
       var outCount = Object.keys(this.out).length;
       if (loopReason) this._note(loopReason);
       else if (lastReason) this._note(lastReason);
+      // 轮长读不到 → 该队卡在方舟上不会轮换，这个比「驻守中」更该让人看见
+      else if (roundUnknown) this._note('round-unreadable');
       else if (outCount > 0) this._note('occupied');
       else if (waitWindow) this._note('wait-window');
       else this._note('');
     }
+    this._logSummary(arks, windowOf, occ, matches);
     this._emitUI();
     if (dispatched > 0) return arkTickDelay();
+    // 等到点出阵：按点出发，不必每 2.5s 醒一次（仍受 ARK_MAX_SLEEP_MS 分段上限约束）
+    if (waitRoundMs > 0) return Math.max(ARK_TICK_MS, Math.min(ARK_MAX_SLEEP_MS, waitRoundMs));
 
     // 下一拍：最近一场的开战前 advanceSec（或当前争夺中的随机快节拍）
     var next = this._nextDelay(arks, windowOf);
     if (this.reason === 'wait-window' && next > ARK_TICK_MS) this._note('wait-window');
     return next;
+  }
+
+  /**
+   * 每拍状态摘要（排查「轮换没生效」时唯一能看清引擎自认状态的地方）：
+   * 轮换策略 / 场次阶段与轮次 / 在外行数 / 投影占用数 / 已实测行军时长 / 本拍原因；
+   * 内容不变不落行（轮界内每轮至少一行，轮长由场次表决定）。
+   * @param {object[]} arks
+   * @param {function(object):object} windowOf
+   * @param {Map<string,object>} occ
+   * @param {object} matches param1 → 场次行
+   */
+  _logSummary(arks, windowOf, occ, matches) {
+    var win = null;
+    var ark = null;
+    for (var i = 0; i < arks.length; i++) {
+      try {
+        win = windowOf(arks[i]);
+      } catch (e) {
+        win = null;
+      }
+      if (win) {
+        ark = arks[i];
+        break;
+      }
+    }
+    var round = '-';
+    if (win && win.phase === 'fight' && ark) {
+      var len = logic.roundLen(matches && matches[ark.param1]);
+      var end = logic.roundEndAt(win.start, len, this._srv);
+      if (end != null && len) round = String(Math.round((end - win.start) / len));
+    }
+    var outCount = Object.keys(this.out).length;
+    var occCount = occ && typeof occ.size === 'number' ? occ.size : 0;
+    var phase = win && win.phase ? win.phase : '-';
+    var reason = this.reason || '-';
+    var travel = [];
+    var tk = Object.keys(this.travelSec);
+    for (var t = 0; t < tk.length; t++)
+      travel.push('#' + tk[t] + '=' + this.travelSec[tk[t]] + 's');
+    var line =
+      this.cfg.rotation +
+      '|' +
+      round +
+      '|' +
+      phase +
+      '|' +
+      outCount +
+      '|' +
+      occCount +
+      '|' +
+      reason;
+    if (line === this._lastSummary) return;
+    this._lastSummary = line;
+    this.log.debug(
+      'state. rotation=%s;round=%s;phase=%s;out=%d;occ=%d;travel=%s;reason=%s',
+      this.cfg.rotation,
+      round,
+      phase,
+      outCount,
+      occCount,
+      travel.length ? travel.join(',') : '-',
+      reason,
+    );
   }
 
   /** 计算下一拍间隔：有场次可派 → 随机快节拍；否则睡到最近一场进入提前量窗口（分段上限 60s） */
