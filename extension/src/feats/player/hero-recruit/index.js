@@ -105,6 +105,12 @@ const RECRUIT_SEND_GAP_MS = 260;
 /** @type {number} 日切唤醒缓冲（毫秒），对齐矿洞/每日补给的日界留白口径 */
 const DAY_ROLL_BUFFER_MS = 1000 * 60 * 5;
 
+/** @type {number} 日界兜底的最小睡眠（毫秒）：正常算出的日界延迟恒 ≥ DAY_ROLL_BUFFER_MS，
+ *   此下限只兜时钟漂移导致的退化值，防相邻两拍狂打 861。绝不拿 IDLE_TICK_MS 当下限——
+ *   那样「零点前十几分钟的那一拍」会把日界唤醒推到上一拍+15min（实证 23:54 拍 → 00:09:11 才醒，
+ *   用户 00:08:51 手动领完，免费额度被抢跑）。 */
+const DAY_ROLL_MIN_MS = 1000 * 60;
+
 /** @type {number} 普通招募每日免费总次数（hero1FreeTodayNum 满值口径；竞品 doRecruit 以 M==5 判满，实证 5 次/日） */
 const NORMAL_FREE_DAILY = 5;
 
@@ -466,17 +472,18 @@ function hasQuotaButNoEpoch(cfg, d, cap) {
 }
 
 /**
- * 睡到下一个日界 + 缓冲（普通/技能的日切重置点）；封顶 26h 防时钟异常超睡。
+ * 睡到下一个日界 + 缓冲（普通/技能的日切重置点）；封顶 26h 防时钟异常超睡、下限 DAY_ROLL_MIN_MS 防抖动。
  *   与 claimed.day（todayStr(serverTime)）、nextDayStartSec 同锚：服务器时钟按本地日历取整，
  *   不读本地墙钟——本机时钟偏差时三者不会错位。
+ * @param {number} [nowSec] 服务器秒（缺省现读 gameData.serverTime；idleDelay 传入本拍已取的 now，口径同源）
  * @returns {number} 毫秒
  */
-function dayRollDelay() {
-  var now = gameData.serverTime() * 1000;
+function dayRollDelay(nowSec) {
+  var now = (nowSec == null ? gameData.serverTime() : nowSec) * 1000;
   var d = new Date(now);
   var next = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, 0, 0, 0, 0);
   var ms = next.getTime() - now + DAY_ROLL_BUFFER_MS;
-  return Math.min(Math.max(ms, IDLE_TICK_MS), 1000 * 60 * 60 * 26);
+  return Math.min(Math.max(ms, DAY_ROLL_MIN_MS), 1000 * 60 * 60 * 26);
 }
 
 /**
@@ -497,10 +504,10 @@ function idleDelay(cfg, d, now, cap) {
     if (cd > 0) cands.push(cd);
   });
   if (cands.length) {
-    cands.push(dayRollDelay());
+    cands.push(dayRollDelay(now));
     return Math.min(Math.min.apply(null, cands), WAIT_CAP_MS);
   }
-  var probe = hasQuotaButNoEpoch(cfg, d, cap) ? IDLE_TICK_MS : dayRollDelay();
+  var probe = hasQuotaButNoEpoch(cfg, d, cap) ? IDLE_TICK_MS : dayRollDelay(now);
   return Math.min(probe, WAIT_CAP_MS);
 }
 
@@ -880,4 +887,5 @@ export {
   planPools,
   poolCooldownMs,
   idleDelay,
+  dayRollDelay,
 };

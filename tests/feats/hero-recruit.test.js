@@ -45,6 +45,7 @@ const {
   planPools,
   poolCooldownMs,
   idleDelay,
+  dayRollDelay,
   claimQuota,
   paidRecruitBody,
   advNeed,
@@ -228,20 +229,19 @@ test('回归·普通领后 5 分钟冷却须精确唤醒：planPools 空但 idle
   assert.ok(dl > 300000 && dl <= 320000, '最早到点池=普通 ~5min（含缓冲），不再睡成日界');
 });
 
-test('idleDelay：取「三池冷却到点」与「日界」最早者；下限 15min、封顶 2h（纯本地读零发包）', () => {
-  const low = 15 * 60 * 1000; // IDLE_TICK_MS（dayRollDelay 下限）
+test('idleDelay：取「三池冷却到点」与「日界」最早者；封顶 2h（纯本地读零发包）', () => {
   const cap = 2 * 60 * 60 * 1000; // WAIT_CAP_MS = IDLE_TICK_MS * 8
-  // 冷却在未来：结果 ≤ 冷却+缓冲（若本地已近午夜，日界更早则取日界），且不低于 15min 下限
+  // 冷却在 1h 后：NOW=18:19，日界(≈5h45m)经 2h 封顶后仍晚于冷却 → 取冷却+缓冲
   const cd = idleDelay(
     { normal: true, advanced: true, skill: true },
     { hero2FreeEndTime: NOW + 3600 },
     NOW,
     5,
   );
-  assert.ok(cd >= low && cd <= 3600000 + 20000, '冷却在 1h 后：取冷却+缓冲与日界的较早者');
-  // 三池全关或无冷却：只剩日界项，仍在 [15min, 2h] 封顶区间内
+  assert.equal(cd, 3600000 + 20000, '冷却在 1h 后：取冷却+缓冲，日界更晚');
+  // 三池全关或无冷却：只剩日界项 → 封顶 2h
   const roll = idleDelay({ normal: false, advanced: false, skill: false }, {}, NOW, 5);
-  assert.ok(roll >= low && roll <= cap, '仅日界：≥下限、≤2h 封顶');
+  assert.equal(roll, cap, '仅日界：封顶 2h');
   // 领完一轮后的真实冷却态（录制实证：普通/技能 now+300s，高级 now+86400s）→ 最早唤醒=普通 5min+缓冲，
   // 逐拍唤醒把当日余量领完，而不是睡到 2h 日界封顶
   const afterClaim = idleDelay(
@@ -270,6 +270,20 @@ test('idleDelay：取「三池冷却到点」与「日界」最早者；下限 1
     5,
   );
   assert.equal(skillOnly, 305000 + 20000);
+});
+
+test('回归·零点前最后一拍也要落在「日界+5min」：23:54 拍 → 00:05:00，不被 15min 下限推到 00:09', () => {
+  // 实证 rec/14179309129759：01-01 23:54:11 重载后首拍，旧口径按 IDLE_TICK_MS(15min) 兜底 → 00:09:11 才醒，
+  // 而用户 00:08:51 已在面板手领，免费额度被抢跑。
+  const late = Math.floor(new Date(2027, 0, 1, 23, 54, 11).getTime() / 1000); // 服务器秒口径
+  assert.equal(
+    dayRollDelay(late),
+    649000,
+    '23:54:11 → 00:05:00（349s 到日界 + 5min 缓冲），不是 900s',
+  );
+  // 无可领且无冷却候选（只剩日界项）时同口径：不把日界唤醒抬到上一拍+15min
+  const dl = idleDelay({ normal: false, advanced: false, skill: false }, {}, late, 5);
+  assert.equal(dl, 649000);
 });
 
 test('idleDelay：已开池仍有额度却读不到未来冷却点（epoch 不前进）→ IDLE 15min 巡检兜底，不睡到日界', () => {
