@@ -294,3 +294,52 @@ test('dropOrphanDataKeys：只删已无读取方的键，同 blob 其他键与�
     '无孤儿键时不落盘（免为一份空 blob 白写一次）',
   );
 });
+
+test('loadAllConfigs：migrate 同引用返回不抹档；缺失的声明键按 defaults 补回', async () => {
+  setNamespace('pocketcc.u-migrate.');
+  const spec = makeSpec('reg-migrate', {
+    defaults: { enabled: false, order: [], preset: 1, makeupItems: [], makeupStart: '22:00' },
+    version: 2,
+    // 就地改 + 返回同一对象（仓内多数 feat 的写法）：早期实现「先清空 c 再 assign next」，
+    // next 就是 c 本身 ⇒ 存量被抹成空对象，只剩数字回填与 intentEnabled（2027-01-02 卡车争夺实证）。
+    migrate: (c) => {
+      c.migrated = true;
+      return c;
+    },
+    toModuleCfg: (c) => ({ enabled: !!(c && c.enabled) }),
+  });
+  reactor.register(spec);
+  await storage.set(spec.storageKey, { _v: 1, enabled: true, order: [820016], preset: 3 });
+  await registry.loadAllConfigs();
+
+  const c = registry.configs['reg-migrate'];
+  assert.equal(c.enabled, true, 'enabled 丢了等于功能被静默关闭');
+  assert.deepEqual(c.order, [820016], '存量目标物品不得丢');
+  assert.equal(c.preset, 3);
+  assert.equal(c.migrated, true, 'migrate 的就地改动照常生效');
+  assert.deepEqual(c.makeupItems, [], 'migrate 没碰的声明键按 defaults 补回');
+  assert.equal(c.makeupStart, '22:00');
+});
+
+test('loadAllConfigs：老档新增的「同族字段」按来源版本起手，不被 defaults 全勾静默放开', async () => {
+  setNamespace('pocketcc.u-seed.');
+  const ALL = [1, 2, 3, 4, 5];
+  const spec = makeSpec('reg-seed', {
+    defaults: { enabled: false, grades: ALL.slice(), makeupGrades: ALL.slice() },
+    version: 2,
+    // 读盘顺序是「先并 defaults 再 migrate」⇒ 进 migrate 时 c.makeupGrades 已是默认全勾，
+    // 按键存在性判定永远为真；只能按来源版本起手（卡车争夺 v7→v8 补打品级同款）。
+    migrate: (c, from) => {
+      if (!(Number(from) >= 2))
+        c.makeupGrades = Array.isArray(c.grades) ? c.grades.slice() : ALL.slice();
+      return c;
+    },
+  });
+  reactor.register(spec);
+  await storage.set(spec.storageKey, { _v: 1, enabled: true, grades: [5] });
+  await registry.loadAllConfigs();
+
+  const c = registry.configs['reg-seed'];
+  assert.deepEqual(c.grades, [5]);
+  assert.deepEqual(c.makeupGrades, [5], '存量同步照抄当时的 grades，不是默认全勾');
+});
