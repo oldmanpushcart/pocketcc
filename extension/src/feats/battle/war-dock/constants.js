@@ -46,8 +46,14 @@ export const CMD_USE_CITY_SKILL = 1753;
 export const CMD_CROSS_TREASURE_GRAIL_CURE_MECHA = 7585;
 
 /**
- * @type {number} ITEM_USE（RequestId，V1 JSON）：维修道具。
- * req {itemid,amount:1,param:String(mechaId)}（ItemUtils.useItem 同款组装）。
+ * @type {number} ITEM_USE（RequestId，V1 JSON）：使用道具，param 按道具类型解释。
+ *   维修道具：req {itemid,amount:1,param:String(mechaId)}（ItemUtils.useItem 同款组装）。
+ *   自选兵种宝箱：req {itemid,amount:N,param:String(军种序号)}。军种序号实证（5 次开箱全对得上）：
+ *     0→armyId 10101（陆）、1→20101（海）、2→30101（空），与 ARMY.type 101/201/301 同序。
+ *     amount 可一次开多张（实证 {amount:4} → 4 条 10201 PUSH_ARMY，resp 只回一条含剩余量）。
+ *   resp 落点即判据：限时兵卡只回 {itemId,amount,points:[]}，士兵走 10201 PUSH_ARMY 直接落仓库/地面
+ *     （warehouseId 非 0 = 陆军仓库，仓库装满则落地，不裁剪）；
+ *     非限时兵卡回 rewardResult.armys[]，士兵走 10203 PUSH_ArmyBox 进背包（ArmyBoxs）。
  */
 export const CMD_ITEM_USE = 815;
 

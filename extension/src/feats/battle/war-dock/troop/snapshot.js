@@ -8,11 +8,12 @@
  * 跨 feat 边界：维修能力经 core/repair-capability 的中性注册位取得（core/repair 模块加载时注册，
  * 与 quickRepair 是否启用无关），本文件不 import quickRepair 或维修引擎。
  */
-import { army, camp, gameData } from '../../../../core/game-api.js';
+import { army, armyCard, camp, gameData } from '../../../../core/game-api.js';
 import { worldState } from '../../../../core/world/state.js';
 import { unitTimeOf } from './unit-time.js';
 import { sceneGate } from './scene-gate.js';
 import { readThor } from './plan/thor-read.js';
+import { limitedCardIds } from './limited-cards.js';
 
 /**
  * 同规格低一级规格（同军种、level = target.level-1，多个取 id 最小）。
@@ -227,6 +228,27 @@ export function gatherPlanSnapshot(slot, slots, cap, routes, now) {
   var tier = spec && spec.tier === 'thor' ? 'thor' : 'normal';
   var thor = tier === 'thor' ? readThor(armyId, protect) : null;
 
+  // 限时兵卡（会过期的自选兵种宝箱）：只有「产出规格 == 本槽目标」才算兵源。
+  // 产出随兵种科技走（ACL armyCard.yieldArmyId 与 itemGetArmyPanel.getArmyId 同款），未知记 0 不猜。
+  var cardLimit = [];
+  if (spec && Number(spec.type) > 0) {
+    var limitIds = limitedCardIds();
+    for (var ci = 0; ci < limitIds.length; ci++) {
+      var cid = limitIds[ci];
+      var cStock = armyCard.stock(cid);
+      if (!(cStock > 0)) continue;
+      var yieldId = armyCard.yieldArmyId(cid, spec.type);
+      var yieldSpec = yieldId > 0 ? army.spec(yieldId) : null;
+      cardLimit.push({
+        itemId: cid,
+        stock: cStock,
+        armyId: yieldId,
+        name: yieldSpec ? yieldSpec.name : '',
+        typeIndex: armyCard.typeIndex(spec.type),
+      });
+    }
+  }
+
   // 244 一键治疗只按军种全量生效；mergeable=降级后能否沿既有合兵链合回目标规格
   var heal = null;
   if (spec && Number(spec.type) > 0) {
@@ -294,6 +316,7 @@ export function gatherPlanSnapshot(slot, slots, cap, routes, now) {
     placeCap: placeCapacity(placeCamps, placeArmy, placeGap + 100),
     thor: thor,
     merge: merge,
+    card: { limit: cardLimit },
     heal: heal,
     protect: protect,
     routes: routes && Array.isArray(routes.order) ? routes.order : [],

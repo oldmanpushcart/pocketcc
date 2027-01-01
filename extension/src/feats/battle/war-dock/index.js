@@ -108,8 +108,8 @@ const GEOM_KEY = 'pocketcc.mechaDock.geom'; // 历史键名：改名会让老用
 var view = null;
 /** @type {object|null} reactor 上下文（run 注入，pause 置空） */
 var ctxRef = null;
-/** @type {number} 上次全量刷新墙钟（毫秒） */
-var lastRefreshMs = 0;
+/** @type {number} 上次 856 兜底对账墙钟（毫秒）：只由 tick 推进，不被推送续命 */
+var lastMarchPullMs = 0;
 /** @type {number[]} 旧面板白名单 showIds（v0 兼容残留：一次性迁移到 slots 后不再作为显示真相） */
 var showIds = [];
 /** @type {Array<{id:string, kind:string, ref:number|string, enabled:boolean, target:number, src?:string, group?:string, hotkey?:string}>}
@@ -266,7 +266,6 @@ function refresh() {
     }
     if (keys.length) rowKeys.push(keys);
   }
-  lastRefreshMs = Date.now();
   troopSig = troopSigOf();
   presetSig = presetSigOf();
   if (view) {
@@ -329,7 +328,10 @@ function tick() {
   }
   cityCtl.pullIfDue(needCity);
   shieldCtl.pullIfDue(needSkillShield);
-  if (Date.now() - lastRefreshMs >= REFRESH_EVERY_MS) {
+  // 856 兜底对账用独立节拍：refresh() 也会写 lastRefreshMs，而它挂在十条推送/应答上，
+  // 推送一密就永远续命，把这条「漏推就重读」的兜底饿死（原实现两处共用一个时间戳）。
+  if (Date.now() - lastMarchPullMs >= REFRESH_EVERY_MS) {
+    lastMarchPullMs = Date.now();
     mechaCtl.pullMarches();
     refresh();
   }
@@ -719,7 +721,7 @@ function pause() {
   potionCtl.reset();
   shieldCtl.reset();
   ctxRef = null;
-  lastRefreshMs = 0;
+  lastMarchPullMs = 0;
   covered = false;
   log.info('paused.');
 }

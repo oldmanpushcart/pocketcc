@@ -2414,3 +2414,71 @@ test('plan：placeCap=0 → 训练渠道 skip，原因落在落兵空间', () =>
   assert.match(ch.reason, /主城落兵空间不足/);
   assert.equal(byKey(plan, 'trainFree'), undefined);
 });
+
+test('plan：限时兵卡产出对得上目标时排在本渠道最前，按缺口收量', () => {
+  const plan = buildPlan(
+    slot(130),
+    snap({
+      counters: { combat: 100, hurt: 0, hospital: 0, producing: 0, recast: 0, boxed: 0 },
+      routes: ['armyCard'],
+      card: {
+        limit: [{ itemId: 5200011, stock: 5, armyId: 101001, name: '轻步兵', typeIndex: 0 }],
+      },
+    }),
+  );
+  const ch = byKey(plan, 'armyCardLimit');
+  assert.equal(ch.status, 'use');
+  assert.equal(ch.take, 5);
+  assert.deepEqual(ch.exec, {
+    openCard: { itemId: 5200011, armyId: 101001, typeIndex: 0, num: 5 },
+  });
+  // 限时行先于普通兵卡行，且覆盖量计入缺口，普通兵卡不再重复计
+  const idx = (k) => plan.channels.findIndex((c) => c.key === k);
+  assert.ok(idx('armyCardLimit') < idx('armyBox'));
+  assert.equal(plan.summary.covered, 5);
+  // 展示聚合：同一「背包/兵卡」渠道下按实际执行行取名
+  const cardRows = plan.groups.used.filter((g) => g.key === 'armyCard');
+  assert.equal(cardRows.length, 1);
+  assert.equal(cardRows[0].label, '背包/兵卡 · 限时');
+  assert.equal(cardRows[0].take, 5);
+});
+
+test('plan：限时兵卡产出与本槽不符时只记未采用原因，不动库存', () => {
+  const plan = buildPlan(
+    slot(130),
+    snap({
+      counters: { combat: 100, hurt: 0, hospital: 0, producing: 0, recast: 0, boxed: 2 },
+      routes: ['armyCard'],
+      card: {
+        limit: [{ itemId: 41109, stock: 3, armyId: 201001, name: '轻护舰', typeIndex: 0 }],
+      },
+    }),
+  );
+  const ch = byKey(plan, 'armyCardLimit');
+  assert.equal(ch.status, 'skip');
+  assert.equal(ch.take, 0);
+  assert.equal(ch.exec, undefined);
+  assert.match(ch.reason, /不符/);
+  // 不符的限时卡不吃缺口：普通兵卡照常补
+  assert.equal(byKey(plan, 'armyBox').take, 2);
+  assert.equal(plan.summary.covered, 2);
+  // 没有可执行行时渠道名退回首位行（限时细分不冒充已执行）
+  const missed = plan.groups.missed.find((g) => g.key === 'armyCard');
+  assert.equal(missed, undefined);
+});
+
+test('plan：限时兵卡产出未知（科技读数缺失）时按未就绪跳过，不猜规格', () => {
+  const plan = buildPlan(
+    slot(130),
+    snap({
+      counters: { combat: 100, hurt: 0, hospital: 0, producing: 0, recast: 0, boxed: 0 },
+      routes: ['armyCard'],
+      card: { limit: [{ itemId: 5200011, stock: 4, armyId: 0, name: '', typeIndex: 0 }] },
+    }),
+  );
+  const ch = byKey(plan, 'armyCardLimit');
+  assert.equal(ch.status, 'skip');
+  assert.equal(ch.take, 0);
+  assert.match(ch.reason, /产出未就绪/);
+  assert.equal(plan.summary.covered, 0);
+});

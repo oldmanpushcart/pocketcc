@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import {
   executePlan,
   runCard,
+  runCardOpen,
   runHeal,
   runMerge,
   runThor,
@@ -1819,4 +1820,205 @@ test('exec 训练：落兵空间不足按可落数裁剪并溢置他营，不整
   const orders = net.sent.filter((s) => s.cmd === 101);
   assert.equal(orders.length, 3);
   assert.equal(orders.filter((o) => String(o.body.id) === 'b2').length, 1);
+});
+
+test('exec 限时兵卡 · 落点容量 = 仓库空位 + 主城可落格，815 只开得出这么多', async () => {
+  let total = 100;
+  const net = netOf((cmd) => {
+    if (cmd === 137) return { ok: true, code: 0, data: { latticeNum: 10 } };
+    if (cmd === 815) {
+      total += 3;
+      return { ok: true, code: 0, data: { itemId: 5200011, amount: 18, points: [] } };
+    }
+    return null;
+  });
+  const deps = depsWith(
+    {},
+    {
+      campApi: {
+        // 主城只多出 1 格
+        freeSpot(armyId, occupied) {
+          if (occupied.length >= 1) return { ok: true, spot: null };
+          occupied.push(900000);
+          return { ok: true, spot: { x: 1, y: 2, posId: 900000 } };
+        },
+      },
+      armyApi: {
+        states: () => ({ total }),
+        warehouseBuildings: () => [{ id: 'w1' }],
+        warehouseOccupancy: () => 8,
+      },
+      cardApi: { writeItemAmount: () => true },
+    },
+  );
+  const r = await runCardOpen(net, { itemId: 5200011, armyId: 10101, typeIndex: 0, num: 4 }, deps);
+  assert.equal(r.ok, true);
+  // 仓库只余 2 格 + 主城 1 格 → 只开 3 张（只算仓库会少开一张）
+  assert.deepEqual(
+    net.sent.map((s) => s.cmd),
+    [137, 815],
+  );
+  assert.deepEqual(net.sent[1].body, { itemid: 5200011, amount: 3, param: '0' });
+  assert.equal(r.opened, 3);
+  assert.equal(r.placed, 3);
+  assert.equal(r.short, false);
+});
+
+test('exec 限时兵卡 · 主城还有空位时仓库满也能开（落地不依赖仓库）', async () => {
+  let total = 0;
+  const net = netOf((cmd) => {
+    if (cmd === 137) return { ok: true, code: 0, data: { latticeNum: 4 } };
+    if (cmd === 815) {
+      total += 2;
+      return { ok: true, code: 0, data: { itemId: 5200011, amount: 0, points: [] } };
+    }
+    return null;
+  });
+  const deps = depsWith(
+    {},
+    {
+      campApi: {
+        freeSpot(armyId, occupied) {
+          occupied.push(900000 + occupied.length);
+          return { ok: true, spot: { x: 1, y: 2, posId: 900000 + occupied.length } };
+        },
+      },
+      armyApi: {
+        states: () => ({ total }),
+        warehouseBuildings: () => [{ id: 'w1' }],
+        warehouseOccupancy: () => 4,
+      },
+      cardApi: { writeItemAmount: () => true },
+    },
+  );
+  const r = await runCardOpen(net, { itemId: 5200011, armyId: 10101, typeIndex: 0, num: 2 }, deps);
+  assert.equal(r.ok, true);
+  assert.equal(r.opened, 2);
+  assert.equal(r.placed, 2);
+  assert.equal(r.short, false);
+});
+
+test('exec 限时兵卡 · 两边都落不下时直接拒绝，不发 815', async () => {
+  const net = netOf((cmd) => (cmd === 137 ? { ok: true, code: 0, data: { latticeNum: 2 } } : null));
+  const deps = depsWith(
+    {},
+    {
+      campApi: { freeSpot: () => ({ ok: true, spot: null }) },
+      armyApi: {
+        states: () => ({ total: 0 }),
+        warehouseBuildings: () => [{ id: 'w1' }],
+        warehouseOccupancy: () => 2,
+      },
+    },
+  );
+  const r = await runCardOpen(net, { itemId: 5200011, armyId: 10101, typeIndex: 0, num: 1 }, deps);
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /可落兵空间不足/);
+  assert.deepEqual(
+    net.sent.map((s) => s.cmd),
+    [137],
+  );
+});
+
+test('exec 限时兵卡 · 应答余量回写背包（否则接力轮会重复开箱）', async () => {
+  let total = 0;
+  const wrote = [];
+  const net = netOf((cmd) => {
+    if (cmd === 137) return { ok: true, code: 0, data: { latticeNum: 10 } };
+    if (cmd === 815) {
+      total += 1;
+      return { ok: true, code: 0, data: { itemId: 5200011, amount: 12, points: [] } };
+    }
+    return null;
+  });
+  const deps = depsWith(
+    {},
+    {
+      campApi: {
+        freeSpot: (armyId, occupied) => {
+          occupied.push(900000);
+          return { ok: true, spot: { x: 1, y: 2, posId: 900000 } };
+        },
+      },
+      armyApi: {
+        states: () => ({ total }),
+        warehouseBuildings: () => [{ id: 'w1' }],
+        warehouseOccupancy: () => 0,
+      },
+      cardApi: {
+        writeItemAmount(itemId, amount) {
+          wrote.push([itemId, amount]);
+          return true;
+        },
+      },
+    },
+  );
+  const r = await runCardOpen(net, { itemId: 5200011, armyId: 10101, typeIndex: 0, num: 1 }, deps);
+  assert.equal(r.ok, true);
+  assert.deepEqual(wrote, [[5200011, 12]]);
+});
+
+test('exec 限时兵卡 · 815 被拒即收工，不回写也不记落地', async () => {
+  const wrote = [];
+  const net = netOf((cmd) => (cmd === 815 ? { ok: false, code: 4001, data: null } : null));
+  const deps = depsWith(
+    {},
+    {
+      campApi: {
+        freeSpot: (armyId, occupied) => {
+          occupied.push(900000);
+          return { ok: true, spot: { x: 1, y: 2, posId: 900000 } };
+        },
+      },
+      armyApi: { states: () => ({ total: 0 }) },
+      cardApi: {
+        writeItemAmount(itemId, amount) {
+          wrote.push([itemId, amount]);
+          return true;
+        },
+      },
+    },
+  );
+  const r = await runCardOpen(net, { itemId: 5200011, armyId: 10101, typeIndex: 0, num: 1 }, deps);
+  assert.equal(r.ok, false);
+  assert.equal(r.code, 4001);
+  assert.deepEqual(wrote, []);
+  assert.deepEqual(
+    net.sent.map((s) => s.cmd),
+    [815],
+  );
+});
+
+test('exec 限时兵卡 · 参数不全不发包', async () => {
+  const net = netOf(() => null);
+  const r = await runCardOpen(
+    net,
+    { itemId: 0, armyId: 0, typeIndex: -1, num: 0 },
+    depsWith({}, {}),
+  );
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, '限时兵卡参数缺失');
+  assert.deepEqual(net.sent, []);
+});
+
+test('exec 限时兵卡 · 主城空间不可读时按未知拒绝，不冒充 0 格', async () => {
+  const net = netOf((cmd) => (cmd === 137 ? { ok: true, code: 0, data: { latticeNum: 8 } } : null));
+  const deps = depsWith(
+    {},
+    {
+      campApi: { freeSpot: () => ({ ok: false }) },
+      armyApi: {
+        states: () => ({ total: 0 }),
+        warehouseBuildings: () => [{ id: 'w1' }],
+        warehouseOccupancy: () => 8,
+      },
+    },
+  );
+  const r = await runCardOpen(net, { itemId: 5200011, armyId: 10101, typeIndex: 0, num: 1 }, deps);
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /主城空间不可读/);
+  assert.deepEqual(
+    net.sent.map((s) => s.cmd),
+    [137],
+  );
 });

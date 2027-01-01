@@ -43,6 +43,7 @@ import {
   CMD_BUILD_ORDER,
   CMD_GET_GLORIOUS_WORLD_TRAINING,
   CMD_GET_WAREHOUSE_INFO,
+  CMD_ITEM_USE,
   CMD_IMMEDIATELY_GLORIOUS_WORLD_TRAINING,
   CMD_START_GLORIOUS_WORLD_TRAINING,
   CMD_TRAIN_SPEED_BY_BUILDS,
@@ -82,6 +83,10 @@ const HEAL_SUPPRESS_MS = 15000;
 const THOR_WAIT_MS = 8000;
 /** @type {number} 雷神落地轮询间隔（毫秒） */
 const THOR_POLL_MS = 400;
+/** @type {number} 限时兵卡开箱后等待 10201 PUSH_ARMY 落地的轮询间隔（毫秒） */
+const CARD_OPEN_POLL_MS = 400;
+/** @type {number} 限时兵卡落地上账总窗口（毫秒） */
+const CARD_OPEN_WAIT_MS = 6000;
 
 /** @type {Object<number,number>} 军种 → 最近一次 244 发包时间（毫秒） */
 const healSentAt = Object.create(null);
@@ -876,6 +881,128 @@ async function readWarehouseFree(net, buildings, deps) {
 }
 
 /**
+ * 主城可落兵格数：调游戏原生选点（camp.freeSpot = 先 getFreePosFromScreenCenter，
+ * 拿不到再退建筑锚点 + GetFreePosForArmy），反复选点、occ 随占地追加，选不出即止。
+ *
+ * 不能用训练落点（camp.freePos 以营地 Pos 为锚）：补员目标规格可以没有任何营地
+ * （营地只对应可训练规格），按营地锚点搜会恒判 0 格，误报「基地空间不足」。
+ * @param {object} deps 只读依赖（campApi）
+ * @param {number} armyId 落兵规格
+ * @param {number} limit 计数上限（达到即止）
+ * @returns {{ok:boolean, free:number}} ok=false 表示主城空间不可读（未知，不当 0）
+ */
+function groundFreeOf(deps, armyId, limit) {
+  var api = deps && deps.campApi;
+  if (!api || typeof api.freeSpot !== 'function') return { ok: false, free: 0 };
+  var occ = [];
+  var n = 0;
+  while (n < limit) {
+    var r = api.freeSpot(armyId, occ);
+    if (!r || !r.ok) return { ok: false, free: n };
+    if (!r.spot) break;
+    n++;
+  }
+  return { ok: true, free: n };
+}
+
+/**
+ * 限时兵卡开箱执行（815 ITEM_USE）：{itemid, amount, param}，param 为该军种序号（陆 0/海 1/空 2）。
+ *
+ * 与普通兵卡（232 放置）的区别：士兵由服务端直接落位——仓库有空位进仓，否则落地，
+ * 两处都不足会裁剪，故先按「驻兵仓空位（137）+ 主城可落格（原生 getFreePosFromScreenCenter）」收短，绝不白发。
+ * 注意主城那侧不能用训练落点口径（GetFreePosForArmy 以营地 Pos 为锚点）：补员目标规格可以没有营地，
+ * 按营地锚点搜会恒判 0 格，误报「基地空间不足」。
+ * 应答只回剩余数量，不含落点清单：落地以 10201 PUSH_ARMY 带来的该规格计数增量为准，
+ * 并把这批的实际增量经 armyApi 计数核账（不足即收短，交给后续渠道补）。
+ * 服务端不为开箱推 10402 PUSH_ITEMS，故按应答余量回写背包（deps.cardApi.writeItemAmount），
+ * 否则接力轮会读到陈旧库存重复开箱。
+ * @param {object} net ctx.net
+ * @param {{itemId:number, armyId:number, typeIndex:number, num:number}} spec exec.openCard
+ * @param {object} deps 只读依赖（armyApi/campApi/cardApi/log/wait）
+ * @returns {Promise<{ok:boolean, reason?:string, code?:number, placed?:number, opened?:number, short?:boolean}>}
+ */
+export async function runCardOpen(net, spec, deps) {
+  if (!net || typeof net.sendGuarded !== 'function') return fail('网络未就绪');
+  var itemId = Number(spec && spec.itemId) || 0;
+  var armyId = Number(spec && spec.armyId) || 0;
+  var typeIndex = Number(spec && spec.typeIndex);
+  var want = Math.max(0, Math.floor(Number(spec && spec.num) || 0));
+  if (!(itemId > 0) || !(armyId > 0) || !(typeIndex >= 0) || !(want > 0)) {
+    return fail('限时兵卡参数缺失');
+  }
+  var api = deps && deps.armyApi;
+  if (!api || typeof api.states !== 'function') return fail('兵种数据未就绪');
+
+  // 落点容量：仓库空位（137 现查）+ 主城可落格；任一为 0 都不影响另一侧，两边合计才算能落几个
+  var whFree = 0;
+  var buildings =
+    typeof api.warehouseBuildings === 'function' ? api.warehouseBuildings(armyId) : [];
+  if (Array.isArray(buildings) && buildings.length) {
+    var cap = await readWarehouseFree(net, buildings, deps);
+    if (cap.ok) whFree = Math.max(0, Number(cap.free) || 0);
+    else if (deps && deps.log) {
+      deps.log.warn(
+        'war-dock card open warehouse capacity unknown. army=%s;reason=%s',
+        armyId,
+        cap.reason,
+      );
+    }
+  }
+  var ground = groundFreeOf(deps, armyId, want);
+  var num = Math.min(want, whFree + ground.free);
+  if (!(num > 0)) {
+    return fail(
+      ground.ok
+        ? '可落兵空间不足（仓库 ' + whFree + ' + 主城 ' + ground.free + '）'
+        : '可落兵空间不足（仓库 ' + whFree + '，主城空间不可读）',
+    );
+  }
+
+  var before = Number(api.states(armyId).total) || 0;
+  var ret = await sendOne(
+    net,
+    CMD_ITEM_USE,
+    { itemid: itemId, amount: num, param: String(typeIndex) },
+    deps,
+  );
+  if (!ret || !ret.ok) return fail('限时兵卡开箱被拒绝', ret && ret.code);
+  var rd = retData(ret);
+  // 应答余量回写背包（游戏 UpdateItem 同款）：库存落后会让接力轮重复开箱
+  if (rd && rd.amount != null) {
+    var wrote =
+      deps && deps.cardApi && typeof deps.cardApi.writeItemAmount === 'function'
+        ? deps.cardApi.writeItemAmount(itemId, Number(rd.amount))
+        : false;
+    if (!wrote && deps && deps.log) {
+      deps.log.warn('war-dock card open item amount not written back. item=%s', itemId);
+    }
+  }
+
+  // 落地核账：等 10201 PUSH_ARMY 把实例计数补上来（推送滞后不占失败，按实际增量收短）
+  var waitFn = deps && typeof deps.wait === 'function' ? deps.wait : null;
+  var deadline = Date.now() + CARD_OPEN_WAIT_MS;
+  var landed = Math.max(0, (Number(api.states(armyId).total) || 0) - before);
+  while (landed < num && waitFn && Date.now() < deadline) {
+    await waitFn(CARD_OPEN_POLL_MS);
+    landed = Math.max(0, (Number(api.states(armyId).total) || 0) - before);
+  }
+  if (deps && deps.log) {
+    if (landed < num) {
+      deps.log.warn(
+        'war-dock card open short. item=%s;army=%s;opened=%s;landed=%s',
+        itemId,
+        armyId,
+        num,
+        landed,
+      );
+    } else {
+      deps.log.info('war-dock card opened. item=%s;army=%s;num=%s', itemId, armyId, landed);
+    }
+  }
+  return okRes({ placed: landed, opened: num, short: landed < num });
+}
+
+/**
  * 兵卡渠道执行：先合驻兵仓里已有的下级对（218）腾格并计入覆盖，
  * 再 137 查空位 → 232 放置（posList 为空，仓库优先）→ 218 逐对合新对（须同仓），
  * 仓格紧张时按「放置→合兵」小批循环，直到对数补齐/卡用完/仓满。
@@ -1356,6 +1483,28 @@ export async function executePlan(net, plan, deps) {
             'war-dock heal channel skipped. reason=%s;code=%s',
             rh.reason || 'unknown',
             rh.code,
+          );
+        }
+      }
+      emitLive(null);
+    }
+    if (aborted(execDeps)) break;
+    if (ch.exec.openCard) {
+      // 限时兵卡（815）：士兵由服务端直落仓库/地面，落地按实例计数核账
+      var ro = await runCardOpen(net, ch.exec.openCard, execDeps);
+      if (ro.ok) {
+        placed += Number(ro.placed) || 0;
+        if (Number(ro.placed) > 0) note(ch, { placed: Number(ro.placed) });
+        if (ro.short) short = true;
+      } else {
+        short = true;
+        failed++;
+        if (!firstFail) firstFail = ro;
+        if (deps && deps.log) {
+          deps.log.warn(
+            'war-dock limited card channel skipped. reason=%s;code=%s',
+            ro.reason || 'unknown',
+            ro.code,
           );
         }
       }

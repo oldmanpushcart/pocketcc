@@ -1,7 +1,9 @@
 /**
  * 渠道：背包部队 / 兵卡（直接补保有量，无成本、即时）。
  *
- * 两行，顺序为「先合后开」：
+ * 三行，顺序为「限时兵卡 → 先合后开」：
+ *   - armyCardLimit 限时兵卡：会过期的自选兵种宝箱（815 使用道具，士兵由服务端直落仓库/地面），
+ *                  产出规格随兵种科技走，仅当产出 == 本槽目标时才算兵源，排在最前优先消耗。
  *   - armyBoxMerge 下级兵源：先合驻兵仓里已有的同仓下级对（218，腾格且立刻计入），
  *                  再按剩余对数开箱放置下级兵卡（232）并逐对合成（218）。
  *                  闸门与合兵渠道一致（同军种下一级、srcLevel<max_level、非雷神）。
@@ -13,9 +15,51 @@ import { channel, emptyCost } from '../shared.js';
 export const ROUTE = 'armyCard';
 export const KEY = 'armyBox';
 export const KEY_MERGE = 'armyBoxMerge';
+export const KEY_LIMIT = 'armyCardLimit';
 
 /** @type {number} 单次开箱合兵对数上限（与 205 单批上限同口径；剩余缺口下次执行再补） */
 export const CARD_MERGE_MAX = 50;
+
+/**
+ * 限时兵卡行：先于普通兵卡消耗，避免活动结束被清掉。
+ * 产出规格 != 本槽目标时不消耗（开出来的是别的规格，补不了这个槽）。
+ * @param {object} ctx 计划上下文
+ * @param {object[]} out 渠道行收集器
+ */
+function limitedRows(ctx, out) {
+  var card = (ctx.snap && ctx.snap.card) || null;
+  var list = card && Array.isArray(card.limit) ? card.limit : [];
+  var target = Number(ctx.slot && ctx.slot.ref) || 0;
+  var targetName = (ctx.snap && ctx.snap.name) || '';
+  for (var i = 0; i < list.length; i++) {
+    var e = list[i];
+    if (!e || !(Number(e.stock) > 0)) continue;
+    var take = 0;
+    var why = '';
+    var armyId = Number(e.armyId) || 0;
+    if (!(armyId > 0)) why = '限时兵卡产出未就绪（兵种科技读数缺失）';
+    else if (armyId !== target) {
+      why = '限时兵卡产出「' + (e.name || armyId) + '」，与本槽「' + targetName + '」不符';
+    } else if (!(Math.max(0, ctx.need - ctx.covered) > 0)) why = '缺口已被前序渠道覆盖';
+    else take = Math.min(ctx.need - ctx.covered, Number(e.stock) || 0);
+    var ch = channel(KEY_LIMIT, take > 0 ? 'use' : 'skip', 'exact', take > 0 ? '' : why);
+    ch.take = take;
+    ch.cost = emptyCost();
+    ch.itemId = Number(e.itemId) || 0;
+    if (take > 0) {
+      ch.exec = {
+        openCard: {
+          itemId: Number(e.itemId) || 0,
+          armyId: armyId,
+          typeIndex: Number(e.typeIndex) || 0,
+          num: take,
+        },
+      };
+      ctx.covered += take;
+    }
+    out.push(ch);
+  }
+}
 
 /**
  * 下级兵卡合兵闸门（与 merge 渠道同口径）。
@@ -40,6 +84,9 @@ function mergeGate(mg, tier) {
 export function evaluate(ctx) {
   var out = [];
   var mg = ctx.snap.merge;
+
+  // 0) 限时兵卡优先：会过期的兵源先花，排在本渠道最前
+  limitedRows(ctx, out);
 
   // 1) 先合仓内已有的同仓下级对：腾格且立刻计入覆盖；图上的实例留给 merge 渠道
   if (mg && Number(mg.srcArmyId) > 0) {

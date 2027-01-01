@@ -44,6 +44,7 @@ import { nav } from './acl/nav.js';
 import { march } from './acl/march.js';
 import { mecha } from './acl/mecha.js';
 import { army } from './acl/army.js';
+import { armyCard } from './acl/army-card.js';
 import { camp } from './acl/camp.js';
 import { gatherPreset } from './acl/gather-preset.js';
 import { kvk } from './acl/kvk.js';
@@ -67,6 +68,7 @@ export { nav };
 export { march };
 export { mecha };
 export { army };
+export { armyCard };
 export { camp };
 export { gatherPreset };
 export { kvk };
@@ -110,6 +112,7 @@ export const debug = {
   march,
   mecha,
   army,
+  armyCard,
   camp,
   gatherPreset,
   kvk,
