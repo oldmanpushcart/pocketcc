@@ -64,6 +64,10 @@
  *     leaderUid, leaderName, targetPos, leaderPos, level, waitTime, …}；marchType 8=ALLIANCE_RALLY_BATTLE、
  *     10=ALLIANCE_SUPER_RALLY_BATTLE（两者都用 1204 加入，只是成员上限取不同 data_config），9=ALLIANCE_RALLY_ASSEMBLY 是加入请求自己的 marchType。
  *   行军闸门（同竞对 canMarch 口径）：UserData.myMarchNumMAX - myMarchNum >= 1。
+ *     这道闸挡不住服务端的「行军队列已满」：实证 20261226-20270101 一周 2207 发 1204，450 发（20.4%）被拒
+ *     `world_130516`，且拒绝时本机 856 只有 2~5 条在途、发送窗口内无并发 902/1204 —— 服务端计入的行军本机看不见。
+ *     故队满按「我方自身瞬态」处置（与 train 2367/2370、floatcar 902 同 key 同口径）：不计目标失败、不写行为失败；
+ *     同一 teamId 的后续 12000 更新推送会重新入池再试，不必在此自造重试。
  *   去重与过期：快照池（createSnapshotPool）键控去重防同一集结重复加入，expireTime 到点惰性剔除；
  *     joinDelayMs 错峰是池内 wake.at，pause 清定时器保留条目、resume 重排续跑。
  *   每目标可配每日参与上限（0=无限），跨日自动清零，持久化到 pocketcc.feat.allianceRally.daily。
@@ -90,6 +94,7 @@ import {
   CMD_PUSH_ASSEMBLY,
   CMD_PUSH_ASSEMBLY_STARTED,
   CMD_PUSH_ASSEMBLY_DEL,
+  ERR_QUEUE_FULL,
 } from './constants.js';
 import { createBreaker } from './breaker.js';
 import { createTeamLedger } from './team-ledger.js';
@@ -1606,9 +1611,9 @@ async function joinFlow(key, teamId, expireTime, label) {
   var dailyLimit = (cfg.targets[key] && cfg.targets[key].dailyLimit) | 0;
   var marchData;
   if (preset > 0) {
-    // 战斗预设整队参战：排除在途、容量按重算器校准；不可用（无兵 / 英雄全外派）跳过本次，不回退单兵。
-    // 显式 autoFill:false：保留「预设兵不可用→放弃本次」原语义，不换兵补位参战
-    marchData = new Battle().plan().preset(preset).adjust({ autoFill: false }).build();
+    // 战斗预设整队参战：排除在途、容量按重算器校准；整队无兵 / 英雄全外派跳过本次，不回退单兵。
+    // 缺格补同军种低级兵（core/battle.js 缺省口径），兵不足也能凑满编参战
+    marchData = new Battle().plan().preset(preset).adjust().build();
     if (marchTroopCount(marchData) <= 0) {
       log.info(
         'preset has no army, abandon. target=%s;teamId=%s;preset=%d',
@@ -1710,7 +1715,9 @@ async function joinFlow(key, teamId, expireTime, label) {
     );
   } else {
     teamLedger.releaseReservation(capTicket);
-    if (ret.code !== -1) {
+    // 同帧取 key 原文：rejectText 可能回落读池化的 ret.data，跨 await 就成错值
+    var rejKey = rejectText(ret);
+    if (ret.code !== -1 && rejKey !== ERR_QUEUE_FULL) {
       var br = breaker.onBusinessFailure(key);
       if (br.opened) {
         log.info(
@@ -1746,13 +1753,24 @@ async function joinFlow(key, teamId, expireTime, label) {
         ret.code,
       );
     }
+    if (rejKey === ERR_QUEUE_FULL) {
+      // 队满是我方自身的瞬态（队列分钟级回收），目标一点问题没有：不计目标失败、不写行为失败，
+      // 该集结后续的 12000 成员更新推送会把同一 teamId 重新入池再试。
+      // 实证 20261226-20270101：一周 2207 发 1204 里 450 发（20.4%）吃这条，全部按目标失败处理。
+      log.info(
+        'join rejected by march queue full, breaker unchanged. target=%s;teamId=%s;retry on next room push.',
+        targetName,
+        teamId,
+      );
+      return;
+    }
     // 加入被拒（目标已满/已过期/不可加入等 code=3）属预期业务态，非错误：降为 info（真实网络失败另由 sendJoin 的 join send error warn 兜底）
     log.info(
       'join rejected. target=%s;teamId=%s;code=%d;data=%s;today=%d;limit=%d',
       targetName,
       teamId,
       ret.code,
-      rejectText(ret) || '-',
+      rejKey || '-',
       dailyState.counts[key] | 0,
       dailyLimit,
     );

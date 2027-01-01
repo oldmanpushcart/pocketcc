@@ -114,9 +114,13 @@ test('joinFlow 发送侧：预占→探测锁→发送，finally 释放探测锁
   assert.match(okBranch, /march\.decode\(resp\)/);
   assert.match(okBranch, /teamLedger\.commitReservation\(capTicket, joined\)/);
   assert.match(okBranch, /breaker\.onSuccess\(key\)/);
-  // 失败：先释放预占；code=-1 不计失败，业务拒绝才 onBusinessFailure
-  assert.match(body, /teamLedger\.releaseReservation\(capTicket\);\s*if \(ret\.code !== -1\)/);
-  const guardAt = body.indexOf('if (ret.code !== -1)');
+  // 失败：先释放预占；code=-1 不计失败，业务拒绝才 onBusinessFailure，队满（world_130516）也是自身瞬态不计
+  assert.match(
+    body,
+    /teamLedger\.releaseReservation\(capTicket\);\s*\/\/[^\n]*\n\s*var rejKey = rejectText\(ret\);/,
+  );
+  assert.match(body, /if \(ret\.code !== -1 && rejKey !== ERR_QUEUE_FULL\)/);
+  const guardAt = body.indexOf('if (ret.code !== -1 && rejKey !== ERR_QUEUE_FULL)');
   const bizAt = body.indexOf('breaker.onBusinessFailure(key)');
   const notSentAt = body.indexOf("'join not sent, breaker unchanged");
   assert.ok(guardAt > 0 && bizAt > guardAt && notSentAt > bizAt, '失败分类顺序错');
@@ -125,6 +129,16 @@ test('joinFlow 发送侧：预占→探测锁→发送，finally 释放探测锁
     1,
     'onBusinessFailure 只应在业务拒绝分支调用一次',
   );
+});
+
+test('joinFlow 拒绝分支：队满（world_130516）是我方瞬态，不计目标失败、不写行为失败', () => {
+  const body = slice('function joinFlow(', 'async function sendJoin(');
+  const qfAt = body.indexOf('if (rejKey === ERR_QUEUE_FULL) {');
+  assert.ok(qfAt > 0, '必须有队满分支');
+  const qfBranch = body.slice(qfAt, body.indexOf("'join rejected. target=", qfAt));
+  assert.ok(!/onBusinessFailure|behavior\.fail/.test(qfBranch), '队满不得算目标失败');
+  assert.match(qfBranch, /return;/, '队满直接返回，不落到行为失败');
+  assert.match(constants, /export const ERR_QUEUE_FULL = 'world_130516';/, 'key 原文来自实测载荷');
 });
 
 test('run：订阅 10019，仅上限 >0 时播种；march.list 全文件仅权威同步一处调用', () => {
