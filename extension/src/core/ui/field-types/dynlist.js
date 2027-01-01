@@ -134,8 +134,8 @@ function sortRowsHTML(fd, c, arr) {
 }
 
 /**
- * 弹层候选序列：fd.common 命中的池元素按 common 顺序在前，其余按池序在后；
- * 常用项被池外因素全部剔除（如补打候选互斥剔掉全部常用催化剂）时整体退化为全量直列，不给空弹层。
+ * 弹层候选序列：fd.common 命中的池元素按 common 顺序在前，其余按池序在后。
+ * 候选池由 fd.all 全量给，互斥类字段不再靠剔元素表达「已占用」——那是 fd.lockFrom 的活。
  * @param {object} fd 字段描述符
  * @param {object} c 该 feature 配置
  * @returns {{common:Array, rest:Array}}
@@ -154,7 +154,28 @@ function splitPool(fd, c) {
 }
 
 /**
- * 弹层主体 HTML：常用项（收起态）或全量（展开态）+「展开全部/收起」；已添加置灰带 ✓；达上限顶部提示。
+ * 弹层里应显示为「已添加」的 id 集合 = 本字段在列项 ∪ fd.lockFrom(c)（被兄弟清单占用的项）。
+ * 锁定项与已添加项同样置灰、带 ✓、点不动：既不重复添加，也不会从候选里消失（两张弹层长相一致）。
+ * @param {object} fd 字段描述符
+ * @param {object} c 该 feature 配置
+ * @param {Array<string|number>} arr 本字段在列 id 数组
+ * @returns {Set<string>}
+ */
+function lockedSet(fd, c, arr) {
+  const out = new Set(arr.map(String));
+  if (typeof fd.lockFrom !== 'function') return out;
+  let lock;
+  try {
+    lock = fd.lockFrom(c) || [];
+  } catch (e) {
+    lock = []; // 配置形状异常时退化为「无锁定」，绝不把整个弹层搞崩
+  }
+  for (const id of lock) out.add(String(id));
+  return out;
+}
+
+/**
+ * 弹层主体 HTML：常用项（收起态）或全量（展开态）+「展开全部/收起」；已添加/被占用置灰带 ✓；达上限顶部提示。
  * @param {object} fd 字段描述符
  * @param {object} c 该 feature 配置
  * @param {Array<string|number>} arr 已添加 id 数组
@@ -164,7 +185,7 @@ function splitPool(fd, c) {
 function bodyHTML(fd, c, arr, expanded) {
   const { common, rest } = splitPool(fd, c);
   const shown = expanded ? common.concat(rest) : common;
-  const addedSet = new Set(arr.map(String));
+  const addedSet = lockedSet(fd, c, arr);
   const max = Number(fd.max) > 0 ? Number(fd.max) : 0;
   const atMax = max > 0 && arr.length >= max;
   const cap = atMax ? `<div class="pc-dlist-empty">最多添加 ${max} 项，先移除再加</div>` : '';

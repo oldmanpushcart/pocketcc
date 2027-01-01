@@ -4058,3 +4058,59 @@ test('matrixselect click：全选/清空写全码并 refresh+commit，不触发 
   assert.equal(noneCtx.calls.commit, 1);
   assert.equal(hook, 0);
 });
+
+test('dynlist lockFrom：兄弟字段占用的项置灰带✓但仍在候选里（互斥清单必须同长相）', () => {
+  reactor.register({
+    id: 'ft-dllock',
+    label: '锁项',
+    storageKey: 'pocketcc.ft-dllock.config',
+    defaults: { order: [], makeup: [] },
+    toModuleCfg: (cfg) => cfg,
+    fields: [
+      {
+        key: 'makeup',
+        type: 'dynlist',
+        sortable: true,
+        addNoun: '物品',
+        label: '补打物品',
+        all: () => [1, 2, 3, 4],
+        common: [1, 2, 3],
+        lockFrom: (c) => (Array.isArray(c.order) ? c.order : []),
+        resolve: (id) => [{ id: Number(id), name: '物品' + id }],
+      },
+    ],
+  });
+  // 目标物品把三项常用全占了：旧口径（候选互斥剔除）会让补打弹层退化成全量直列、连「展开全部」都没有
+  configs['ft-dllock'] = { order: [1, 2, 3], makeup: [] };
+  const f = reactor.list().find((s) => s.id === 'ft-dllock');
+  const html = buildFieldsHTML('ft-dllock', f);
+  const bd = html.slice(html.indexOf('pc-dlist-bd'));
+  assert.match(bd, /展开全部 4 项/, '候选不因互斥缩水，展开/收起照旧');
+  assert.match(bd, /class="pc-dlist-item pc-dlist-on"[^>]*data-did="1"/, '被占用项置灰');
+  assert.match(bd, /class="pc-dlist-item pc-dlist-on"[^>]*data-did="3"/);
+  assert.match(bd, /已添加 ✓/, '占用态带「已添加」提示');
+  assert.match(bd, /data-did="2"/, '占用项照常出现在候选里');
+  assert.doesNotMatch(bd, /data-did="4"/, '收起态只列常用项（第 4 项在展开档）');
+
+  // 点占用项不得追加（pc-dlist-on 由 click 守卫拦下）
+  configs['ft-dllock'] = { order: [1], makeup: [] };
+  const box = {
+    dataset: { id: 'ft-dllock', fkey: 'makeup' },
+    innerHTML: '',
+    classList: { add() {}, remove() {}, toggle: () => false },
+    addEventListener() {},
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    closest: () => null,
+  };
+  let commits = 0;
+  dynlistType.sync(box, { commit: () => commits++ });
+  box.__pcDlistOps({
+    closest: (sel) =>
+      sel === '.pc-dlist-item'
+        ? { dataset: { did: '1' }, classList: { contains: () => true } }
+        : null,
+  });
+  assert.deepEqual(configs['ft-dllock'].makeup, [], '被占用的项点不动');
+  assert.equal(commits, 0);
+});

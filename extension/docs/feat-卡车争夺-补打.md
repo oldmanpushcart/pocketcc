@@ -2,13 +2,16 @@
 
 > 实现：`src/feats/player/truck-intercept/index.js`（feat 主体内的补打清单增量，非独立 feat）。
 > 交互预览：[prototypes/truck-intercept-makeup/index.html](../../../prototypes/truck-intercept-makeup/index.html)。
-> 状态：**已落地（2026-12-31 改版）**——原「白天只记不打入池 + 窗口内直发」机制已实证失效并删除（见 §2、§6）。
+> 状态：**已落地（2027-01-02 v8 改版）**——「攒车入池 + 窗口内直发」机制仍保持删除（见 §2、§3）；v7 把
+> **补打时刻**加回面板（窗口外补打不参与，配额留给目标物品），并把两份清单的候选池收敛成**同源同序**（见 §3、§6）；
+> v8 让补打有**自己的品级**（`makeupGrades`，独立于目标品级）。
 
 ## 1. 背景与诉求
 
 主拦截清单（`TRUCK_ITEM_POOL`：高级催化剂 820016 / 69359 / 1600029 / 2300003）全天生效，但玩家的次优目标（紫色万能碎片、芯片宝箱等）不值得全天拦截。玩家诉求：一份**补打物品清单**，与主清单**互斥**，作为补充：
 
 - 列表里出现命中补打清单、且不命中主清单的卡车 → **就地攻打**；
+- 只在配置的**补打时段**（默认 22:00–24:00）内打——时段外配额全部留给目标物品；
 - 优先级排全部主清单之后（吃剩余配额），不抢占主清单的名额；
 - 与主拦截**共用**当日 `loot_num_max_daily` 配额。
 
@@ -25,31 +28,69 @@
 
 ## 3. 关键决策
 
-- **删掉补打池与补打开始时间**：服务端只认当前列表，入池攒车的价值为零，反而制造「窗口到点 7 连拒」这类假死弹窗。`version` 5 → 6，`migrate` 直接 `delete c.makeupStart`。
-- **补打降级为「次优先级清单」**：候选来源、匹配、互斥逻辑全部保留，只是**命中即打**（`buildCandidates` 里 `rank = order.length + 1`），不再有窗口/入池/唤醒钳制/池消费。
-- **零发包预判**（沿用）：存货与可打次数不预判，由 6476 应答 `lootTruckView` 裁决；被拒计入列表路径统一的 `rejectStreak`（两连拒停手），不再需要「池拒不连坐」的特例。
-- **互斥纪律（双向）**：两份清单共用同一表推导货物池（`truckItemPool`），候选侧互相剔除——`makeupCandidates` = 货物池 − 主清单在列项、`mainCandidates` = 货物池 − 补打在列项；`configure` 侧再以当前 `order` 收敛补打集兜底。同一物品不允许同时挂两份清单。互斥按「当前在列项」动态判（主清单是玩家自组 dynlist 组合档）。
+- **删掉补打池（v6 起，永不复用）**：服务端只认当前列表，入池攒车的价值为零，反而制造「窗口到点 7 连拒」这类假死弹窗。
+- **补打降级为「次优先级清单」**：候选来源、匹配、互斥逻辑全部保留，只是**命中即打**（`buildCandidates` 里 `rank = order.length + 1`），无入池/唤醒钳制/池消费。
+- **补打时刻回归（v7）**：`makeupStart`（HH:MM，默认 `22:00`，窗口到当日 24:00 由日界天然收口）只作**窗口闸**——
+  窗口外补打候选一律不进队列。理由：当日 `loot_num_max_daily` 是主清单与补打共用的有限资源，补打若全天放开，
+  凌晨几轮就会把它吃光，目标物品当天即使刷出能打的车也没配额（dashcam 实证 01-02：00:11–00:34 四次全给补打物品，
+  当天仅有的两辆目标物品车还在战力粗筛里没进候选）。判定是纯本地函数 `makeupOpenAt(nowMs, dayStart, startSec)`，
+  时钟不可用/起点非法一律「关窗」。攒车直发仍然不做。
+- **补打品级独立（v8）**：`makeupGrades`（多选，与「目标品级」同款胶囊档）只管补打候选——同样的传奇车，
+  目标品级不勾就不当目标打，但补打品级勾了照样在窗口内补打，反之亦然。判定在 `buildCandidates` 里按候选分流：
+  `gradeHit(makeupId ? makeupGradeSet : gradeSet, spec.grade)`。窗口外的补打候选根本不存在，故这层只影响窗口内。
+  存量升级以**当时的目标品级**为起点（见 §7），升级前后行为逐字一致。
+- **零发包预判**（沿用）：存货与可打次数不预判，由 6476 应答 `lootTruckView` 裁决；被拒计入列表路径统一的 `rejectStreak`（两连拒停手）。
+- **互斥纪律（双向）**：两份清单共用同一表推导货物池（`truckItemPool`）。**候选侧不再互相剔除**——剔除会让两个弹层
+  长相不同（常用项被剔光时 dynlist 退化成全量直列，连「展开全部」都没有），已挂在对方清单里的项改由 dynlist 的
+  `fd.lockFrom(c)` 置灰标「已添加」、点不动。真正的约束仍在运行时：`configure` 里补打集剔除当前 `order` 在列项（主清单优先）。
+- **两份清单同池同序（v7）**：两份候选都是 `truckCandidates()` = `truckPoolOrdered()`——常用货物（`TRUCK_ITEM_POOL`）
+  按清单序在前，其余按表推导序在后，两边完全一致（2027-01-02 用户实证：剔光常用项的补打弹层「一屏钻石/经验书/招募券」
+  且没有收起/展开，被读成「两个 select 候选不一样」）。
 
 ## 4. 数据模型
 
-配置：`makeupItems: []`（id 数组）；`version` 5 → 6，`migrate` 删除 `makeupStart`；`toModuleCfg` 归一为运行时 `makeup.{items}`。无持久化池、无新建存储键（旧键 `truckIntercept.pool` 随机制删除，遗留数据不再读取）。
+配置：`order: []`（目标物品**默认空清单**，不勾不拦）+ `grades`（目标品级）+ `makeupItems: []`（id 数组）+
+`makeupStart: '22:00'`（HH:MM 字符串）+ `makeupGrades: [1..5]`（补打品级，独立成套，全勾/空=不限制）；
+`version` 7 → 8，`migrate` 对
+`makeupStart` 做「合法 HH:MM 保留、否则回填 22:00」（v6 存档该键已被删过，故按值判定而非按来源版本），
+并对 v8 之前的存量把 `makeupGrades` 起手抄成当时的目标品级；
+`toModuleCfg` 归一为运行时 `makeup.{items,start,grades}`。无持久化池、无新建存储键（旧键 `truckIntercept.pool` 随机制删除，遗留数据不再读取）。
 
 ## 5. 一日节奏
 
-无节奏，全天一致：每轮 `buildCandidates` 扫描列表 → 主清单命中按 rank 排序 → 补打命中（且不命中主清单）的卡车追加为 `rank = order.length + 1` 的候选 → `consume` 按 rank 升序打，配额用尽即停。
+- 全天：每轮 `buildCandidates` 扫描列表 → 主清单命中按 rank 排序 → `consume` 按 rank 升序打，配额用尽即停。
+- 补打窗口内（默认 22:00–24:00）：补打命中（且不命中主清单）的卡车追加为 `rank = order.length + 1` 的候选，吃剩余配额。
+- 补打窗口外：补打车不进候选，配额全部留给目标物品。
 
 ## 6. 面板（见预览）
 
-- 状态区三行：`今日拦截` / `今日刷新列表` / `当前刷新频率`（原 `补打池` 行与「补打开始」字段已删除）。
+- 状态区三行：`今日拦截` / `今日刷新列表` / `当前刷新频率`。
 - 设置区四组折叠（默认收起、折叠头带摘要）：`拦截设定`（品级/目标物品/战斗预设）、`补打设定`、`扫描节奏`、`拦截判定`。
-- `补打设定` 仅剩一个字段：`补打物品`（dynlist 组合档，候选 = 货物池 − 主清单在列项，与 `目标物品` 同池双向互斥；弹层同款「常用在前 + 展开全部」，常用四项全在主清单时整体退化为全量直列，见 dynlist `splitPool`）。摘要为 `物品 n · 次优先级` / `未配置`。
+- `补打设定` 三个字段：`补打开始`（`string`，占位 `22:00`）+ `补打品级`（multiopts，独立于目标品级）+
+  `补打物品`（dynlist 组合档，候选 = `truckCandidates()` = 与 `目标物品` **同一份池、同一顺序**）。
+  摘要为 `品级 n · 物品 n · HH:MM 起` / `未配置`。
+- 两个弹层长相完全一致：常用货物在前 + 「展开全部 N 项」；差异只有「已添加 ✓」的落点——
+  本字段在列项 + `fd.lockFrom(c)` 交出的兄弟字段在列项，都置灰点不动（看得见、不重复添加）。
 
 ## 7. 遗留与回退
 
-- 旧存档/旧面板的 `makeupStart` 由 `migrate` 丢弃，无需用户操作。
+- v6 存档里 `makeupStart` 已被删过，v7 的 `migrate` 会按默认 `22:00` 回填，无需用户操作。
+- **补打品级起手口径（v8）**：`registry` 读盘时先把 `defaults` 并进 `c` 再调 `migrate`，所以「`c.makeupGrades`
+  是不是数组」永远为真（默认全勾）——若按键存在性判定，老档的品级约束会被静默放开成「不限」。故 `migrate`
+  按**来源版本**（`from < 8`）判定，把当时的 `grades` 抄成 `makeupGrades`：升级前后行为逐字一致，之后两份各自独立。
+- **v6→v7 升级抹档事故（2027-01-02）**：`registry.loadAllConfigs` 迁移后处理是「先清空 c 再 `Object.assign(c, next)`」，
+  而本 feat 的 `migrate` 就地改并返回**同一对象**（`return c`，仓内多数 feat 同款）⇒ `next` 就是 c 本身，清空后
+  再拷一份空对象，整份配置（含 `enabled`）被抹平，只剩读盘末尾的数字回填与 `intentEnabled`——表现即「功能被关掉、
+  设置全丢、目标物品只剩 4 个默认值」。已修：同引用返回不再清空，并在读盘末尾按 defaults 补齐缺失声明键（warn 点名）。
+  已被抹掉的档无法从盘上恢复，重配一次即可。
 - 若日后想在补打上提高命中率，方向是**加密列表刷新**（6474 重随机直到出现目标物品，命中即打）而不是攒车直发——后者已被服务端明确拒绝。
 
 ## 8. 测试与验收
 
-- `tests/feats/truck-intercept-makeup.test.js`（3 例）：补打命中匹配（空槽不算命中）/ 注册契约（v6 defaults、`makeupStart` 删除、`migrate` 丢弃该键、`toModuleCfg` 只归一 `makeup.items`）/ 面板候选输入形状。
-- 全量回归：`node --test`、`npm run build`、`npm run lint`（0 error）、`npm run arch`、`npm run ui-audit -- --check`（320/360 两档 0 FAIL）。
+- `tests/feats/truck-intercept-makeup.test.js`（7 例）：补打命中匹配（空槽不算命中）/ 补打窗口 `makeupOpenAt`
+  （起点前/准点/窗口末/跨日界/时钟不可用/起点非法）/ `gradeHit` 品级判定（空集不限、grade=0 fail-open、两套品级互不影响）/
+  注册契约（v8 defaults 含空 `order` 与全勾 `makeupGrades`、`migrate` 回填起点、`toModuleCfg` 归一 `items+start+grades`）/
+  `makeupGrades` 迁移起手口径 + 字段落位（紧跟补打开始）/ 两份清单候选完全同源 + `lockFrom` 交出对方在列项 / 面板候选输入形状。
+- `tests/core/registry.test.js`：`migrate` 同引用返回不得抹档、缺失声明键按 defaults 补回（见 §7）。
+- `tests/feats/truck-intercept-schedule.test.js` 的 version 断言同步到 7。
+- 全量回归：`node --test`（2924 通过）、`npm run build`、`npm run lint`（0 error）、`npm run arch`、`npm run ui-audit -- --check`（320/360 两档 0 FAIL）。
