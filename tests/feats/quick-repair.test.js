@@ -63,6 +63,7 @@ const {
   KIND,
   quickFields,
   isParamErrorRet,
+  isDeadOrderRet,
   isHealBatchCmd,
   LOCAL_SYNC_KINDS,
   FP_FAMILY,
@@ -590,6 +591,31 @@ test('道具线逐队列令牌同享读序放行：截断的单队列下拍可�
   assert.equal(isPending(KIND.SPEED_ITEM_BASE + '|huge'), true);
   prunePendingConfirmed('lr', 2500);
   assert.equal(isPending(KIND.SPEED_ITEM_BASE + '|huge'), false);
+});
+
+test('isDeadOrderRet：code=3 + order_ 系文案才算队列已失效；其它拒绝/成功/未发出均不算', () => {
+  // 实录形态：815 单条点名已被服务器判失效 → code=3;data=order_124502（译 orderId … invalid）
+  assert.equal(isDeadOrderRet({ ok: false, code: 3, reason: 'order_124502' }), true);
+  assert.equal(isDeadOrderRet({ ok: false, code: '3', reason: 'order_124502' }), true);
+  // code=3 但不是 order_ 族（如 item_124017 的道具参数错）→ 不按死队列抑制
+  assert.equal(isDeadOrderRet({ ok: false, code: 3, reason: 'item_124017' }), false);
+  // 同一文案码但 op code 不同 → 不是「队列不存在」
+  assert.equal(isDeadOrderRet({ ok: false, code: 2, reason: 'order_124502' }), false);
+  // 资源不足等可重试拒绝不算
+  assert.equal(isDeadOrderRet({ ok: false, code: 3, reason: 'resource_123001,1,2' }), false);
+  assert.equal(isDeadOrderRet({ ok: true, code: 0 }), false);
+  assert.equal(isDeadOrderRet(null), false);
+});
+
+test('死队列抑制窗：登记后恒在途（不被读序放行），待其退出在修列表才遗忘', () => {
+  const fp = KIND.SPEED_ITEM_BASE;
+  markPending(fp, ['dead-q']); // 值 Infinity：与成功登记不同，不带确认时刻
+  prunePendingConfirmed('lr', Date.now()); // 读序放行只清有限值 → 抑制不被误放
+  assert.equal(isPending(fp + '|dead-q'), true);
+  prunePendingByExit('lr', new Set(['dead-q', 'alive-q'])); // 客户端还在修列表里挂着
+  assert.equal(isPending(fp + '|dead-q'), true);
+  prunePendingByExit('lr', new Set(['alive-q'])); // 权威读确认已摘除 → 遗忘
+  assert.equal(isPending(fp + '|dead-q'), false);
 });
 
 // ─────────────────────────── 成本/道具纯函数 ───────────────────────────

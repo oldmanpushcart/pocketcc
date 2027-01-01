@@ -186,6 +186,9 @@ const log = createLog('QUICK-REPAIR');
 /** 发包异常日志模板（多处以 act.cmd 复用的同一条） */
 const SEND_THREW = 'cmd %d send threw: %s';
 
+/** @type {number} 「本拍不动作」原因留痕窗口（毫秒）：同一原因文案在此窗口内只打一条 */
+const REASON_LOG_MS = 1000 * 60 * 10;
+
 /**
  * 无双模式 → {ask,cure,speed} 命令三件套（顺序映射表，判定在 avaModeNow）。
  * @type {Object<string, {ask:number, cure:number, speed:number}>}
@@ -247,6 +250,14 @@ const IDLE_TICK_MS = 1000 * 60;
  * 连累同批本可修的伤兵（偶发漏修）。据此码触发「逐 id 单发隔离」与确认幻影的延长抑制。
  */
 const ERR_PARAM_HEAL = 'common_159995';
+
+/**
+ * 单条加速（815/6312）点名队列已被服务器判失效时的拒绝态：`code=3` + l10n 键 `order_124502`
+ * （译「orderId or itemId of order queue is invalid」）。队列已死但客户端在修列表要等 push 才刷新，
+ * 推送驱动的 kick 会把同一 id 重新排进计划（实录 1 条/秒、streak 一路涨到 15）。
+ */
+const ERR_CODE_INVALID = 3;
+const ERR_ORDER_INVALID = 'order_';
 
 /** @type {number} 一轮内连发多包时的间隔（毫秒），避免同一宏任务撞车 */
 const INTER_SEND_MS = 1000;
@@ -1077,6 +1088,17 @@ function isParamErrorRet(ret) {
 }
 
 /**
+ * 判定一次失败应答是否为「点名队列不存在/已失效」：服务器已判该队列 id 无效（op code 3 + order_ 系文案）。
+ * 队列已死，但客户端在修列表（state1）要等 push 才摘除，期间每次 kick 都会把它重新排进计划。
+ * @param {object|null} ret net.sendGuarded 结果（失败态）
+ * @returns {boolean}
+ */
+function isDeadOrderRet(ret) {
+  if (Number(ret && ret.code) !== ERR_CODE_INVALID) return false;
+  return (rejectText(ret) || '').indexOf(ERR_ORDER_INVALID) === 0;
+}
+
+/**
  * 是否为批量治疗写命令（220 ARMY_HEAL_LIST / 1427 ARMY_CROSS_HEAL）——两者都以 ids 数组批量、且原子。
  * @param {number} cmd 命令号
  * @returns {boolean}
@@ -1497,6 +1519,21 @@ async function execAction(act) {
         if (trimmed === 'sent') await settleMaterialProbe(matProbe);
         return trimmed;
       }
+    }
+    // 点名队列道具加速被「队列 id 无效」拒：该队列已死，但客户端在修列表还没摘它，下一拍的 kick
+    // （联盟帮助推送 ≈1 条/秒驱动）会重新排到同一 id 再发一次，且 code=3 不进「全废时钟」抑制。
+    // 就地按在途令牌登记（值 Infinity）：本族 prunePendingByExit 在它退出权威在修列表时遗忘，
+    // 不被 prunePendingConfirmed 的读序放行删除——抑制窗与幻影实际存活期一致，不误伤新队列。
+    if (ITEM_SPEED_KINDS.has(act.kind) && !act.all && isDeadOrderRet(ret)) {
+      var dead = tokens && tokens.length ? tokens : sentIds || [];
+      markPending(act.fp, dead);
+      log.info(
+        'cmd %d dead order (%s): suppress %d queue(s) until they leave the repair list.',
+        act.cmd,
+        act.kind,
+        dead.length,
+      );
+      return 'rejected';
     }
     rejectStreak++;
     var why = rejectTranslation(ret);
@@ -2009,7 +2046,16 @@ async function planOnce(intent, autoHeal) {
     return autoWrote;
   }
   var plan = planActions(snap, intent);
-  for (var i = 0; i < plan.reasons.length; i++) log.debug('silent: %s', plan.reasons[i]);
+  // 每个 plan 不动作的原因是一段稳定文案（同一判据反复命中），逐拍全量打就是同一件事的回声
+  for (var i = 0; i < plan.reasons.length; i++) {
+    log.throttled(
+      'silent:' + plan.reasons[i],
+      REASON_LOG_MS,
+      'debug',
+      'silent: %s',
+      plan.reasons[i],
+    );
+  }
   var first = await execActions(plan.actions);
   // 同拍串联修理→加速：加速层原本只能看「heal 之前」的在修态（实测因此白等 5.1s）
   if (!first.healLanded || first.aborted) return autoWrote || first.sent;
@@ -2049,6 +2095,7 @@ export {
   goldPlannedFor,
   quickFields,
   isParamErrorRet,
+  isDeadOrderRet,
   isHealBatchCmd,
   isPending,
   markPending,
