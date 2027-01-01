@@ -438,7 +438,7 @@ function assignUniquePresets(rows) {
  * 遗迹只在「本行勾选的家族全都开不出 6 级田」（只剩雷神）时剔除；预设全局唯一。
  * 旧档的单值 family 经注册表 migrate 升成 families，此处不再做形兼容（遇到就当空处理）。
  * @param {Array<object>} raw 面板原始行
- * @returns {Array<{preset:number, families:number[], kinds:string[], skill:boolean, fillLower:boolean}>}
+ * @returns {Array<{preset:number, families:number[], kinds:string[], skill:boolean}>}
  */
 function normalizeRules(raw) {
   var list = Array.isArray(raw) ? raw : [];
@@ -467,8 +467,6 @@ function normalizeRules(raw) {
       families: fams,
       kinds: picked,
       skill: !!(r.skill | 0), // v3：采集技能装载位（缺省关，旧行为不变）
-      // v4：缺格补员位（缺省关）。勾了才在派兵前用同军种低级兵补空缺格，见 dispatchRows 的 sendPlan
-      fillLower: !!(r.fillLower | 0),
     });
   }
   assignUniquePresets(out);
@@ -1230,19 +1228,39 @@ async function dispatchRows(rows, allow, taken) {
     var kinds = allowedKinds(row, allow);
     if (!kinds.length) continue;
 
-    // 预设可用性（纯本地读，零发包）：armyListNew 为空多半意味这支部队已在外（正在下田/采集）→ 本行其实已被占用，静默跳过
-    // 显式 autoFill:false：采集预设靠「整队在外→空」判占用，补位会破坏该判据并在外再派
+    // 预设可用性（纯本地读，零发包）：armyListNew 为空。
+    // 本函数只处理上游 `missing` 缺位行（已在 index.js「if (ledger[i] && ledger[i].length) continue;」排除所有账本在途行），
+    // 故这里不可能「本行已在外」——空投影只能是被占/不足（如多行共用同一兵种、预配备兵不够）：先按同军种补位兜底，
+    // 补到照派，补不到才跳过。采集预设靠「整队在外→空」判占用的原判据已由上游账本钉位（recalledAt/ledger）承担。
     var pa = presetArgs(row.preset);
     var plan = new Battle().plan().preset(pa.index, pa.type).adjust({ autoFill: false }).build();
     if (!plan.armyListNew.length) {
-      log.debug(
-        'row %d preset #%d(%s#%d) army already out, skip.',
-        idx,
-        row.preset,
-        pa.type ? 'gather' : 'battle',
-        pa.index,
-      );
-      continue;
+      var filledOnEmpty = null; // 同军种补位投影（adjust 默认 strictBranch=true，只补本队军种不跨军种）
+      try {
+        filledOnEmpty = new Battle().plan().preset(pa.index, pa.type).adjust().build();
+      } catch (err) {
+        // 补位投影失败按“无兵可派”处理（宁可不派也不超发）
+      }
+      if (filledOnEmpty && filledOnEmpty.armyListNew.length) {
+        log.warn(
+          'row %d preset #%d(%s#%d) 预设兵不足/被占，同军种补位 %d 格后派。',
+          idx,
+          row.preset,
+          pa.type ? 'gather' : 'battle',
+          pa.index,
+          filledOnEmpty.armyListNew.length,
+        );
+        plan = filledOnEmpty;
+      } else {
+        log.warn(
+          'row %d preset #%d(%s#%d) 本军种无兵可派（预设兵全在外/伤/产且无同军种可补），skip。',
+          idx,
+          row.preset,
+          pa.type ? 'gather' : 'battle',
+          pa.index,
+        );
+        continue;
+      }
     }
     // 英雄就绪守卫：10019 回城后兵池已刷新、英雄释放推送（HeroController）尚未到达的竞争窗口，此时 902 会带空英雄。
     // ⚠️ 两道本地 plan 守卫只反映「预设/兵池数据读得到读不到」，**不反映服务端的英雄占用**：
@@ -1257,29 +1275,18 @@ async function dispatchRows(rows, allow, taken) {
       backlogActive = true;
       break;
     }
-    // 缺格补员（fillLower）：上面两道闸（占用/英雄）都只看原样投影——补位后的 armyListNew 永远非空，
+    // 缺格补员：上面两道闸（占用/英雄）都只看原样投影——补位后的 armyListNew 永远非空，
     // 拿它判「整队在外」会把在外的队再派一次。故补位只换派兵载荷：闸用 plan，发用 sendPlan。
-    // 候选严格限定同军种、封顶预设等级（autoFill({strictBranch:true})，见 core/battle.js），补不到就原样派；
+    // 口径由 core/battle.js 统一给（缺省只补本队军种、封顶预设等级），补不到就原样派；
     // 补进来的兵跟这支采集中队一起在外、回来即还，没有归还快照（区别于技能装载的借还）。
     var sendPlan = plan;
-    if (row.fillLower) {
-      try {
-        var filled = new Battle()
-          .plan()
-          .preset(pa.index, pa.type)
-          .adjust({ autoFill: false })
-          .autoFill({ strictBranch: true })
-          .build();
-        // 只认校准成功的那份投影：重算器不可用时 build() 会降级成手写过滤（不挂 autoFillInfo），
-        // 换过去等于丢掉容量校准，宁可原样派
-        if (filled && filled.autoFillInfo && filled.armyListNew.length) sendPlan = filled;
-      } catch (err) {
-        log.warn(
-          'fillLower projection failed, march preset as-is. row=%d: %s',
-          idx,
-          err && err.message,
-        );
-      }
+    try {
+      var filled = new Battle().plan().preset(pa.index, pa.type).adjust().build();
+      // 只认校准成功的那份投影：重算器不可用时 build() 会降级成手写过滤（不挂 autoFillInfo），
+      // 换过去等于丢掉容量校准，宁可原样派
+      if (filled && filled.autoFillInfo && filled.armyListNew.length) sendPlan = filled;
+    } catch (err) {
+      log.warn('fill projection failed, march preset as-is. row=%d: %s', idx, err && err.message);
     }
     var needTroops = marchTroops(sendPlan); // 本次实发兵数：机械田剩余容量闸（余量不足的塔不发 902）
 
@@ -2255,14 +2262,13 @@ function kindFormOptions(_c, q) {
 }
 
 /**
- * 摘要（单行档，§2.1 第二档）：预设名 + 徽标串（技=技能装载 / 补=缺格补员，各自独立药丸）
+ * 摘要（单行档，§2.1 第二档）：预设名 + 徽标串（技=技能装载；缺格补位已是默认口径，不再占徽标）
  * + 值位「家族串·种类串」（2026-12-30 用户定稿压单行）
  */
 function farmRuleSummary(r) {
   var row = r || {};
   var badges = [];
   if (row.skill) badges.push('技');
-  if (row.fillLower) badges.push('补');
   return {
     name: presetLabel(Number(row.preset) || 1),
     badge: badges,
@@ -2270,7 +2276,7 @@ function farmRuleSummary(r) {
   };
 }
 
-/** 新行默认：第一支空闲预设 + 金矿 + 机械/普通田（技能/补员默认关，配好后手动开） */
+/** 新行默认：第一支空闲预设 + 金矿 + 机械/普通田（技能默认关，配好后手动开） */
 function farmNewRule(c) {
   var used = {};
   (Array.isArray(c.rules) ? c.rules : []).forEach(function (r) {
@@ -2283,7 +2289,6 @@ function farmNewRule(c) {
     families: [7],
     kinds: ['tower', 'normal'],
     skill: false,
-    fillLower: false,
   };
 }
 
@@ -2327,12 +2332,13 @@ reactor.register({
   /**
    * @type {number} 配置版本：v2 起规则行由「资源匹配队伍」改为「队伍匹配资源」
    *（preset 单选 + families 多选 + kinds 多选）；v3 起规则行增加 skill 布尔位（采集技能装载）；
-   * v4 起规则行增加 fillLower 布尔位（缺格补同军种低级兵）。无 _v 的更旧数据计 0。
+   * v4 起规则行增加 fillLower 布尔位；v5 起取消该位（缺格补同军种低级兵下沉为全场景默认口径，
+   * core/battle.js 缺省开启，不再按行开关）。无 _v 的更旧数据计 0。
    */
-  version: 4,
+  version: 5,
   /**
    * 旧档迁移：v0/v1 每行的单值 family → v2 的 families 数组；v2 及以下行补 skill:false；
-   * v3 及以下行补 fillLower:false（两者缺省关 = 旧行为不变）。
+   * v4 及以下行删掉 fillLower 位（补员已成默认口径，行级开关作废）。
    * 只做形状换算、行序与 preset 不动（账本 rowIdx 仍对齐，不会把别人的田钉到本行），
    * 也不替用户猜新意愿：原来几个族、勾了哪些种类，迁移后照旧。
    * @param {object} c 存量配置（已与 defaults 合并）
@@ -2349,10 +2355,10 @@ reactor.register({
         row = { preset: row.preset | 0 || 1, families: fam ? [fam] : [], kinds: row.kinds || [] };
       }
       if (row.skill == null) row.skill = false; // v3：技能装载位缺省关（旧行为不变）
-      if (row.fillLower == null) row.fillLower = false; // v4：缺格补员位缺省关（旧行为不变）
+      delete row.fillLower; // v5：补员下沉为默认口径，行级开关作废
       return row;
     });
-    log.info('rules migrated to v4 (from v%d): %d row(s).', from | 0, out.length);
+    log.info('rules migrated to v5 (from v%d): %d row(s).', from | 0, out.length);
     return Object.assign({}, c, { rules: out });
   },
   defaults: {
@@ -2370,8 +2376,8 @@ reactor.register({
       label: '下田规则',
       type: 'dynlist',
       addNoun: '队伍',
-      // 复杂档两行式（规范 §2.1/§2.2，继任 farmrules，2026-12-30 批次4）：行=「预设名 [技][补] › × / 家族串 · 种类串」，
-      // 弹层表单（预设互斥置灰 / 类型种类多选 chips / 技能勾选 / 补员勾选）；存储形状与 farmrules 完全同形，旧档零迁移（§2.5）。
+      // 复杂档两行式（规范 §2.1/§2.2，继任 farmrules，2026-12-30 批次4）：行=「预设名 [技] › × / 家族串 · 种类串」，
+      // 弹层表单（预设互斥置灰 / 类型种类多选 chips / 技能勾选）；缺格补同军种低级兵已成默认口径，不再占行级开关。
       form: [
         { key: 'preset', label: '预设', kind: 'select', options: presetFormOptions },
         { key: 'families', label: '资源类型', kind: 'multichips', options: FAMILY_CHIPS },
@@ -2383,14 +2389,6 @@ reactor.register({
           text: '派兵前自动装配采集技能（派完即卸归还）',
           title:
             '派兵前自动装配采集技能：组2 空槽按资源族优先级补采集书（泰温/甘索专属 ≥Lv3 先占第一个可装配槽），找田与装配并行，派完即卸归还（书在预设间轮转）',
-        },
-        {
-          key: 'fillLower',
-          label: '补员',
-          kind: 'check',
-          text: '缺格补同军种低级兵（不高于预设等级）',
-          title:
-            '缺格补同军种低级兵：预设某一格因该级兵不足被剔空时，用同军种、不高于预设等级的兵从高到低补齐，填满为止；同军种没有兵就留空照常派。只改本次派兵载荷，不回写预设。',
         },
       ],
       summary: farmRuleSummary,
