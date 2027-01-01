@@ -106,8 +106,15 @@ const TW = { NONE: 0, NOT_OPEN: 1, OPENING: 2, COMPLETED: 3, FAILED: 4 };
 
 /** @type {number} 同一 turn 内最多派几次（部队被波次打光后补派用；封顶防逐拍撞队列） */
 const MAX_DISPATCH_PER_TURN = 3;
-/** @type {number} 单次派兵被拒后的冷却毫秒 */
+/** @type {number} 单次派兵被服务器拒绝后的冷却毫秒 */
 const REJECT_COOL_MS = 60 * 1000;
+/**
+ * @type {number} 派兵「没出网」（902 MARCH_WORLD_POINT 在途闸命中 / 发送异常）后的重试间隔毫秒。
+ *   用户口径：902 是时效性极高的写动作，只能缩短重试间隔、绝不能排队或延迟发送；闸门命中时是本地判定、
+ *   零发包，故 15s 一档足够。实证 2027-01-01 19:55 联盟BOSS 同拍占走 902 在途闸：默认 leadMin=2 的
+ *   120s 窗口里 60s 冷却只剩一次补派机会，压到 15s 后有 6~7 次。重复派兵由「已有 308 在场即收手」兜住。
+ */
+const NOT_SENT_COOL_MS = 15 * 1000;
 /**
  * @type {number} 两次 2171 读的最小间隔毫秒。主触发是 22031 push 与 308 行军边沿，
  *   而突袭期每波一条 push（录制实证 117 条）会逐条 kick —— 不加这层闸就等于「每波白读一次权威」，
@@ -553,9 +560,15 @@ async function dispatchLeg(nowSec) {
   if (!aliveFn()) return;
   pendingDispatch = false;
   if (ret && ret.code === CODE_NOT_SENT) {
-    coolUntilMs = Date.now() + REJECT_COOL_MS;
+    coolUntilMs = Date.now() + NOT_SENT_COOL_MS;
+    // 没出网不算一次机会：在途闸/发送异常时服务器根本没收到，白占 MAX_DISPATCH_PER_TURN 只会自断后路
+    //   （实证 2027-01-01 19:55 联盟BOSS 同拍占走 902 MARCH_WORLD_POINT 在途闸，本腿三次机会的第一次就此蒸发）
+    dispatchTries[key] = Math.max(0, (dispatchTries[key] || 0) - 1);
+    // 「待办」必须保持置位：择时靠它切 activeMs 短巡，等 NOT_SENT_COOL_MS 后补派。清掉就会落到 idleMs 5min 长睡
+    //   （同一实证：19:55:23 失败后直接睡到 20:00:23，整段派兵窗口一次都没重试，用户被迫手动布防）
+    pendingDispatch = true;
     log.warn(
-      '902(308) not sent (in-flight gate or send error). key=%s try=%d',
+      '902 MARCH_WORLD_POINT(308) not sent (in-flight gate or send error). key=%s try=%d',
       key,
       dispatchTries[key],
     );
@@ -564,7 +577,7 @@ async function dispatchLeg(nowSec) {
   if (!ret || !ret.ok) {
     coolUntilMs = Date.now() + REJECT_COOL_MS;
     log.info(
-      '902(308) rejected. code=%s reason=%s key=%s try=%d',
+      '902 MARCH_WORLD_POINT(308) rejected. code=%s reason=%s key=%s try=%d',
       ret ? ret.code : 'unknown',
       rejectText(ret),
       key,

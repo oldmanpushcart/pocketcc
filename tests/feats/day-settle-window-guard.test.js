@@ -36,6 +36,7 @@ const SETTLE_GATED = [
   'player/vip-daily-gift/index.js',
   'player/daily-deal/index.js',
   'player/sandbox-drill/index.js',
+  'cq26/train/index.js',
 ];
 
 /** 睡到日界的缓冲常量：必须由 DAY_SETTLE_SEC 推导 */

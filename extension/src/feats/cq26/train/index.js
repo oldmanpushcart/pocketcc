@@ -113,6 +113,11 @@ import { bits, gameData, gameConf, l10n } from '../../../core/game-api.js';
 import { item } from '../../../core/item.js';
 import { createCycle } from '../../../core/cycle.js';
 import { battlePresetOptions } from '../../../core/preset-label.js';
+import {
+  dayStartOf as dayStartOfReset,
+  msUntilSettled,
+  DAY_SETTLE_SEC,
+} from '../../../core/day-window.js';
 
 import {
   CMD_OPEN,
@@ -279,6 +284,14 @@ var samples = { day: '', list: [] };
 var uncreditedHits = 0;
 /** @type {string} uncreditedHits 所属日子（与 ensureDay 同口径重置）*/
 var uncreditedDay = '';
+/**
+ * 当日「配额已耗尽」latch（按游戏日失效，与 sleepToDailyReset 的「配额跨日刷新」实证同源）。
+ * 拦截 lane 每拍第一件事就是 2365/2369，而 22010 红点推送每变一次就 kick 一次；配额耗尽后这一拍
+ *   必然又得到「耗尽」结论，于是每来一个推送就白打一次 2365+2369（实证 20261231：单账号 458 发 2369
+ *   + 203 发 2365，只换来 2 次 2370，当天 22010 推送 713 条）。latch 让「已判耗尽」的当日不再出网。
+ * @type {{day:string, exhausted:boolean}}
+ */
+var lootGate = { day: '', exhausted: false };
 /** @type {number} 2373 连续被拒次数（成功归零；按列车 uuid 重置，防上一车的失败记账抵住下一车） */
 var rewardFails = 0;
 /** @type {string} rewardFails 所属列车（bits.int64Key） */
@@ -718,11 +731,12 @@ function sleepToWindowEnd(s, fallbackMs) {
 
 /**
  * 睡到「下一个游戏日 0 点」（配额耗尽后的休眠，实证配额跨日刷新）。
+ * 缓冲取 DAY_SETTLE_SEC 而不是固定 60s：醒来那一刻的 2369 应答必须已经是新日权威。
  * @returns {number}
  */
 function sleepToDailyReset() {
   var ts = gameData.nextDailyResetTs();
-  var d = ts ? msUntilSec(ts + 60) : 0;
+  var d = ts ? msUntilSec(ts + DAY_SETTLE_SEC) : 0;
   return d > 0 ? Math.min(d, MAX_SLEEP_MS) : cfg.idleMs;
 }
 
@@ -1243,6 +1257,12 @@ async function lootPass() {
     log.debug('cq26 activity not open, loot lane idle.');
     return cfg.idleMs;
   }
+  // 日界对齐放在最前：latch 判据按游戏日，且下面的「今日」口径都要先与服务器对齐
+  ensureDay();
+  if (lootGate.exhausted) {
+    log.debug('loot quota already exhausted today, skip 2365/2369 and sleep to day boundary.');
+    return sleepToDailyReset();
+  }
   var s = await refreshSnapshot(false);
   if (!aliveFn()) return pausedExit('loot');
   if (!s) return snapshotMissSleep('loot');
@@ -1270,12 +1290,30 @@ async function lootPass() {
   var used = Number(d.lootNum) || 0;
   s.dailyMax = cap;
   s.dailyUsed = used; // 2369 自带权威配额，就地并入快照
-  ensureDay(); // 先对齐日界（未入账计数/拉黑/样本同一口径），再读配额闸
   var left = cap > 0 ? Math.max(0, cap - used) : 0;
   // 配额缺失（cap<=0）与配额耗尽同向处理：宁可不掠，也不能把「没读到上限」判成「无限可掠」而空烧 2375/2370；
   //   再加一道未入账自计数闸 uncreditedHits>=left，防「打了不烧 lootNum」的未实证分支形成 5s 死循环；
   //   服务器已入账的攻打不在此计数里，不会与权威 lootNum 双计同一次而把日配额误砍半。
+  // latch 只认「读到上限且确实用完」这一种真耗尽：cap<=0 是读不到（可能本拍畸形，下拍还要再看），
+  //   uncreditedHits 是本地自保计数（不是服务器真相），两者都不得把整日封死。
   if (!(cap > 0) || left <= 0 || uncreditedHits >= left) {
+    // 日界结算窗（core/day-window.js）：日界刚过的 2369 应答可能还带着上一日的 lootNum，
+    //   「读到耗尽」在窗内正是最典型的假警。窗内既不落 latch 也不睡到日界（那会把这条 lane 封到第二天），
+    //   睡出窗后重发 2369 取证。
+    var settleLeft = msUntilSettled(
+      gameData.serverTime() | 0,
+      dayStartOfReset(gameData.nextDailyResetTs()),
+    );
+    if (settleLeft > 0) {
+      log.info(
+        'quota gate hit inside day settle window (server %d/%d), re-judge. waitMs=%d',
+        used,
+        cap,
+        settleLeft,
+      );
+      return settleLeft;
+    }
+    if (cap > 0 && left <= 0) lootGate.exhausted = true;
     log.debug(
       'daily loot quota unavailable or exhausted (server %d/%d, uncredited %d), sleep to day boundary.',
       used,
@@ -1707,6 +1745,7 @@ function ensureDay() {
     uncreditedDay = day;
     uncreditedHits = 0;
   }
+  if (lootGate.day !== day) lootGate = { day: day, exhausted: false };
   return day;
 }
 
